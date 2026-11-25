@@ -147,7 +147,17 @@ int main(int argc, char **argv) {
     std::vector<int> bench;
     int bench_decode = 0;
     int serve_seqs = 0, bench_ctx = 1024, bench_steps = 32, btest_n = 0, btest_gen = 32;
-    std::vector<int> bench_batch;
+    std::vector<int> bench_batch, bench_ks, bench_ctxs;
+    auto int_list = [](const std::string &v) {
+        std::vector<int> r;
+        for (size_t p = 0; p < v.size();) {
+            size_t q = v.find(',', p);
+            if (q == std::string::npos) q = v.size();
+            r.push_back(std::atoi(v.substr(p, q - p).c_str()));
+            p = q + 1;
+        }
+        return r;
+    };
     std::string btest_file;
     int decode_ppl = 0;  // --window scoring through decode steps after a decode_ppl-token prefill
     int greedy = 0, chunk = 256, device = 0, max_context = 8192, window = 0, stride = 0;
@@ -176,6 +186,8 @@ int main(int argc, char **argv) {
             }
         }
         else if (!std::strcmp(argv[i], "--bench-ctx")) bench_ctx = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--bench-ks")) bench_ks = int_list(next());
+        else if (!std::strcmp(argv[i], "--bench-ctxs")) bench_ctxs = int_list(next());
         else if (!std::strcmp(argv[i], "--bench-steps")) bench_steps = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--batch-test")) { btest_n = std::atoi(next().c_str()); btest_file = next(); }
         else if (!std::strcmp(argv[i], "--batch-test-gen")) btest_gen = std::atoi(next().c_str());
@@ -225,7 +237,68 @@ int main(int argc, char **argv) {
                         std::min<long>(m.max_seqs(), pages / ((8192 + 63) / 64)),
                         std::min<long>(m.max_seqs(), pages / ((32768 + 63) / 64)));
             const int K = m.topk();
-            for (int B : bench_batch) {  // aggregate decode throughput: one prefilled context forked to B slots
+            // --bench-ks k,..: per context (--bench-ctxs) one prefill into the last slot, forked to slots
+            // 0..B-1 per (B, k) run; k = 0 plain decode, k >= 1 MTP greedy with k drafts per verify
+            for (int bctx : bench_ctxs.empty() || bench_ks.empty() ? std::vector<int>{} : bench_ctxs) {
+                const int src = m.max_seqs() - 1;
+                std::vector<int> ctx(static_cast<size_t>(bctx));
+                auto bt = bench_file.empty() ? std::vector<int>{} : load_tokens(bench_file);
+                for (int i = 0; i < bctx; ++i) ctx[size_t(i)] = bt.empty() ? 1000 + (i * 7919) % 100000 : bt[size_t(i) % bt.size()];
+                std::vector<behemoth::QwenCand> c0(static_cast<size_t>(K));
+                m.seq_start(src);
+                const double tp0 = behemoth_now();
+                m.seq_prefill(src, ctx.data(), ctx.size(), c0.data());
+                std::printf("kbench ctx %d: prefill %.2f s\n", bctx, behemoth_now() - tp0);
+                for (int B : bench_batch) {
+                    if (B > src) continue;
+                    for (int k : bench_ks) {
+                        const long need = long(B) * ((bctx + 4 * bench_steps + 8 + 63) / 64);
+                        if (need > m.kv_pages_free() || (k > 0 && (!m.has_mtp() || m.verify_max(k) < 1))) {
+                            std::printf("kbench ctx %d B %2d k %d: skipped\n", bctx, B, k);
+                            continue;
+                        }
+                        std::vector<int> slots(static_cast<size_t>(B));
+                        for (int b = 0; b < B; ++b) {
+                            slots[size_t(b)] = b;
+                            m.seq_fork(src, b);
+                        }
+                        std::vector<behemoth::QwenCand> cand(size_t(B) * K);
+                        double dt = 0, tps = 1;
+                        long steps = 0;
+                        if (k == 0) {
+                            std::vector<int> toks(static_cast<size_t>(B), c0[0].id);
+                            m.decode_batch(slots.data(), toks.data(), B, cand.data());  // warm (graph capture)
+                            const double t0 = behemoth_now();
+                            for (int i = 0; i < bench_steps; ++i) {
+                                for (int b = 0; b < B; ++b) toks[size_t(b)] = cand[size_t(b) * K].id;
+                                if (!m.decode_batch(slots.data(), toks.data(), B, cand.data())) throw std::runtime_error("out of pages");
+                            }
+                            dt = behemoth_now() - t0;
+                            steps = bench_steps;
+                        } else {
+                            std::vector<int> last(size_t(B), c0[0].id);
+                            std::vector<std::vector<int>> out;
+                            SpecStats warm, ss;
+                            spec_greedy(m, slots, last, 4, out, warm, k, k);
+                            for (int b = 0; b < B; ++b) last[size_t(b)] = out[size_t(b)].back();
+                            const double t0 = behemoth_now();
+                            spec_greedy(m, slots, last, bench_steps, out, ss, k, k);
+                            dt = behemoth_now() - t0;
+                            steps = ss.steps;
+                            long toks_out = 0;
+                            for (auto &o : out) toks_out += long(o.size()) - 1;
+                            tps = double(toks_out) / double(B) / double(steps);
+                        }
+                        const double step = dt / double(steps);
+                        std::printf("kbench ctx %6d B %2d k %d: step %.2f ms, %.2f tok/step/seq, %.1f tok/s/seq, agg %.1f tok/s\n",
+                                    bctx, B, k, step * 1e3, tps, tps / step, B * tps / step);
+                        std::fflush(stdout);
+                        for (int b = 0; b < B; ++b) m.seq_free(b);
+                    }
+                }
+                m.seq_free(src);
+            }
+            for (int B : bench_ks.empty() ? bench_batch : std::vector<int>{}) {  // aggregate decode throughput: one prefilled context forked to B slots
                 if (B > m.max_seqs()) continue;
                 const long need = long(B) * ((bench_ctx + bench_steps + 2 + 63) / 64);
                 if (need > m.kv_pages_free()) {

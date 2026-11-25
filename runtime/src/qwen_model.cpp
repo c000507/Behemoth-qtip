@@ -1571,8 +1571,8 @@ void QwenStage::decode_layer(LayerW &w, int B, const int *meta, int T) {
         run_linear_q(w.f_qkv, B, z.data());
         q_rope_b(z.data(), Wf, bq.data(), bG.data(), kvc(w), meta, bmax, B, ptab_d.data(), maxpages, c.nq, c.nkv, c.hd,
                  c.rot_dim, c.theta, w.q_norm.data(), w.k_norm.data(), c.eps, stream);
-        q_attn_b(bq.data(), kvc(w), bG.data(), battn.data(), meta, bmax, B, ptab_d.data(), maxpages, c.nq, c.nkv,
-                 c.max_context, 1.0f / std::sqrt(float(c.hd)), battn_scr.data(), stream);
+        q_attn_bt(bq.data(), kvc(w), bG.data(), battn.data(), meta, bmax, B, T, ptab_d.data(), maxpages, c.nq, c.nkv,
+                  c.max_context, 1.0f / std::sqrt(float(c.hd)), battn_scr.data(), stream);
         run_linear(w.lo, battn.data(), A, B, zr);
     } else {
         const int Wq = c.conv_dim(), nv = c.lin_nv, Wz = Wq + V + 2 * nv;

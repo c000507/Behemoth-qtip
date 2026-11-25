@@ -1,4 +1,5 @@
 // Micro-benchmark of the W8A8 GEMMs (src/qwen_batch.hip) vs the fp8 GEMV, on TP2 shard shapes.
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -71,7 +72,98 @@ static void ar_bench() {
             }
 }
 
+// decode attention: one layer's q_attn_bt (grouped, T rows per sequence) vs the per-row fp32 kernel on a
+// synthetic e4m3 cache (TP2 shard: 12 q / 2 kv heads); attn <ctx,...> <nseq,...> <T,...>
+static std::vector<int> ilist(const char *s) {
+    std::vector<int> v;
+    for (const char *p = s; *p;) {
+        v.push_back(std::atoi(p));
+        while (*p && *p != ',') ++p;
+        if (*p) ++p;
+    }
+    return v;
+}
+static void attn_bench(const std::vector<int> &ctxs, const std::vector<int> &seqs, const std::vector<int> &Ts) {
+    const int nq = 12, nkv = 2, hd = 256;
+    int maxctx = 0, maxseq = 0, maxT = 0;
+    for (int c : ctxs) maxctx = std::max(maxctx, c + 8);
+    for (int n : seqs) maxseq = std::max(maxseq, n);
+    for (int t : Ts) maxT = std::max(maxT, t);
+    const int maxpages = (maxctx + 63) / 64, pages = maxseq * maxpages;
+    const size_t rows = size_t(pages) * 64;
+    DeviceBuffer<uint8_t> k8(rows * nkv * hd), v8(rows * nkv * hd);
+    DeviceBuffer<float> ks(rows * nkv), vs(rows * nkv);
+    HIP_CHECK(hipMemset(k8.data(), 0x31, k8.bytes()));
+    HIP_CHECK(hipMemset(v8.data(), 0x2a, v8.bytes()));
+    std::vector<float> one(rows * nkv, 0.01f);
+    ks.upload(one);
+    vs.upload(one);
+    std::vector<int> ptab(size_t(maxseq) * maxpages);
+    for (size_t i = 0; i < ptab.size(); ++i) ptab[i] = int((i * 37 + 11) % size_t(pages));
+    DeviceBuffer<int> dptab, dmeta;
+    dptab.upload(ptab);
+    const int bmax = maxseq * maxT;
+    DeviceBuffer<uint16_t> q(size_t(bmax) * nq * hd), G(size_t(bmax) * nq * hd), out(size_t(bmax) * nq * hd);
+    HIP_CHECK(hipMemset(q.data(), 0x3c, q.bytes()));
+    HIP_CHECK(hipMemset(G.data(), 0, G.bytes()));
+    DeviceBuffer<float> scr(q_attn_b_scratch(bmax, nq, maxctx));
+    QKvCache kv;
+    kv.k = k8.data();
+    kv.v = v8.data();
+    kv.ks = ks.data();
+    kv.vs = vs.data();
+    hipEvent_t e0, e1;
+    HIP_CHECK(hipEventCreate(&e0));
+    HIP_CHECK(hipEventCreate(&e1));
+    for (int ctx : ctxs)
+        for (int n : seqs)
+            for (int T : Ts) {
+                const int B = n * T;
+                std::vector<int> meta(size_t(3) * B);
+                for (int s = 0; s < n; ++s)
+                    for (int j = 0; j < T; ++j) {
+                        meta[size_t(B + s * T + j)] = s;
+                        meta[size_t(2 * B + s * T + j)] = ctx - T + j;  // last row: length ctx
+                    }
+                dmeta.upload(meta);
+                double ms[5];
+                const int splits[5] = {0, 0, 256, 512, 2048};
+                for (int impl = 0; impl < 5; ++impl) {
+                    q_attn_b_split(impl <= 1 ? 1024 : splits[impl]);
+                    auto run = [&] {
+                        if (impl == 1)
+                            q_attn_b_v1(q.data(), kv, G.data(), out.data(), dmeta.data(), B, B, dptab.data(), maxpages, nq, nkv,
+                                        maxctx, 0.0625f, scr.data(), nullptr);
+                        else
+                            q_attn_bt(q.data(), kv, G.data(), out.data(), dmeta.data(), B, B, T, dptab.data(), maxpages, nq,
+                                      nkv, maxctx, 0.0625f, scr.data(), nullptr);
+                    };
+                    run();
+                    const int it = 20;
+                    HIP_CHECK(hipEventRecord(e0, nullptr));
+                    for (int i = 0; i < it; ++i) run();
+                    HIP_CHECK(hipEventRecord(e1, nullptr));
+                    HIP_CHECK(hipEventSynchronize(e1));
+                    float t;
+                    HIP_CHECK(hipEventElapsedTime(&t, e0, e1));
+                    ms[impl] = double(t) / it;
+                }
+                const double kvb = double(n) * ctx * nkv * (2 * hd + 8);  // unique K+V bytes (+ scales)
+                std::printf("attn ctx %6d seqs %2d T %d: v1 %8.1f us (%4.0f GB/s uniq, %4.0f GB/s rows) | bt %8.1f us (%4.0f GB/s) %.2fx"
+                            " | split 256 %.1f 512 %.1f 2048 %.1f us\n",
+                            ctx, n, T, ms[1] * 1e3, kvb / ms[1] / 1e6, kvb * T / ms[1] / 1e6, ms[0] * 1e3,
+                            kvb / ms[0] / 1e6, ms[1] / ms[0], ms[2] * 1e3, ms[3] * 1e3, ms[4] * 1e3);
+                q_attn_b_split(1024);
+                std::fflush(stdout);
+            }
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "attn")) {
+        attn_bench(ilist(argc > 2 ? argv[2] : "8192,32768,100000"), ilist(argc > 3 ? argv[3] : "1,4,16"),
+                   ilist(argc > 4 ? argv[4] : "1,2,3,4"));
+        return 0;
+    }
     if (argc > 1 && !std::strcmp(argv[1], "add")) {  // q_ar_add_local at prefill size
         const long n = (argc > 2 ? std::atol(argv[2]) : 2048L) * 5120;
         DeviceBuffer<uint16_t> st(static_cast<size_t>(n)), pe(static_cast<size_t>(n) * 2);

@@ -286,7 +286,8 @@ static void test_attn_b_fp8(int B, bool v8, std::mt19937 &rng) {
     const auto a = o0.download(), b = o1.download(), b1 = o2.download();
     double mm = 0;
     const double d1 = max_abs_diff(a, b, &mm);
-    CHECK(d1 < 4e-3 * mm + 1e-4, "attn_b fp8 (v8 %d) B %d vs bf16 twin: %.4g (max |o| %.3g)", int(v8), B, d1, mm);
+    // e4m3 K + V: grouped WMMA kernel (P in bf16) vs the fp32 kernel on the twin: <= ~1 bf16 ulp of the output
+    CHECK(d1 < 8e-3 * mm + 1e-4, "attn_b fp8 (v8 %d) B %d vs bf16 twin: %.4g (max |o| %.3g)", int(v8), B, d1, mm);
     CHECK(std::memcmp(b.data(), b1.data(), b1.size() * 2) == 0, "attn_b fp8 batch invariance B %d", B);
     // row b vs split-K on the same fp8 cache (one row at position pos, the slot's page table)
     double d2 = 0;
@@ -306,8 +307,75 @@ static void test_attn_b_fp8(int B, bool v8, std::mt19937 &rng) {
         for (int i = 0; i < nq * hd; ++i)
             d2 = std::max(d2, double(std::fabs(bf2f(o[size_t(i)]) - bf2f(b[size_t(r) * nq * hd + i]))));
     }
-    CHECK(d2 < 4e-3 * mm + 1e-4, "attn_b fp8 vs split fp8 (v8 %d): %.4g", int(v8), d2);
+    CHECK(d2 < 8e-3 * mm + 1e-4, "attn_b fp8 vs split fp8 (v8 %d): %.4g", int(v8), d2);
     std::printf("attn_b fp8 (v8 %d) B %d: vs twin %.3g, vs split %.3g (max |o| %.3g)\n", int(v8), B, d1, d2, mm);
+}
+// grouped decode attention (q_attn_bt, e4m3 K + V): nseq sequences x T consecutive positions (verify
+// rows). Grouped == ungrouped (T = 1 on the same rows) == one-row launches, bit for bit; vs the per-row
+// fp32 kernel (q_attn_b_v1) within bf16-P tolerance.
+static void test_attn_bt(int nseq, int T, std::mt19937 &rng) {
+    const int nq = 12, nkv = 2, hd = 256, maxctx = 4096, maxpages = maxctx / 64;
+    const int slots = nseq, pages = slots * maxpages, B = nseq * T;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_int_distribution<int> posu(0, maxctx - T - 1);
+    KvPair kv = make_kv(size_t(pages) * 64, nkv, hd, rng);
+    std::vector<int> ptab(size_t(slots) * maxpages);
+    for (int i = 0; i < slots * maxpages; ++i) ptab[size_t(i)] = (i * 37 + 11) % pages;
+    std::vector<int> meta(size_t(3) * B);
+    const int fixed[] = {0, 510, 63, 1022, 4000};  // first position: split / page / step edges
+    for (int s = 0; s < nseq; ++s) {
+        const int p0 = s < 5 ? std::min(fixed[s], maxctx - T - 1) : posu(rng);
+        for (int j = 0; j < T; ++j) {
+            const int b = s * T + j;
+            meta[size_t(B + b)] = (s * 3 + 1) % slots;
+            meta[size_t(2 * B + b)] = p0 + j;
+        }
+    }
+    std::vector<uint16_t> q(size_t(B) * nq * hd), g(size_t(B) * nq * hd);
+    for (auto &x : q) x = f2bf(nd(rng) * 0.25f);
+    for (auto &x : g) x = f2bf(nd(rng));
+    DeviceBuffer<uint16_t> dq, dg, oa(q.size()), ob(q.size()), oc(q.size()), o1(size_t(nq) * hd);
+    DeviceBuffer<uint8_t> dk8, dv8;
+    DeviceBuffer<float> dks, dvs, scr(q_attn_b_scratch(B, nq, maxctx));
+    DeviceBuffer<int> dptab, dmeta, dmeta1;
+    dq.upload(q);
+    dg.upload(g);
+    dk8.upload(kv.k8);
+    dv8.upload(kv.v8);
+    dks.upload(kv.ks);
+    dvs.upload(kv.vs);
+    dptab.upload(ptab);
+    dmeta.upload(meta);
+    QKvCache c8;
+    c8.k = dk8.data();
+    c8.ks = dks.data();
+    c8.v = dv8.data();
+    c8.vs = dvs.data();
+    const float sc = 1.0f / 16.0f;
+    q_attn_bt(dq.data(), c8, dg.data(), oa.data(), dmeta.data(), B, B, T, dptab.data(), maxpages, nq, nkv, maxctx, sc, scr.data(), nullptr);
+    q_attn_bt(dq.data(), c8, dg.data(), ob.data(), dmeta.data(), B, B, 1, dptab.data(), maxpages, nq, nkv, maxctx, sc, scr.data(), nullptr);
+    q_attn_b_v1(dq.data(), c8, dg.data(), oc.data(), dmeta.data(), B, B, dptab.data(), maxpages, nq, nkv, maxctx, sc, scr.data(), nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const auto a = oa.download(), b = ob.download(), cc = oc.download();
+    CHECK(std::memcmp(a.data(), b.data(), a.size() * 2) == 0, "attn_bt nseq %d T %d: grouped != ungrouped", nseq, T);
+    int bad1 = 0;
+    for (int r : {0, B - 1, B / 2}) {  // one-row launches (bmax 1)
+        std::vector<int> m1 = {meta[size_t(r)], meta[size_t(B + r)], meta[size_t(2 * B + r)]};
+        dmeta1.upload(m1);
+        DeviceBuffer<uint16_t> q1, g1;
+        q1.upload(std::vector<uint16_t>(q.begin() + size_t(r) * nq * hd, q.begin() + size_t(r + 1) * nq * hd));
+        g1.upload(std::vector<uint16_t>(g.begin() + size_t(r) * nq * hd, g.begin() + size_t(r + 1) * nq * hd));
+        q_attn_bt(q1.data(), c8, g1.data(), o1.data(), dmeta1.data(), 1, 1, 1, dptab.data(), maxpages, nq, nkv, maxctx, sc,
+                  scr.data(), nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto x = o1.download();
+        bad1 += std::memcmp(x.data(), a.data() + size_t(r) * nq * hd, x.size() * 2) != 0;
+    }
+    CHECK(bad1 == 0, "attn_bt nseq %d T %d: %d one-row launches differ", nseq, T, bad1);
+    double mm = 0;
+    const double d = max_abs_diff(a, cc, &mm);
+    CHECK(d < 8e-3 * mm + 2e-4, "attn_bt nseq %d T %d vs v1: %.4g (max |o| %.3g)", nseq, T, d, mm);
+    std::printf("attn_bt nseq %d T %d: grouped == ungrouped == one-row; vs v1 %.3g (max |o| %.3g)\n", nseq, T, d, mm);
 }
 // write paths: q_rope_b / q_qk_norm_rope into e4m3 caches == e4m3 quantisation of the bf16 cache rows
 // (scale = amax / 448, |deq - x| <= |x| / 16 + scale / 64), same rows in both kernels
@@ -695,6 +763,13 @@ int main() {
     test_attn_b_fp8(1, true, rng);
     test_attn_b_fp8(7, false, rng);
     test_attn_b_fp8(16, true, rng);
+    for (int T = 1; T <= 4; ++T) test_attn_bt(7, T, rng);
+    test_attn_bt(16, 3, rng);
+    q_attn_b_split(256);
+    test_attn_bt(7, 4, rng);
+    q_attn_b_split(512);
+    test_attn_bt(5, 3, rng);
+    q_attn_b_split(1024);
     test_kv_write_fp8(rng);
     test_delta_bt(3, 2, rng);
     test_delta_bt(5, 3, rng);

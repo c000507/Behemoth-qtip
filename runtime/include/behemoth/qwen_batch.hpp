@@ -90,6 +90,17 @@ void q_attn_b(const uint16_t *q, const uint16_t *kc, const uint16_t *vc, const u
 void q_attn_b(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, const int *meta, int bmax, int B,
               const int *ptab, int maxpages, int nq, int nkv, int max_context, float scale, float *scratch,
               hipStream_t st);
+// B = groups of T rows of one sequence (consecutive positions, one slot; rows s*T + j): e4m3 K + V caches
+// read each K/V tile once per sequence (bf16 WMMA; per-row result independent of T). Other caches /
+// q_attn_b_impl(1) / QWEN_ATTN_V1: per-row fp32 kernel (q_attn_b_v1).
+void q_attn_bt(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, const int *meta, int bmax, int B,
+               int T, const int *ptab, int maxpages, int nq, int nkv, int max_context, float scale, float *scratch,
+               hipStream_t st);
+void q_attn_b_v1(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, const int *meta, int bmax,
+                 int B, const int *ptab, int maxpages, int nq, int nkv, int max_context, float scale, float *scratch,
+                 hipStream_t st);
+void q_attn_b_impl(int v);  // 0: auto (grouped WMMA for e4m3), 1: per-row fp32 kernel
+void q_attn_b_split(int s);  // q_attn_bt keys per split (default 1024, QWEN_ATTN_SPLIT); set before any launch
 // meta rows used by the decode kernels (QwenStage, NMETA x bmax ints): 0 tokens, 1 slots, 2 positions,
 // 3 DeltaNet state index (physical S entry), 4 snapshot S index (q_delta_bt), 5 / 6 spare (row maps).
 // One DeltaNet step per row; ring [entries][conv_dim][K] and S [entries][nv][128][128] (f32), both by
