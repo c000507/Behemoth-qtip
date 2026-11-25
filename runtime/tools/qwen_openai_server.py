@@ -7,13 +7,27 @@ batching (concurrent requests share decode steps; a client disconnect cancels it
 Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (both with
 optional "stream": true).
 
+Tool calling (chat): `tools` are rendered by the chat template; the model answers in the Qwen3-Coder XML format
+(<tool_call>\n<function=NAME>\n<parameter=P>\nvalue\n</parameter>\n</function>\n</tool_call>), which is parsed
+out of the content part (after </think>) into OpenAI `tool_calls` (parameter values typed by the tool's JSON
+schema, like vLLM's qwen3_coder parser); finish_reason "tool_calls". Streaming holds content back from the
+first "<tool_call>" on and emits one tool_calls delta (id/type/name, then arguments) per completed block.
+History: assistant tool_calls[].function.arguments may be a JSON string (OpenAI) or an object.
+tool_choice: "auto" (default); "none" renders the prompt without tools and never parses calls; "required" or
+{"type": "function", "function": {"name": X}} is best effort only (no constrained decoding): the tool list is
+restricted to X, a system instruction asks for a call, and with thinking disabled the answer is prefilled with
+"<tool_call>\n" (+ "<function=X>\n"); with thinking on the model may still answer without a call.
+parallel_tool_calls: multiple calls per answer are always returned.
+
 usage: qwen_openai_server.py --worker build-rocm/qwen_worker --model DIR [--gpus 0,1] [--tp]
                              [--host 0.0.0.0] [--port 8027] [--max-context 32768] [--max-seqs 32]
                              [--chunk 2048] [--name NAME]
 """
 import argparse
 import json
+import ast
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -84,6 +98,207 @@ class Worker:
                 self.queues.pop(rid, None)
 
 
+TOOL_OPEN, TOOL_CLOSE = "<tool_call>", "</tool_call>"
+_FUNC_RE = re.compile(r"<function=([^>\n]*)>")
+_PARAM_RE = re.compile(r"<parameter=([^>\n]*)>")
+
+
+def normalize_messages(messages):
+    """Copies messages into the shape the chat template expects (raises ValueError on bad input):
+    assistant tool_calls[].function.arguments JSON string -> dict, content None -> ''."""
+    if not isinstance(messages, list):
+        raise ValueError("messages must be a list")
+    out = []
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            raise ValueError(f"messages[{i}] must be an object")
+        m = dict(m)
+        if m.get("content") is None:
+            m["content"] = ""
+        elif m.get("role") == "tool" and not isinstance(m["content"], (str, list)):
+            m["content"] = json.dumps(m["content"], ensure_ascii=False)
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            tcs = []
+            for j, tc in enumerate(m["tool_calls"]):
+                tc = dict(tc)
+                fn = dict(tc.get("function") or {})
+                a = fn.get("arguments")
+                if a is None or (isinstance(a, str) and not a.strip()):
+                    a = {}
+                elif isinstance(a, str):
+                    try:
+                        a = json.loads(a)
+                    except ValueError as e:
+                        raise ValueError(f"messages[{i}].tool_calls[{j}].function.arguments is not valid JSON: {e}") from None
+                if not isinstance(a, dict):
+                    raise ValueError(f"messages[{i}].tool_calls[{j}].function.arguments must be a JSON object")
+                fn["arguments"] = a
+                tc["function"] = fn
+                tcs.append(tc)
+            m["tool_calls"] = tcs
+        out.append(m)
+    return out
+
+
+def _param_type(tools, fname, pname):
+    for t in tools or []:
+        f = t.get("function", t) if isinstance(t, dict) else {}
+        if f.get("name") == fname:
+            prop = ((f.get("parameters") or {}).get("properties") or {}).get(pname)
+            if not isinstance(prop, dict):
+                return None
+            ty = prop.get("type")
+            if isinstance(ty, list):
+                ty = next((x for x in ty if x != "null"), "null")
+            if ty is None and "enum" in prop:
+                ty = "string"
+            return ty.lower() if isinstance(ty, str) else None
+    return None
+
+
+def convert_param(value, ty):
+    """Parameter text -> JSON value by schema type (string stays raw; fallback: the raw string)."""
+    if value.lower() == "null" and ty != "string":
+        return None
+    if ty is None or ty in ("string", "str", "text", "varchar", "char", "enum"):
+        return value
+    v = value.strip()
+    try:
+        if ty.startswith("int") or ty in ("uint", "long", "short"):
+            return int(v)
+        if ty in ("number", "float", "double") or ty.startswith("float") or ty.startswith("num"):
+            f = float(v)
+            return int(f) if f.is_integer() and not any(c in v for c in ".eE") else f
+        if ty in ("boolean", "bool", "binary"):
+            if v.lower() in ("true", "false"):
+                return v.lower() == "true"
+            return value
+        if ty == "null":
+            return None
+    except ValueError:
+        return value
+    try:  # object / array / anything else
+        return json.loads(v)
+    except ValueError:
+        pass
+    try:
+        r = ast.literal_eval(v)
+        json.dumps(r)
+        return r
+    except Exception:  # noqa: BLE001
+        return value
+
+
+def parse_tool_block(block, tools):
+    """Body of one <tool_call> block (closing tag optional) -> (name, arguments dict) or None."""
+    m = _FUNC_RE.search(block)
+    if m is None:  # Hermes-style JSON fallback: {"name": ..., "arguments": {...}}
+        try:
+            j = json.loads(block.strip())
+            if isinstance(j, dict) and isinstance(j.get("name"), str):
+                a = j.get("arguments", j.get("parameters", {}))
+                return j["name"], a if isinstance(a, dict) else {}
+        except ValueError:
+            pass
+        return None
+    name = m.group(1).strip()
+    body = block[m.end():]
+    k = body.find("</function>")
+    if k >= 0:
+        body = body[:k]
+    tags = list(_PARAM_RE.finditer(body))
+    args = {}
+    for n, pm in enumerate(tags):
+        end = tags[n + 1].start() if n + 1 < len(tags) else len(body)
+        c = body.find("</parameter>", pm.end(), end)
+        v = body[pm.end():c if c >= 0 else end]
+        if c < 0:
+            v = v.rstrip()
+        if v.startswith("\n"):
+            v = v[1:]
+        if v.endswith("\n"):
+            v = v[:-1]
+        pname = pm.group(1).strip()
+        args[pname] = convert_param(v, _param_type(tools, name, pname))
+    return name, args
+
+
+def tool_blocks(s):
+    """s starts at the first <tool_call>; -> [(body, closed)] for each block (the last may be unclosed)."""
+    out, i = [], 0
+    while True:
+        i = s.find(TOOL_OPEN, i)
+        if i < 0:
+            return out
+        b = i + len(TOOL_OPEN)
+        c, nxt = s.find(TOOL_CLOSE, b), s.find(TOOL_OPEN, b)
+        if c >= 0 and (nxt < 0 or c < nxt):
+            out.append((s[b:c], True))
+            i = c + len(TOOL_CLOSE)
+        elif nxt >= 0:
+            out.append((s[b:nxt], True))
+            i = nxt
+        else:
+            out.append((s[b:], False))
+            return out
+
+
+def tool_call_obj(name, args):
+    return {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+def split_tool_calls(text, tools):
+    """-> (content before the first call or None, [tool_call objects]); ([], text) if there is no call."""
+    i = text.find(TOOL_OPEN)
+    if i < 0:
+        return text, []
+    calls = [parse_tool_block(b, tools) for b, _ in tool_blocks(text[i:])]
+    calls = [tool_call_obj(*c) for c in calls if c is not None]
+    if not calls:
+        return text, []
+    return text[:i].strip() or None, calls
+
+
+def _held_suffix(text):
+    """Length of the tail that might still become "<tool_call>" (partial tag) plus trailing whitespace."""
+    for k in range(min(len(TOOL_OPEN) - 1, len(text)), 0, -1):
+        if text.endswith(TOOL_OPEN[:k]):
+            return k + len(text[:-k]) - len(text[:-k].rstrip())
+    return len(text) - len(text.rstrip())
+
+
+def apply_tool_choice(body, messages):
+    """-> (tools for the template, prefill text for the answer, parse tool calls?)."""
+    tools = body.get("tools") or None
+    choice = body.get("tool_choice", "auto")
+    if tools is not None and not isinstance(tools, list):
+        raise ValueError("tools must be a list")
+    if choice in (None, "auto"):
+        return tools, "", tools is not None
+    if choice == "none":
+        return None, "", False
+    if not tools:
+        raise ValueError("tool_choice requires tools")
+    if choice == "required":
+        fname, nudge = None, "You MUST call one or more of the provided functions in this answer."
+    elif isinstance(choice, dict) and isinstance((choice.get("function") or {}).get("name"), str):
+        fname = choice["function"]["name"]
+        tools = [t for t in tools if (t.get("function") or {}).get("name") == fname]
+        if not tools:
+            raise ValueError(f"tool_choice names unknown function {fname!r}")
+        nudge = f"You MUST call the function {fname} in this answer."
+    else:
+        raise ValueError(f"unsupported tool_choice {choice!r}")
+    if messages and messages[0].get("role") == "system":
+        c = messages[0]["content"]
+        messages[0] = dict(messages[0], content=(c + "\n\n" + nudge) if isinstance(c, str)
+                           else list(c) + [{"type": "text", "text": "\n\n" + nudge}])
+    else:
+        messages.insert(0, {"role": "system", "content": nudge})
+    return tools, TOOL_OPEN + "\n" + (f"<function={fname}>\n" if fname else ""), True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--worker", required=True)
@@ -140,12 +355,19 @@ def main():
             chat = self.path == "/v1/chat/completions"
             if not chat and self.path != "/v1/completions":
                 return self._json(404, {"error": {"message": "not found"}})
+            tools, prefill, parse_tools = None, "", False
+            try:
+                if chat:
+                    messages = normalize_messages(body.get("messages", []))
+                    tools, prefill, parse_tools = apply_tool_choice(body, messages)
+            except ValueError as e:
+                return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
             try:
                 if chat:
                     kw = {}
                     if body.get("chat_template_kwargs"):
                         kw.update(body["chat_template_kwargs"])
-                    prompt = tok.apply_chat_template(body.get("messages", []), tools=body.get("tools"), tokenize=False,
+                    prompt = tok.apply_chat_template(messages, tools=tools, tokenize=False,
                                                      add_generation_prompt=True, **kw)
                 else:
                     prompt = body.get("prompt", "")
@@ -162,6 +384,11 @@ def main():
                 req["seed"] = int(body["seed"])
             # thinking: the template opens <think> in the prompt when the model thinks
             thinking = chat and prompt.rstrip().endswith("<think>")
+            if thinking:
+                prefill = ""  # cannot prefill the answer before the reasoning (nudge only)
+            elif prefill:
+                ids = ids + tok(prefill, add_special_tokens=False)["input_ids"]
+                req["tokens"] = ids
             stream = bool(body.get("stream"))
             rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
             created = int(time.time())
@@ -178,6 +405,28 @@ def main():
             in_reason = thinking
             sent_text = ""  # decoded prefix already streamed (reasoning or content part)
             part_start = 0
+            tool_at = -1  # stream: offset of the first <tool_call> in the content text (content held from there)
+            n_blocks = 0  # stream: <tool_call> blocks handled so far
+            n_sent_calls = 0  # stream: tool_calls emitted so far
+
+            def content_text():
+                t = prefill + tok.decode(out_ids[part_start:], skip_special_tokens=False)
+                return t.lstrip("\n") if thinking else t
+
+            def stream_calls(text, final):
+                nonlocal n_blocks, n_sent_calls
+                for body_, closed in tool_blocks(text[tool_at:])[n_blocks:]:
+                    if not (closed or final):
+                        break
+                    c = parse_tool_block(body_, tools)
+                    if c is not None:
+                        tc = tool_call_obj(*c)
+                        chunk({"tool_calls": [{"index": n_sent_calls, "id": tc["id"], "type": "function",
+                                               "function": {"name": tc["function"]["name"], "arguments": ""}}]})
+                        chunk({"tool_calls": [{"index": n_sent_calls,
+                                               "function": {"arguments": tc["function"]["arguments"]}}]})
+                        n_sent_calls += 1
+                    n_blocks += 1
 
             def chunk(delta, finish=None):
                 if chat:
@@ -206,19 +455,59 @@ def main():
                         part_start = len(out_ids)
                         sent_text = ""
                         continue
-                    text = tok.decode(out_ids[part_start:], skip_special_tokens=False)
+                    if in_reason:
+                        text = tok.decode(out_ids[part_start:], skip_special_tokens=False)
+                    else:
+                        text = content_text()
                     if text.endswith("�"):
                         continue  # incomplete UTF-8 sequence
+                    if not in_reason and parse_tools:
+                        if tool_at < 0:
+                            tool_at = text.find(TOOL_OPEN)
+                        if tool_at >= 0:
+                            if tool_at > len(sent_text):
+                                if text[len(sent_text):tool_at].rstrip():
+                                    chunk({"content": text[len(sent_text):tool_at].rstrip()})
+                                sent_text = text[:tool_at]
+                            stream_calls(text, False)
+                            continue
+                        text = text[:len(text) - _held_suffix(text)]
+                        if len(text) <= len(sent_text):
+                            continue
                     d = text[len(sent_text):]
                     sent_text = text
                     if d:
                         chunk({"reasoning_content": d} if in_reason else {"content": d})
+                if stream and chat and not in_reason and parse_tools:  # flush held content / unclosed calls
+                    text = content_text()
+                    if tool_at >= 0:
+                        stream_calls(text, True)
+                    elif len(text) > len(sent_text):
+                        chunk({"content": text[len(sent_text):]})
             except (BrokenPipeError, ConnectionResetError):
                 worker.cancel(rid)  # client went away: free its slot
                 for _ in gen:  # until the worker confirms
                     pass
                 return
             finish = "stop" if info.get("done") == "stop" else "length"
+            content = reasoning = None
+            tool_calls = []
+            if chat and not stream:
+                content_ids = out_ids
+                if thinking:
+                    if think_end in out_ids:
+                        k = out_ids.index(think_end)
+                        reasoning = tok.decode(out_ids[:k], skip_special_tokens=True).strip()
+                        content_ids = out_ids[k + 1:]
+                    else:
+                        reasoning, content_ids = tok.decode(out_ids, skip_special_tokens=True).strip(), []
+                content = prefill + tok.decode(content_ids, skip_special_tokens=True)
+                if thinking:
+                    content = content.lstrip("\n")
+                if parse_tools and (content_ids or prefill):
+                    content, tool_calls = split_tool_calls(content, tools)
+            if (tool_calls or n_sent_calls) and finish == "stop":
+                finish = "tool_calls"
             usage = {"prompt_tokens": len(ids), "completion_tokens": info.get("completion", len(out_ids)),
                      "total_tokens": len(ids) + info.get("completion", len(out_ids))}
             dec = info.get("decode_s", 0) or 1e-9
@@ -230,24 +519,18 @@ def main():
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
                 return
-            reasoning, content_ids = None, out_ids
-            if thinking:
-                if think_end in out_ids:
-                    k = out_ids.index(think_end)
-                    reasoning = tok.decode(out_ids[:k], skip_special_tokens=True).strip()
-                    content_ids = out_ids[k + 1:]
-                else:
-                    reasoning, content_ids = tok.decode(out_ids, skip_special_tokens=True).strip(), []
-            content = tok.decode(content_ids, skip_special_tokens=True)
             if chat:
-                msg = {"role": "assistant", "content": content.lstrip("\n") if thinking else content}
+                msg = {"role": "assistant", "content": content}
+                if tool_calls:
+                    msg["tool_calls"] = tool_calls
                 if reasoning is not None:
                     msg["reasoning_content"] = reasoning
                 obj = {"id": rid, "object": "chat.completion", "created": created, "model": args.name,
                        "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}
             else:
                 obj = {"id": rid, "object": "text_completion", "created": created, "model": args.name,
-                       "choices": [{"index": 0, "text": content, "finish_reason": finish}], "usage": usage}
+                       "choices": [{"index": 0, "text": tok.decode(out_ids, skip_special_tokens=True),
+                                    "finish_reason": finish}], "usage": usage}
             self._json(200, obj)
 
     class Server(ThreadingHTTPServer):
