@@ -295,11 +295,11 @@ int main(int argc, char **argv) {
                     best = k;
                 }
             }
-            // probes: MTP while plain looks better, one depth deeper than the choice (refresh EMAs)
-            if ((++probe % 64) == 0) {
-                if (best == 0 && n <= m.verify_max(1)) best = 1;
-                else if (best > 0 && best < mtp_k && n <= m.verify_max(best + 1)) best += 1;
-            }
+            // probes (refresh the EMAs / step times): MTP every 64 steps while plain looks better, one depth
+            // deeper than the choice every 256 steps
+            ++probe;
+            if (best == 0 && (probe % 64) == 0 && n <= m.verify_max(1)) best = 1;
+            else if (best > 0 && best < mtp_k && (probe % 256) == 0 && n <= m.verify_max(best + 1)) best += 1;
             return best;
         };
         bool eof = false;

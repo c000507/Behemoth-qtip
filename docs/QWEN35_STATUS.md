@@ -161,7 +161,7 @@ KV pool / max concurrency (max-context 131072): 32 slots 400k -> 789k tokens (@8
 Server e2e (64 slots, fp8): 64x256 702 tok/s aggregate (TTFT p50 0.93 s; 559 with 32 slots + queue),
 32x512 562 tok/s (TTFT p50 0.39 s).
 
-### MTP speculative decoding (`--mtp`, draft k = 1)
+### MTP speculative decoding (`--mtp`, draft k = 1; k > 1 below)
 The checkpoint's MTP head (`mtp.fc` on `[enorm(embed(t+1)) | hnorm(h_t)]` with h_t the post-final-norm
 hidden, as vLLM's qwen3_next_mtp; one gated full-attention layer + dense MLP; `mtp.norm`; shared
 embed / fp8 lm_head) is loaded as an extra TP-sharded layer with its own fp8 KV pages. Its K/V is
@@ -196,6 +196,68 @@ the MTP layer's KV); `--mtp-seqs 16` halves the spare entries (MTP then only up 
 
 Server: `qwen_openai_server.py --worker qwen_worker --model Qwen3.8-27B-FP8 --gpus 0,1 --tp --port 8027
 --max-context 131072 --max-seqs 64 --kv fp8 --chunk 2048 --mtp --mtp-seqs 32 --mtp-max 0`.
+
+### MTP chained drafts (k = 1..3, `--mtp-k`, default 3, adaptive per step)
+The single MTP layer is applied recurrently (as vLLM for num_speculative_tokens > MTP layers): draft
+d1 from (h_t, last), d_{j+1} from (the MTP layer's own post-norm output of the previous draft row,
+d_j) at the next position (`mtp_draft` + `mtp_draft_more`, pass MTPC; its MTP K/V is provisional and
+rewritten by the next draft's catch-up rows). Verify = one graph with k+1 rows per sequence
+`[last, d1..dk]`; `q_delta_bt` writes the DeltaNet state AND the conv ring after each of the first k
+rows to k spare state entries (the conv ring now follows the state entry, so a rejection at any depth
+restores both by switching the slot's entry: k >= 2 would otherwise clobber taps of the committed
+window); `spec_accept(j)` commits last + j drafts (longest accepted prefix + bonus / residual token).
+Post-norm hidden kept for 4 positions per slot (catch-up after k+1 committed tokens).
+Sampling: per position `min(1, p_t/q_t)`, residual `max(0, p_t - q_t)` at the first rejection, bonus
+from p_k (`include/behemoth/qwen_spec.hpp`, Monte-Carlo test of the emitted joint distribution in
+qwen_batch_tests). Limits: rows <= 64 and k spare entries per sequence (32 entries): k=2 <= 16
+sequences, k=3 <= 10 (no extra memory beyond the k=1 setup except the per-entry conv ring, +126 MB/GPU).
+
+Greedy acceptance per depth (conditional on the shallower drafts accepted; 16 prompts x 256 tokens,
+chat = 8 thinking prompts):
+
+| corpus | d1 | d2 | d3 | tok/step k=1 / 2 (128 tok) / 3 (256 tok) |
+|---|---|---|---|---|
+| wiki | 0.83 | 0.81 | 0.79 | 1.83 / 2.40 / 3.02 |
+| pg19 | 0.80 | 0.72 | 0.71 | 1.74 / 2.19 / 2.79 |
+| code | 0.81 | 0.73 | 0.74 | 1.83 / 2.44 / 2.85 |
+| chat + thinking | 0.77 | 0.68 | 0.66 | 1.78 / 2.34 / 2.64 |
+
+Decode (qwen_eval --bench-batch --mtp-k k, pg19 context, 64 steps), aggregate tok/s:
+
+| ctx | k | B=1 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| 1k | 0 | 30.8 | 113 | 206 | 355 |
+| 1k | 1 | 50.2 | 176 | 306 | 493 |
+| 1k | 2 | 65.2 | 219 | 371 | 509 |
+| 1k | 3 | 67.7 | 222 | 364 | (> 10 seqs) |
+| 8k | 0 | 30.6 | 108 | 191 | 316 |
+| 8k | 1 | 50.0 | 167 | 280 | 426 |
+| 8k | 2 | 55.3 | 176 | 284 | 375 |
+| 8k | 3 | 64.0 | 200 | 310 | (> 10 seqs) |
+
+(bench acceptance differs per run: 64 tokens of one context forked to B slots.) Step-time ratio
+spec(k)/plain (mean 1k/8k): k=1 1.10 / 1.16 / 1.22 / 1.31 (B 1/4/8/16), k=2 1.19 / 1.32 / 1.43 / 1.79,
+k=3 1.29 / 1.45 / 1.63; k=1 at B 24 / 32: 1.52 / 1.58. Each draft depth costs ~1.9 ms GPU at B=1
+(lm_head 1.14 ms + MTP layer / fc 0.6 ms + top-K); host round trips between passes are ~0.08 ms, so
+folding the drafts into one graph would save < 1% (not done). Top-K of few rows is now split into
+segments (135 -> ~20 us per pass).
+
+Policy (worker): per step k = argmax over k in 0..kmax of (1 + sum_j prod_{i<=j} a_i) / ratio(B, k)
+with per-depth acceptance EMAs a_i and the measured ratio (online per (B, k), the table above until
+measured); plain needs a 3% margin; every 64 steps a probe one depth deeper (or MTP when plain wins).
+Drafts already made are always verified (they cost nothing more), the depth decision applies to the
+next drafts. In practice: k=3 for B <= ~8, k=2 around 8-12, k=1 for 12-32, plain > 32.
+
+Server e2e (loadtest.py, temp 0.7, no thinking, 64 slots; same session) tok/s aggregate, MTP off / k=1 /
+adaptive k<=3: 1x256 31.2 / 50.3 / 62.3, 4x512 114 / 173 / 202, 8x512 207 / 310 / 356, 16x512 358 / 495
+/ 494, 32x512 563 / 641 / 638, 64x256 708 / 707 / 707 (worker: 0.99 drafts accepted per spec step,
+depth acceptance 0.83 / 0.70 / 0.66 at T=0.7). Server: as above + `--mtp-k 3` (default).
+
+Correctness: `qwen_eval --mtp-test` greedy MTP == plain greedy for k = 1, 2, 3 on wiki / pg19 / code
+(16 prompts each) + 8 chat-thinking prompts, alone and batched (k=3 x 256 tokens, k=1/2 x 128 tokens:
+all identical); `qwen_batch_tests` q_delta_bt T = 2/3/4 bit-identical (outputs, final + snapshot
+states and rings), split top-K, sampling rule k = 1..3; server greedy MTP (k=3 adaptive) vs off:
+1x256, 1x256 thinking, 8x256, 16x256 thinking identical text.
 
 ## Pending / open issues
 
