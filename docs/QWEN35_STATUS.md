@@ -259,6 +259,91 @@ all identical); `qwen_batch_tests` q_delta_bt T = 2/3/4 bit-identical (outputs, 
 states and rings), split top-K, sampling rule k = 1..3; server greedy MTP (k=3 adaptive) vs off:
 1x256, 1x256 thinking, 8x256, 16x256 thinking identical text.
 
+### Prefix cache (qwen_worker, default on; 2026-11-26)
+
+Agentic multi-turn traffic re-sent whole conversations every turn (live log: prompt p50 43k / p90 92k,
+TTFT p50 24.7 s / p90 73.8 s, no cache). Now a request resumes from the deepest cached point of its
+common token prefix and prefills only the tail.
+
+Design (reused vs new):
+- Reused: `PrefixCache` (behemoth_server's index: LRU slots, ref-counted host pages, leases, superseding
+  next turn with page sharing, GPU tier take/reclaim), the host-arena recipe (pinned, NUMA-bound to each
+  GPU's node, allocated in full at startup -> no hipHostMalloc while serving; MES TLB incident) and the
+  pack-kernel + copy-engine transfer scheme. Extended with a page-size option (64 here) and a
+  **resume-point mode**: DeltaNet layers cannot resume from KV alone, so a slot lists points (positions
+  with a state snapshot = conv ring + recurrent state of all 48 DeltaNet layers + the MTP hidden row,
+  79.4 MB per GPU) in ref-counted host snapshot buffers; lookup = deepest point <= min(LCP, prompt-1).
+  Points are inherited by the superseding next turn, deduplicated across slots (same position + same
+  tokens -> shared snapshot, e.g. a common system prompt), trimmed to 8 per slot (shallowest 6 + deepest 2).
+- New: **split-invariant serving prefill**: flash attention for every piece length (was split-K for
+  < 16 rows); with the row-count-invariant GEMMs / bf16 AR / sequential fp32 DeltaNet scan, a row's bits no
+  longer depend on where the prompt is cut. So restore + tail prefill == cold prefill bit for bit,
+  snapshots can be taken at any position, and the prefill can be cut freely (decode-priority cap).
+- Snapshot points: prompt end, branch point (LCP with the cache when >= resume + 256: the next session
+  sharing that prefix resumes exactly there), 2048 * 2^k <= 32768, and the prefilled part of a request
+  cancelled mid-prefill. The prefill is split at points; a snapshot is a stream-ordered D2D copy into one
+  of 16 GPU snapshot entries.
+- Insert at prompt end (not at finish): new KV pages (from the partial page after the restored prefix
+  on) and new snapshots are copied to host while the request decodes; at sequence end its pool pages
+  become the GPU tier (reclaimed LRU through a pool reclaim hook before any request fails). GPU-tier
+  hit = page-table takeover (no copy) + snapshot D2D or H2D (6 ms); host hit = page unpack (25 GB/s per
+  GPU) + snapshot H2D. MTP: the MTP K/V row of position p-1 is rewritten with the new next token.
+- Restores never stall decoding: a restoring request is skipped by the scheduler until its copies land.
+- Decode priority: while sequences decode, a prefill pass is capped at `--decode-prefill-cost` row
+  equivalents (row at context c costs 1 + c/16384; default 1024; 0 = old one-chunk-per-step).
+
+Flags (worker / server): `--prefix-cache 0|1` (1), `--prefix-cache-host-gb` (96, both GPUs),
+`--prefix-cache-slots` (32), `--prefix-cache-min-tokens` (512), worker only: `--prefix-cache-snaps` (128
+host snapshots), `--prefix-cache-gpu-snaps` (16), `--prefix-cache-points` (8), `--prefix-cache-gpu 0|1`;
+`--decode-prefill-cost`. start_server.sh env: PC, PC_GB, DPC. Stats: `GET /stats` (hits, GPU-tier /
+host restores, tokens reused, hit ratio, save/restore ms, host / GPU usage, evictions, shared points...);
+per request `cached N tok (gpu|host ms)` in the log; `usage.prompt_tokens_details.cached_tokens`;
+`stream_options.include_usage`.
+
+Memory: host 96 GB pinned at startup (42 s; 33,434 KV pages = 2.14M tokens + 128 snapshots of 159 MB,
+both GPUs); 35.4 KB per token on host. GPU: 16 snapshot entries + 2 x 36 MB staging = 1.34 GB per GPU ->
+KV pool 711k -> 635k tokens (16 slots, 200k ctx, fp8, MTP 16).
+
+Correctness: `qwen_eval --prefix-test N P FILE` (N/P = 20000/13001, 3000/2048, 700/690): cold prefill
+split at P, P+5, P+13, P+777 == chunk split (logit bits); GPU snapshot + page takeover + tail == cold
+(bits) and greedy identical; host save -> restore into permuted pages + tail == cold (bits); MTP
+speculative greedy after the host restore == cold plain greedy. qwen_batch_tests: flash split invariance
+(pieces 1..100 rows, pos 0 / 4097 / 20000) bit-identical, KV page pack/unpack round trip.
+behemoth_tests prefix_cache_points (matching at points, prompt-1 cap, inheritance, sharing, trim,
+covered, snapshot cap eviction with leases, GPU copies, attach). Agent replay (24 turns, 6.9k -> 102k
+tokens, tool calls answered with real source files): **greedy outputs 24/24 identical cache on vs off**.
+
+Results (live server, real agent traffic running concurrently, so absolute times are noisy):
+
+| turn 1 tokens | turn 1 TTFT (cold) | turn 2 TTFT cache off | turn 2 TTFT cache on (cached) |
+|---|---:|---:|---:|
+| 2.4k | 0.96-3.0 s | 0.92 s | 0.10-0.74 s (2399) |
+| 8.1k | 3.2-12.1 s | 3.21 s | 0.12-0.15 s (8094) |
+| 27.9k | 13.6-19.2 s | 80.6 s | 0.28 s (27918) |
+| 91.9k | 136.9-143.8 s | 77.3 s | 0.59-0.93 s (91940) |
+
+Agent replay: cache on 23/23 later turns hit, 92.4 % of all prompt tokens reused, mean TTFT 11.1 s;
+cache off mean TTFT 54.4 s (turns at 94-102k: 83-159 s off vs 3.4-22 s on). With the cache the TTFT is
+the new tail (tool result 1-20k tokens, prefilled at up to 100k context, capped while others decode).
+Copies: save 204 pages 8.6 ms (27 GB/s per GPU), restore 8.9 ms (26 GB/s), snapshot save / restore 3.3 /
+3.5 ms. Live users after deploy: e.g. 102,704-token turn resumed 100,837 tokens from the GPU tier, TTFT
+10.5 s (TTFT of the previous turn without a usable point: 256 s).
+
+ITL (4 background streams + live users, step gaps): during a 60k cold prefill with the cap, max step gap
+472 ms (outside events p90 80 ms); restores (8k / 32k / 60k): max gap 168 / 256 ms. Not measured
+cleanly against the old scheduler (the baseline run was cut short to give users the cache back); the
+live baseline showed 2-4 tok/s decode for requests running next to 96-102k cold prefills.
+
+Open: (1) one big uncached prefill still dominates a step: the cap trades its TTFT (81k tail: 256 s with
+the cap while others decode) for decode latency; better: a per-step time budget from a measured cost
+model, round-robin pieces of several prefilling requests, and split-K flash attention for long-context
+prefill (attention, not GEMM, dominates at 100k). (2) The cache is RAM-only: lost on restart (a 100.8k
+prompt of a conversation whose earlier turns predate the restart matched only the 19.2k prefix it
+shares with other sessions, through a branch-point snapshot). (3) Generated tokens are not reused (the
+next turn re-prefills the reply; decode-made KV would break bit-identity). (4) Identical retry of a prompt
+resumes at the previous point (no stored last-token logits). (5) Host restores share PCIe with the
+zero-copy all-reduce (decode slowdown during H2D not isolated; GPU-tier hits copy nothing).
+
 ## Pending / open issues
 
 1. **2-bit quality on 0.8B**: +62% wiki / +51% pg19 ppl over bf16 with 4M general calibration tokens
@@ -270,8 +355,8 @@ states and rings), split top-K, sampling rule k = 1..3; server greedy MTP (k=3 a
    `tools/qwen35_gpu_validate.sh`).
 2. **122B-A10B**: full plan (memory/time/disk) in docs/QWEN35.md; FP8 block-scale reading
    implemented; run NOT executed per task instructions.
-3. Runtime is single-GPU / single-sequence (eval); no scheduler/server integration, prefix cache
-   disabled by design for Qwen3.5 (delta state cannot resume from KV pages alone).
+3. (0.8B QTIP path) Runtime is single-GPU / single-sequence (eval); the 27B FP8 serving path has the
+   scheduler / server and the prefix cache with DeltaNet snapshots (section "Prefix cache").
 4. Trainer: rejects Qwen3.5 with a clear "not supported in the trainer yet" error (config/loader
    awareness only, per the task's minimum).
 

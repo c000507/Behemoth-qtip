@@ -97,7 +97,8 @@ y = out_proj(o concat) + x
   prefill via the same kernel looping over positions (correctness first; chunked delta-rule
   (`delta_chunk.hip`) port later if time). Per-sequence state: conv ring f32 `[conv_dim][K]` + S f32
   `[nv][kd*vd]` per linear layer per sequence, managed next to the KV page pool (separate pool; freed on
-  sequence end). **Prefix cache disabled for Qwen3.5** (delta state snapshotting is the follow-up).
+  sequence end). Prefix cache: done for the 27B serving path (qwen_worker) with DeltaNet state snapshots,
+see QWEN35_STATUS.md "Prefix cache".
 - MoE: router softmax top-8 renorm (fp32), routed experts as bf16 GEMV per active token initially,
   shared expert with sigmoid gate. (Quantized experts via the same QTIP GEMV as dense once Hessians
   land.)
@@ -129,9 +130,11 @@ are done and stable.
   concurrent sequences, paged/allocated from a pool on first token, freed on finish/preempt-restore.
 - Interaction with preemption: delta state saved to host with the sequence's other state (KV pages
   already round-trip via host tiers).
-- Prefix cache: disabled for Qwen3.5 initially (`--prefix-cache` ignored with a warning), because a
-  KV-page hit is not enough to resume a DeltaNet stack (needs S+conv snapshot at the same position).
-  Follow-up: snapshot S+conv at prefix boundaries (nmoe keeps 4 checkpoint slots; same idea).
+- Prefix cache (implemented for the serving runtime, 2026-11-26, QWEN35_STATUS.md "Prefix cache"): a
+  KV-page hit alone cannot resume a DeltaNet stack, so the cache resumes only at positions with a S+conv
+  snapshot (prompt end, branch point, 2048*2^k, cancel), reusing behemoth's PrefixCache in a
+  resume-point mode; the serving prefill was made split invariant so a resume is bit-identical to a
+  cold prefill.
 
 ## Test plan
 

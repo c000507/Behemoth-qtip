@@ -207,9 +207,13 @@ def mode_itl(a):
                     "messages": [{"role": "user", "content": f"Stream {i}: write a long story about a lighthouse keeper."}],
                     "chat_template_kwargs": {"enable_thinking": False}}
             r = stream_chat(a.url, body)
-            with lock:
-                for t0, t1 in zip(r["times"], r["times"][1:]):
-                    gaps.append((t1, t1 - t0))
+            with lock:  # step gaps: MTP emits several tokens per step (SSE chunks < 3 ms apart = one step)
+                last = None
+                for t in r["times"]:
+                    if last is not None and t - last >= 0.003:
+                        gaps.append((t, t - last))
+                    if last is None or t - last >= 0.003:
+                        last = t
 
     th = [threading.Thread(target=bg, args=(i,), daemon=True) for i in range(a.streams)]
     for t in th:
