@@ -1003,10 +1003,10 @@ __global__ __launch_bounds__(256) void delta_b_kernel(const float *__restrict__ 
                                                       const int *__restrict__ meta, int bmax, int conv_dim,
                                                       int value_dim, int nk, int nv, int K, float eps) {
     const int hv = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
-    const int slot = meta[bmax + b], pos = meta[2 * bmax + b], sidx = meta[3 * bmax + b];
+    const int pos = meta[2 * bmax + b], sidx = meta[3 * bmax + b];
     const int kh = hv / (nv / nk), key_dim = nk * 128;
     const float *row = qkvz + long(b) * W;
-    float *rg = ring + long(slot) * conv_dim * K;
+    float *rg = ring + long(sidx) * conv_dim * K;  // the conv ring follows the state entry
     __shared__ float sq[128], sk[128], sv[128], red[8];
     // causal conv of this head's q / k (threads < 128) and v (threads >= 128) channel
     float cq = 0.f, ck = 0.f;
@@ -1094,15 +1094,16 @@ __global__ __launch_bounds__(256) void delta_b_kernel(const float *__restrict__ 
 // Speculative verify: T consecutive rows per sequence (rows g*T .. g*T+T-1 of one slot, positions
 // pos, pos+1, ..). Same arithmetic per step as delta_b_kernel (bit-identical to T single steps).
 // Conv pass: one thread per (channel, sequence), the T steps in order (ring per slot as delta_b);
-// conv outputs (silu) -> cv [rows][conv_dim].
+// conv outputs (silu) -> cv [rows][conv_dim]. The ring is indexed by state entry (meta[3]) like S; the
+// ring after step t < T-1 is copied to the snapshot entry meta[4*bmax + g*T + t] (so a rejected
+// draft restores ring and state together by switching the slot's entry).
 __global__ __launch_bounds__(256) void delta_conv_t_kernel(const float *__restrict__ qkvz, long W,
                                                            const uint16_t *__restrict__ conv_w, float *__restrict__ ring,
                                                            float *__restrict__ cv, const int *__restrict__ meta, int bmax,
                                                            int T, int conv_dim, int K) {
     const int c = blockIdx.x * 256 + threadIdx.x, g = blockIdx.y;
     if (c >= conv_dim) return;
-    const int slot = meta[bmax + g * T];
-    float *rg = ring + long(slot) * conv_dim * K;
+    float *rg = ring + long(meta[3 * bmax + g * T]) * conv_dim * K;
     for (int t = 0; t < T; ++t) {
         const int b = g * T + t, pos = meta[2 * bmax + b];
         const float x = qkvz[long(b) * W + c];
@@ -1114,6 +1115,10 @@ __global__ __launch_bounds__(256) void delta_conv_t_kernel(const float *__restri
         a += x * bf2f(conv_w[long(c) * K + K - 1]);
         cv[long(b) * conv_dim + c] = silu_d(a);
         rg[long(c) * K + (pos % K)] = x;
+        if (t + 1 < T) {
+            float *sn = ring + long(meta[4 * bmax + b]) * conv_dim * K;
+            for (int k = 0; k < K; ++k) sn[long(c) * K + k] = rg[long(c) * K + k];
+        }
     }
 }
 // Recurrence: grid (nv, sequences). State read once from S[meta[3*bmax + g*T]] (f32), kept in
@@ -1216,9 +1221,16 @@ __device__ __forceinline__ uint32_t fkey(float f) {
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
-__global__ __launch_bounds__(1024) void topk_kernel(const float *__restrict__ logits, int V, int K, int voff,
+// Block b: row b / S, segment b % S (CL elements; ids from ids_in when set, else position + voff), output
+// row b (stride ostride). S > 1: first stage of a split top-K (segment candidates, merged by a second
+// launch with S = 1 over the S*K candidates).
+__global__ __launch_bounds__(1024) void topk_kernel(const float *__restrict__ logits, long rstride, int Vrow, int CL, int S,
+                                                    const int *__restrict__ ids_in, int K, int voff,
                                                     float *__restrict__ oval, int *__restrict__ oid, int ostride) {
-    const float *x = logits + long(blockIdx.x) * V;
+    const int row = int(blockIdx.x) / S, seg = int(blockIdx.x) % S;
+    const long base = long(row) * rstride + long(seg) * CL;
+    const float *x = logits + base;
+    const int V = min(CL, Vrow - seg * CL);
     __shared__ unsigned hist[256];
     __shared__ uint32_t s_prefix, s_mask;
     __shared__ int s_need, cgt, ceq;
@@ -1264,15 +1276,16 @@ __global__ __launch_bounds__(1024) void topk_kernel(const float *__restrict__ lo
     int *oi = oid + long(blockIdx.x) * ostride;
     for (int i = threadIdx.x; i < V; i += 1024) {
         const uint32_t k = fkey(x[i]);
+        const int id = ids_in ? ids_in[base + i] : seg * CL + i + voff;
         if (k > T) {
             const int p = atomicAdd(&cgt, 1);
             ov[p] = x[i];
-            oi[p] = i + voff;
+            oi[p] = id;
         } else if (k == T) {
             const int p = atomicAdd(&ceq, 1);
             if (p < need) {
                 ov[ngt + p] = x[i];
-                oi[ngt + p] = i + voff;
+                oi[ngt + p] = id;
             }
         }
     }
@@ -1368,7 +1381,22 @@ void q_rows_scatter(const uint16_t *src, int n, const int *idx, uint16_t *dst, i
 }
 void q_topk(const float *logits, int rows, int V, int K, int voff, float *oval, int *oid, int ostride, hipStream_t st) {
     if (K > 64 || K < 1) throw std::runtime_error("q_topk: K <= 64");
-    topk_kernel<<<unsigned(rows), 1024, 0, st>>>(logits, V, K, voff, oval, oid, ostride);
+    topk_kernel<<<unsigned(rows), 1024, 0, st>>>(logits, V, V, V, 1, nullptr, K, voff, oval, oid, ostride);
+    HIP_CHECK(hipGetLastError());
+}
+int q_topk_scratch(int K) { return 64 * K; }
+void q_topk(const float *logits, int rows, int V, int K, int voff, float *oval, int *oid, int ostride, float *sv, int *si,
+            hipStream_t st) {
+    // few rows: one block per row would leave the GPU idle (~135 us for a 124k row): split each row into
+    // S segments (>= 64 blocks in all), top-K per segment, then top-K of the S*K candidates
+    int S = rows >= 32 ? 1 : std::min(32, 64 / rows);
+    while (S > 1 && (V + S - 1) / S < 4 * K) S /= 2;
+    if (S == 1 || !sv || !si) return q_topk(logits, rows, V, K, voff, oval, oid, ostride, st);
+    if (K > 64 || K < 1) throw std::runtime_error("q_topk: K <= 64");
+    const int CL = (V + S - 1) / S;
+    topk_kernel<<<unsigned(rows * S), 1024, 0, st>>>(logits, V, V, CL, S, nullptr, K, voff, sv, si, K);
+    HIP_CHECK(hipGetLastError());
+    topk_kernel<<<unsigned(rows), 1024, 0, st>>>(sv, long(S) * K, S * K, S * K, 1, si, K, 0, oval, oid, ostride);
     HIP_CHECK(hipGetLastError());
 }
 }  // namespace behemoth

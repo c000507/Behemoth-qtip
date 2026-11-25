@@ -113,10 +113,18 @@ class QwenModel {
     int mtp_seqs() const;  // max sequences per decode_verify
     // cand [2n][topk()]: row 2i = candidates after last (verifies drafts[i]), 2i+1 = after the draft.
     bool decode_verify(const int *slots, const int *tokens, const int *drafts, int n, QwenCand *cand);
-    // accepted[i] (i over the last decode_verify's sequences): 1 commits last + draft, 0 commits last only.
+    // k drafts per sequence (drafts [n][k], k <= 3): rows [last, d1..dk] in one pass; cand [n*(k+1)][topk()]
+    // (row i*(k+1)+t = candidates after the t-th row, verifies drafts[i][t]). n <= verify_max(k).
+    bool decode_verify(const int *slots, const int *tokens, const int *drafts, int n, int k, QwenCand *cand);
+    int verify_max(int k) const;  // max sequences per decode_verify with k drafts (rows and snapshot entries)
+    // accepted[i] (i over the last decode_verify's sequences): number of accepted drafts j (0..k);
+    // commits last + the first j drafts.
     void spec_accept(const int *accepted);
-    // cand [n][topk()]: MTP candidates for the token after last[i] (draft distribution).
+    // cand [n][topk()]: MTP candidates for the token after last[i] (draft distribution, depth 1).
     bool mtp_draft(const int *slots, const int *last, int n, QwenCand *cand);
+    // chained draft: candidates for the next draft depth (prev[i] = the draft token just chosen for
+    // slots[i]); the MTP layer is applied again to its own output hidden (as vLLM for k > MTP layers).
+    bool mtp_draft_more(const int *slots, const int *prev, int n, QwenCand *cand);
 };
 
 }  // namespace behemoth

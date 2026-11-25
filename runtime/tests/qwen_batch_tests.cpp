@@ -1,6 +1,7 @@
 // GPU tests for src/qwen_batch.hip: activation fp8 quantisation and the W8A8 WMMA GEMMs against a
 // double-precision CPU reference built from the same quantised operands; batch invariance of the
 // decode GEMM (a row's bits do not depend on the other rows / the row count).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include "behemoth/gpu.hpp"
 #include "behemoth/qwen_batch.hpp"
 #include "behemoth/qwen_kernels.hpp"
+#include "behemoth/qwen_spec.hpp"
 
 using namespace behemoth;
 
@@ -395,13 +397,14 @@ static void test_kv_write_fp8(std::mt19937 &rng) {
 }
 
 // speculative verify DeltaNet: q_delta_bt (T rows per sequence, snapshots) is bit-identical to T
-// single q_delta_b steps (outputs, ring, final state and the intermediate snapshot states)
+// single q_delta_b steps (outputs, final ring + state and the intermediate ring + state snapshots; the
+// ring is indexed by state entry)
 static void test_delta_bt(int nseq, int T, std::mt19937 &rng) {
     const int nk = 8, nv = 24, conv_dim = 2 * nk * 128 + nv * 128, value_dim = nv * 128, K = 4;
     const long W = long(conv_dim) + value_dim + 2 * nv;
     const int slots = nseq + 2, entries = slots + nseq * (T - 1) + 1, bmax = 64;
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<float> qkvz(size_t(nseq) * T * W), ring(size_t(slots) * conv_dim * K), S(size_t(entries) * nv * 128 * 128),
+    std::vector<float> qkvz(size_t(nseq) * T * W), ring(size_t(entries) * conv_dim * K), S(size_t(entries) * nv * 128 * 128),
         adt(size_t(2 * nv));
     for (auto &x : qkvz) x = nd(rng);
     for (auto &x : ring) x = nd(rng);
@@ -442,7 +445,7 @@ static void test_delta_bt(int nseq, int T, std::mt19937 &rng) {
     dring.upload(ring);
     dS.upload(S);
     std::vector<uint16_t> o_ref(size_t(nseq) * T * value_dim);
-    std::vector<float> s_ref = S;
+    std::vector<float> s_ref = S, r_ref = ring;
     DeviceBuffer<float> dqt(size_t(nseq) * W);
     DeviceBuffer<uint16_t> ot(size_t(nseq) * value_dim);
     for (int t = 0; t < T; ++t) {
@@ -461,19 +464,115 @@ static void test_delta_bt(int nseq, int T, std::mt19937 &rng) {
         HIP_CHECK(hipDeviceSynchronize());
         const auto o = ot.download();
         const auto sn = dS.download();
+        const auto rn = dring.download();
         for (int g = 0; g < nseq; ++g) {
             std::copy(o.begin() + long(g) * value_dim, o.begin() + long(g + 1) * value_dim,
                       o_ref.begin() + long(g * T + t) * value_dim);
             const size_t E = size_t(nv) * 128 * 128;
             const size_t dst = t + 1 < T ? size_t(slots + g * (T - 1) + t) : size_t(g + 1);
             std::copy(sn.begin() + long(size_t(g + 1) * E), sn.begin() + long(size_t(g + 2) * E), s_ref.begin() + long(dst * E));
+            const size_t RE = size_t(conv_dim) * K;
+            std::copy(rn.begin() + long(size_t(g + 1) * RE), rn.begin() + long(size_t(g + 2) * RE), r_ref.begin() + long(dst * RE));
         }
     }
-    const auto r_ref = dring.download();
     CHECK(std::memcmp(o_bt.data(), o_ref.data(), o_ref.size() * 2) == 0, "delta_bt T %d out != q_delta_b steps", T);
     CHECK(std::memcmp(r_bt.data(), r_ref.data(), r_ref.size() * 4) == 0, "delta_bt T %d ring != q_delta_b steps", T);
     CHECK(std::memcmp(s_bt.data(), s_ref.data(), s_ref.size() * 4) == 0, "delta_bt T %d states != q_delta_b steps", T);
     std::printf("delta_bt nseq %d T %d: bit-identical to %d q_delta_b steps\n", nseq, T, T);
+}
+// split top-K (few rows: segments + merge) returns the same candidate set as one block per row
+static void test_topk_split(int rows, std::mt19937 &rng) {
+    const int V = 124160, K = 64, voff = 1000;
+    std::normal_distribution<float> nd(0.f, 3.f);
+    std::vector<float> x(size_t(rows) * V);
+    for (auto &v : x) v = nd(rng);
+    DeviceBuffer<float> dx, ov1(size_t(rows) * K), ov2(size_t(rows) * K), sv(size_t(q_topk_scratch(K)));
+    DeviceBuffer<int> oi1(size_t(rows) * K), oi2(size_t(rows) * K), si(size_t(q_topk_scratch(K)));
+    dx.upload(x);
+    q_topk(dx.data(), rows, V, K, voff, ov1.data(), oi1.data(), K, nullptr);
+    q_topk(dx.data(), rows, V, K, voff, ov2.data(), oi2.data(), K, sv.data(), si.data(), nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    auto a = oi1.download(), b = oi2.download();
+    auto va = ov1.download(), vb = ov2.download();
+    int bad = 0;
+    for (int r = 0; r < rows; ++r) {
+        std::vector<std::pair<int, float>> pa, pb;
+        for (int k = 0; k < K; ++k) {
+            pa.push_back({a[size_t(r * K + k)], va[size_t(r * K + k)]});
+            pb.push_back({b[size_t(r * K + k)], vb[size_t(r * K + k)]});
+        }
+        std::sort(pa.begin(), pa.end());
+        std::sort(pb.begin(), pb.end());
+        for (int k = 0; k < K; ++k) {
+            const int id = pa[size_t(k)].first;
+            if (id != pb[size_t(k)].first || pa[size_t(k)].second != pb[size_t(k)].second ||
+                x[size_t(r) * V + size_t(id - voff)] != pa[size_t(k)].second)
+                ++bad;
+        }
+    }
+    CHECK(bad == 0, "topk split rows %d: %d candidates differ", rows, bad);
+    std::printf("topk split rows %d: same candidates as the one-block top-K\n", rows);
+}
+// chained-draft speculative sampling (qwen_spec.hpp): Monte Carlo on a toy autoregressive target / draft
+// pair over 4 tokens; the emitted sequence (completed to k+1 tokens by plain target sampling after an
+// early stop) must follow the target's joint distribution
+static void test_spec_sampling(int k) {
+    const int V = 4, N = 400000;
+    auto dist = [&](unsigned salt, const std::vector<int> &pre, bool draft) {
+        unsigned h = salt * 2654435761u + (draft ? 977u : 0u);
+        for (int t : pre) h = (h ^ unsigned(t + 1)) * 16777619u;
+        std::mt19937 g(h);
+        SpecDist d;
+        double tot = 0;
+        for (int i = 0; i < V; ++i) {
+            double w = std::uniform_real_distribution<double>(0.05, 1.0)(g);
+            if (draft && (g() % 4) == 0) w = 0;  // draft misses some tokens (residual path)
+            if (!draft && (g() % 6) == 0) w = 0;  // target excludes some (top-k / top-p cuts)
+            d.push_back({i, w});
+            tot += w;
+        }
+        if (tot <= 0) d[0].second = tot = 1;
+        SpecDist o;
+        for (auto &e : d)
+            if (e.second > 0) o.push_back({e.first, e.second / tot});
+        return o;
+    };
+    const int L = k + 1;
+    std::vector<double> cnt(size_t(std::pow(V, L)), 0.0), ref(cnt.size(), 0.0);
+    std::mt19937_64 rng(1234 + k);
+    long accepted = 0;
+    for (int n = 0; n < N; ++n) {
+        std::vector<int> d, pre;
+        std::vector<SpecDist> q, p;
+        for (int t = 0; t < k; ++t) {
+            q.push_back(dist(1, d, true));
+            d.push_back(spec_draw(q.back(), rng));
+        }
+        for (int t = 0; t <= k; ++t) p.push_back(dist(1, std::vector<int>(d.begin(), d.begin() + t), false));
+        std::vector<int> out;
+        accepted += spec_verify(p, d, q, false, rng, out);
+        while (int(out.size()) < L) out.push_back(spec_draw(dist(1, out, false), rng));
+        size_t idx = 0;
+        for (int t = 0; t < L; ++t) idx = idx * V + size_t(out[size_t(t)]);
+        cnt[idx] += 1;
+    }
+    double maxz = 0;
+    for (size_t idx = 0; idx < ref.size(); ++idx) {
+        std::vector<int> seq(static_cast<size_t>(L));
+        size_t x = idx;
+        for (int t = L - 1; t >= 0; --t) {
+            seq[size_t(t)] = int(x % V);
+            x /= V;
+        }
+        double pr = 1;
+        for (int t = 0; t < L; ++t) pr *= spec_prob(dist(1, std::vector<int>(seq.begin(), seq.begin() + t), false), seq[size_t(t)]);
+        const double f = cnt[idx] / N, sd = std::sqrt(std::max(pr * (1 - pr), 1e-12) / N);
+        if (pr == 0 && cnt[idx] > 0) maxz = 1e9;
+        else if (pr > 0) maxz = std::max(maxz, std::fabs(f - pr) / sd);
+    }
+    CHECK(maxz < 5.0, "spec sampling k %d: emitted joint deviates from the target (max z %.2f)", k, maxz);
+    std::printf("spec sampling k %d: %d trials, %.2f drafts accepted / step, joint of %d tokens == target (max z %.2f)\n",
+                k, N, double(accepted) / N, L, maxz);
 }
 int main() {
     int ndev = 0;
@@ -501,6 +600,9 @@ int main() {
     test_kv_write_fp8(rng);
     test_delta_bt(3, 2, rng);
     test_delta_bt(5, 3, rng);
+    test_delta_bt(4, 4, rng);
+    for (int r : {1, 3, 8, 16, 31, 40}) test_topk_split(r, rng);
+    for (int k = 1; k <= 3; ++k) test_spec_sampling(k);
     std::printf(fails ? "%d FAILURES\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

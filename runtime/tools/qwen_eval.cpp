@@ -28,59 +28,112 @@ static std::vector<int> load_tokens(const std::string &path) {
     return t;
 }
 
-// Greedy speculative decoding (MTP draft k = 1) of n prefilled sequences: last[i] = the token sampled
-// from the prefill, generates until every sequence has >= G tokens (out[i] starts with last[i]).
+// Greedy speculative decoding (MTP, k chained drafts per verify) of n prefilled sequences: last[i] =
+// the token sampled from the prefill, generates until every sequence has >= G tokens (out[i] starts
+// with last[i]). depth >= k: chained drafts computed per step (depth > k: measured only, not verified);
+// per-depth conditional acceptance against the produced (greedy) output -> dv / da.
 struct SpecStats {
     long verified = 0, accepted = 0, steps = 0;
+    long dv[8] = {}, da[8] = {};  // depth j: drafts whose depths < j all matched / of those, j matched
+    double t_verify = 0, t_draft = 0, t_more = 0;  // wall time in decode_verify / mtp_draft / mtp_draft_more
+    void print_depths(const char *what) const {
+        std::printf("  depth acceptance (%s):", what);
+        double cum = 1;
+        for (int j = 1; j < 8 && dv[j] > 0; ++j) {
+            const double a = double(da[j]) / double(dv[j]);
+            cum *= a;
+            std::printf(" d%d %.3f (%ld/%ld, cum %.3f)", j, a, da[j], dv[j], cum);
+        }
+        std::printf("\n");
+    }
 };
+static int g_mtp_k = 1, g_mtp_depth = 0;
 static void spec_greedy(behemoth::QwenModel &m, const std::vector<int> &slots, std::vector<int> last, int G,
-                        std::vector<std::vector<int>> &out, SpecStats &ss) {
-    const int K = m.topk();
+                        std::vector<std::vector<int>> &out, SpecStats &ss, int k = -1, int depth = -1) {
+    if (k < 0) k = g_mtp_k;
+    if (depth < 0) depth = g_mtp_depth;
+    depth = std::max(depth, k);
+    const int K = m.topk(), T = k + 1;
     const size_t n = slots.size();
     out.assign(n, {});
     for (size_t i = 0; i < n; ++i) out[i].push_back(last[i]);
-    std::vector<behemoth::QwenCand> dc(n * K), vc(2 * n * K);
-    std::vector<int> draft(n);
-    m.mtp_draft(slots.data(), last.data(), int(n), dc.data());
-    for (size_t i = 0; i < n; ++i) draft[i] = dc[i * K].id;
+    std::vector<behemoth::QwenCand> dc(n * K), vc(size_t(T) * n * K);
+    std::vector<std::vector<int>> draft(n);
+    struct Rec {
+        size_t seq, o;
+        std::vector<int> d;
+    };
+    std::vector<Rec> recs;
+    auto make_drafts = [&](const std::vector<size_t> &act) {
+        std::vector<int> s, l;
+        for (size_t i : act) {
+            s.push_back(slots[i]);
+            l.push_back(last[i]);
+            draft[i].clear();
+        }
+        double t0 = behemoth_now();
+        m.mtp_draft(s.data(), l.data(), int(act.size()), dc.data());
+        ss.t_draft += behemoth_now() - t0;
+        for (size_t j = 0; j < act.size(); ++j) draft[act[j]].push_back(dc[j * K].id);
+        t0 = behemoth_now();
+        for (int d = 1; d < depth; ++d) {
+            std::vector<int> pv;
+            for (size_t i : act) pv.push_back(draft[i].back());
+            if (!m.mtp_draft_more(s.data(), pv.data(), int(act.size()), dc.data()))
+                throw std::runtime_error("mtp_draft_more: out of KV pages");
+            for (size_t j = 0; j < act.size(); ++j) draft[act[j]].push_back(dc[j * K].id);
+        }
+        ss.t_more += behemoth_now() - t0;
+        for (size_t i : act) recs.push_back({i, out[i].size() - 1, draft[i]});
+    };
+    {
+        std::vector<size_t> all;
+        for (size_t i = 0; i < n; ++i) all.push_back(i);
+        make_drafts(all);
+    }
     while (true) {
         std::vector<size_t> act;
         for (size_t i = 0; i < n; ++i)
             if (int(out[i].size()) < G) act.push_back(i);
         if (act.empty()) break;
-        std::vector<int> s, t, d, acc, l;
+        std::vector<int> s, t, d;
         for (size_t i : act) {
             s.push_back(slots[i]);
             t.push_back(last[i]);
-            d.push_back(draft[i]);
+            for (int j = 0; j < k; ++j) d.push_back(draft[i][size_t(j)]);
         }
-        const int na = int(act.size());
-        for (int j0 = 0; j0 < na; j0 += m.mtp_seqs()) {  // verify passes of <= mtp_seqs sequences
-            const int nj = std::min(m.mtp_seqs(), na - j0);
-            if (!m.decode_verify(s.data() + j0, t.data() + j0, d.data() + j0, nj, vc.data()))
+        const int na = int(act.size()), vm = m.verify_max(k);
+        for (int j0 = 0; j0 < na; j0 += vm) {  // verify passes of <= verify_max(k) sequences
+            const int nj = std::min(vm, na - j0);
+            const double tv = behemoth_now();
+            if (!m.decode_verify(s.data() + j0, t.data() + j0, d.data() + size_t(j0) * k, nj, k, vc.data()))
                 throw std::runtime_error("decode_verify: out of KV pages");
+            ss.t_verify += behemoth_now() - tv;
             std::vector<int> a(static_cast<size_t>(nj));
             for (int j = 0; j < nj; ++j) {
                 const size_t i = act[size_t(j0 + j)];
-                const int t1 = vc[size_t(2 * j) * K].id;
-                a[size_t(j)] = t1 == draft[i];
+                const behemoth::QwenCand *c = vc.data() + size_t(T) * j * K;
+                int acc = 0;
+                while (acc < k && c[size_t(acc) * K].id == draft[i][size_t(acc)]) ++acc;
+                a[size_t(j)] = acc;
                 ++ss.verified;
-                if (a[size_t(j)]) {
-                    ++ss.accepted;
-                    out[i].push_back(draft[i]);
-                    last[i] = vc[size_t(2 * j + 1) * K].id;
-                } else {
-                    last[i] = t1;
-                }
+                ss.accepted += acc;
+                for (int q = 0; q < acc; ++q) out[i].push_back(draft[i][size_t(q)]);
+                last[i] = c[size_t(acc) * K].id;
                 out[i].push_back(last[i]);
             }
             m.spec_accept(a.data());
         }
         ++ss.steps;
-        for (size_t i : act) l.push_back(last[i]);
-        m.mtp_draft(s.data(), l.data(), na, dc.data());
-        for (int j = 0; j < na; ++j) draft[act[size_t(j)]] = dc[size_t(j) * K].id;
+        make_drafts(act);
     }
+    for (const Rec &r : recs)
+        for (int j = 1; j <= int(r.d.size()) && j < 8; ++j) {
+            if (r.o + size_t(j) >= out[r.seq].size()) break;
+            ++ss.dv[j];
+            if (r.d[size_t(j - 1)] != out[r.seq][r.o + size_t(j)]) break;
+            ++ss.da[j];
+        }
 }
 
 int main(int argc, char **argv) {
@@ -132,6 +185,8 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--mtp-seqs")) mtp_seqs = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-test")) { mtp_test = std::atoi(next().c_str()); mtp_file = next(); }
         else if (!std::strcmp(argv[i], "--bench-file")) bench_file = next();
+        else if (!std::strcmp(argv[i], "--mtp-k")) g_mtp_k = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--mtp-depth")) g_mtp_depth = std::atoi(next().c_str());
         else { std::fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
     }
     if (model.empty()) {
@@ -220,6 +275,10 @@ int main(int argc, char **argv) {
                                 B, bench_ctx, sstep * 1e3, double(ss.accepted) / double(std::max(1L, ss.verified)),
                                 double(toks_out) / double(B) / double(ss.steps), double(toks_out) / B / (t5 - t4),
                                 double(toks_out) / (t5 - t4), double(toks_out) / (t5 - t4) / (B / step));
+                    ss.print_depths("bench");
+                    std::printf("  per step: verify %.2f ms, draft %.2f ms, chained drafts %.2f ms\n",
+                                ss.t_verify * 1e3 / double(ss.steps), ss.t_draft * 1e3 / double(ss.steps + 1),
+                                ss.t_more * 1e3 / double(ss.steps + 1));
                     std::fflush(stdout);
                     for (int b = 0; b < B; ++b) m.seq_free(b);
                 }
@@ -335,14 +394,23 @@ int main(int argc, char **argv) {
             }
             if (mtp_test > 0 && m.has_mtp()) {  // greedy MTP speculative == greedy plain (alone and batched)
                 std::vector<behemoth::QwenCand> cand(static_cast<size_t>(K));
-                auto src = load_tokens(mtp_file);
                 std::vector<std::vector<int>> prompts;
-                size_t off = 0;
-                for (int i = 0; i < mtp_test; ++i) {
-                    const size_t len = size_t(17 + (i * 97) % 900);
-                    if (off + len > src.size()) off = 0;
-                    prompts.emplace_back(src.begin() + long(off), src.begin() + long(off + len));
-                    off += len;
+                if (mtp_file.find(',') != std::string::npos) {  // a,b,c: each file is one prompt (chat)
+                    for (size_t p0 = 0; p0 < mtp_file.size() && int(prompts.size()) < mtp_test;) {
+                        size_t p1 = mtp_file.find(',', p0);
+                        if (p1 == std::string::npos) p1 = mtp_file.size();
+                        prompts.push_back(load_tokens(mtp_file.substr(p0, p1 - p0)));
+                        p0 = p1 + 1;
+                    }
+                } else {
+                    auto src = load_tokens(mtp_file);
+                    size_t off = 0;
+                    for (int i = 0; i < mtp_test; ++i) {
+                        const size_t len = size_t(17 + (i * 97) % 900);
+                        if (off + len > src.size()) off = 0;
+                        prompts.emplace_back(src.begin() + long(off), src.begin() + long(off + len));
+                        off += len;
+                    }
                 }
                 const int G = btest_gen;
                 std::vector<std::vector<int>> plain(prompts.size());
@@ -373,6 +441,7 @@ int main(int argc, char **argv) {
                                 "(%ld / %ld), %.2f tok/step (%.1f s)\n",
                                 what, prompts.size(), G, same, double(ss.accepted) / double(std::max(1L, ss.verified)),
                                 ss.accepted, ss.verified, double(ss.verified + ss.accepted) / double(std::max(1L, ss.verified)), dt);
+                    ss.print_depths(what);
                 };
                 {  // alone: one sequence at a time
                     std::vector<std::vector<int>> spec(prompts.size());

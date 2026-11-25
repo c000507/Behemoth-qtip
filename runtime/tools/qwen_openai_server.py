@@ -30,7 +30,7 @@ class Worker:
         cmd = [args.worker, "--model", args.model, "--gpus", args.gpus, "--max-context", str(args.max_context),
                "--chunk", str(args.chunk), "--max-seqs", str(args.max_seqs), "--kv", args.kv] + (["--tp"] if args.tp else [])
         if args.mtp:
-            cmd += ["--mtp", "--mtp-seqs", str(args.mtp_seqs), "--mtp-max", str(args.mtp_max)]
+            cmd += ["--mtp", "--mtp-seqs", str(args.mtp_seqs), "--mtp-max", str(args.mtp_max), "--mtp-k", str(args.mtp_k)]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         ready = json.loads(self.p.stdout.readline())
         assert ready.get("ready"), ready
@@ -99,6 +99,7 @@ def main():
     ap.add_argument("--mtp", action="store_true", help="MTP speculative decoding (checkpoint mtp.* head)")
     ap.add_argument("--mtp-seqs", type=int, default=32, help="max sequences per MTP verify pass")
     ap.add_argument("--mtp-max", type=int, default=0, help="MTP only while <= N sequences decode (0: adaptive)")
+    ap.add_argument("--mtp-k", type=int, default=3, help="max chained MTP drafts per step (1..3; adaptive per step)")
     ap.add_argument("--name", default="qwen3.8-27b-fp8")
     args = ap.parse_args()
     tok = AutoTokenizer.from_pretrained(args.model)
@@ -223,7 +224,7 @@ def main():
             dec = info.get("decode_s", 0) or 1e-9
             print(f"{rid}: prompt {len(ids)} tok ttft {info.get('ttft_s', 0):.2f}s, {usage['completion_tokens']} tok "
                   f"in {dec:.2f}s ({usage['completion_tokens'] / dec:.1f} tok/s), {finish}"
-                  + (f", mtp accepted {info['mtp'][0]}/{info['mtp'][1]}" if "mtp" in info else ""), flush=True)
+                  + (f", mtp accepted {info['mtp'][0]} drafts / {info['mtp'][1]} steps" if "mtp" in info else ""), flush=True)
             if stream:
                 chunk({}, finish)
                 self.wfile.write(b"data: [DONE]\n\n")

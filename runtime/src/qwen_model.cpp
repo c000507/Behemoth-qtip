@@ -254,7 +254,9 @@ struct QwenStage {
     LayerW mtpw;                  // the MTP decoder layer (gated full attention + dense MLP, own KV pages)
     Linear mtp_fc;                // fp8 [H][2H]: [enorm(embed(t+1)) | hnorm(h_t)] -> H
     DeviceBuffer<uint16_t> mtp_norm, mtp_enorm, mtp_hnorm;
-    DeviceBuffer<uint16_t> hslot;  // [slots*2][H] post-final-norm hidden of position p at row slot*2 + (p & 1)
+    static constexpr int HS = 4;   // hidden rows kept per slot (>= max draft depth + 1)
+    DeviceBuffer<uint16_t> hslot;  // [slots*HS][H] post-final-norm hidden of position p at row slot*HS + p % HS
+    DeviceBuffer<uint16_t> mchain; // [slots][H] post-norm MTP output of the slot's last draft row (chained drafts)
     DeviceBuffer<uint16_t> mstate, mx, mh;  // MTP residual [R][H], fc input [R][2H], post-norm hidden [R][H]
     DeviceBuffer<int> mtok_d;     // prefill: next tokens of the chunk rows
     std::vector<int> seg_next;    // prefill: next prompt token after each segment (-1: not known yet)
@@ -407,12 +409,14 @@ struct QwenStage {
         for (int L = l_begin; L < l_end; ++L) {
             LayerW &w = layers[size_t(L)];
             if (w.full) continue;
-            w.ring.resize(size_t(slots) * cfg.conv_dim() * cfg.conv_k);
+            w.ring.resize(size_t(entries) * cfg.conv_dim() * cfg.conv_k);  // ring follows the state entry
             w.dstate.resize(size_t(entries) * cfg.lin_nv * cfg.lin_kd * cfg.lin_vd);
         }
         if (has_mtp) {
-            hslot.resize(size_t(slots) * 2 * cfg.hidden);
+            hslot.resize(size_t(slots) * HS * cfg.hidden);
             HIP_CHECK(hipMemset(hslot.data(), 0, hslot.bytes()));
+            mchain.resize(size_t(slots) * cfg.hidden);
+            HIP_CHECK(hipMemset(mchain.data(), 0, mchain.bytes()));
         }
         ptab_d.resize(size_t(slots) * mp);
         HIP_CHECK(hipMemset(ptab_d.data(), 0, ptab_d.bytes()));
@@ -422,7 +426,7 @@ struct QwenStage {
             LayerW &w = layers[size_t(L)];
             if (w.full) continue;
             const size_t rn = size_t(cfg.conv_dim()) * cfg.conv_k, sn = size_t(cfg.lin_nv) * cfg.lin_kd * cfg.lin_vd;
-            HIP_CHECK(hipMemsetAsync(w.ring.data() + slot * rn, 0, rn * 4, stream));
+            HIP_CHECK(hipMemsetAsync(w.ring.data() + size_t(sent(slot)) * rn, 0, rn * 4, stream));
             const size_t es = std::getenv("QWEN_DSTATE_BF16") ? 2 : 4;  // bf16 state: entry e at byte e * sn * 2
             HIP_CHECK(hipMemsetAsync(reinterpret_cast<char *>(w.dstate.data()) + size_t(sent(slot)) * sn * es, 0, sn * es,
                                      stream));
@@ -433,8 +437,8 @@ struct QwenStage {
         const size_t pe = size_t(PAGE) * cfg.nkv * cfg.hd;  // elements per page
         const size_t pk = pe * (kv_k8 ? 1 : 2), pv = pe * (kv_v8 ? 1 : 2), ps = size_t(PAGE) * cfg.nkv;
         if (has_mtp)
-            HIP_CHECK(hipMemcpyAsync(hslot.data() + size_t(dst) * 2 * cfg.hidden, hslot.data() + size_t(src) * 2 * cfg.hidden,
-                                     size_t(2) * cfg.hidden * 2, hipMemcpyDeviceToDevice, stream));
+            HIP_CHECK(hipMemcpyAsync(hslot.data() + size_t(dst) * HS * cfg.hidden, hslot.data() + size_t(src) * HS * cfg.hidden,
+                                     size_t(HS) * cfg.hidden * 2, hipMemcpyDeviceToDevice, stream));
         std::vector<LayerW *> all;
         for (int L = l_begin; L < l_end; ++L) all.push_back(&layers[size_t(L)]);
         if (has_mtp) all.push_back(&mtpw);
@@ -454,7 +458,7 @@ struct QwenStage {
                                                  hipMemcpyDeviceToDevice, stream));
                 }
             } else {
-                HIP_CHECK(hipMemcpyAsync(w.ring.data() + dst * rn, w.ring.data() + src * rn, rn * 4,
+                HIP_CHECK(hipMemcpyAsync(w.ring.data() + size_t(sent(dst)) * rn, w.ring.data() + size_t(sent(src)) * rn, rn * 4,
                                          hipMemcpyDeviceToDevice, stream));
                 const size_t es = std::getenv("QWEN_DSTATE_BF16") ? 2 : 4;
                 char *db = reinterpret_cast<char *>(w.dstate.data());
@@ -472,7 +476,8 @@ struct QwenStage {
     DeviceBuffer<float> dconv;   // verify: DeltaNet conv outputs [bmax][conv_dim]
     DeviceBuffer<uint16_t> bq, bG, battn;
     DeviceBuffer<float> battn_scr, cand_v;
-    DeviceBuffer<int> cand_i;
+    DeviceBuffer<int> cand_i, topk_si;
+    DeviceBuffer<float> topk_sv;  // split top-K scratch (few rows)
     float *cand_vh = nullptr;    // pinned [bmax][TOPK]
     int *cand_ih = nullptr;
     static constexpr int TOPK = 64;
@@ -480,14 +485,15 @@ struct QwenStage {
         hipGraphExec_t exec{};
         unsigned exchanges = 0;
     };
-    std::map<int, Graph> graphs;  // key pass * 1024 + rows
+    std::map<int, Graph> graphs;  // key (pass * 8 + T) * 1024 + rows
     void alloc_batch(int bm);
     // decode passes: PLAIN one token per row (+ MTP KV of the previous position when has_mtp), VERIFY
-    // 2 rows per sequence (last token, draft) with DeltaNet snapshots, MTP draft rows (meta2)
-    enum Pass { PLAIN = 0, VERIFY = 1, MTP = 2 };
+    // T rows per sequence (last token, T-1 drafts) with DeltaNet snapshots, MTP draft rows (meta2;
+    // hidden from hslot), MTPC chained draft rows (meta2; hidden = the slot's previous MTP output)
+    enum Pass { PLAIN = 0, VERIFY = 1, MTP = 2, MTPC = 3 };
     void decode_layer(LayerW &w, int B, const int *meta, int T);
-    void decode_enqueue(int B, int pass);
-    void decode_launch(int B, int pass = PLAIN);  // graph per (pass, bucket) unless QWEN_NO_GRAPH
+    void decode_enqueue(int B, int pass, int T);
+    void decode_launch(int B, int pass = PLAIN, int T = 1);  // graph per (pass, T, bucket) unless QWEN_NO_GRAPH
     void topk_rows(int nrows);  // logits_d rows -> cand (device) -> host
     // candidates of the given state rows (gathered into eX): final norm, lm_head, top-k -> host
     void cand_rows(const std::vector<int> &rows) {
@@ -1017,7 +1023,7 @@ void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0)
     const std::vector<Seg> sv = segs.empty() ? std::vector<Seg>{{slot, pos0, 0, rows}} : segs;
     if (sv.size() > 1 && (c.hd != 256 || std::getenv("QWEN_DELTA_V1") || std::getenv("QWEN_DELTA_STEP")))
         throw std::runtime_error("multi-sequence prefill needs the split attention + DeltaNet v2 kernels");
-    const size_t ring_off = size_t(slot) * c.conv_dim() * c.conv_k;
+    const size_t ring_off = size_t(sent(slot)) * c.conv_dim() * c.conv_k;
     const size_t st_off = size_t(sent(slot)) * c.lin_nv * c.lin_kd * c.lin_vd;
     if (next) HIP_CHECK(hipStreamWaitEvent(stream, next->took_ev, 0));  // state free to overwrite
     if (first) {
@@ -1161,7 +1167,7 @@ void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0)
             if (c.lin_kd == 128 && c.lin_vd == 128 && !std::getenv("QWEN_DELTA_STEP") && !delta_v1)
                 for (const Seg &sg : sv)
                     q_delta_chunk2(z.data() + size_t(sg.row0) * Wz, w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(),
-                                   w.ring.data() + size_t(sg.slot) * c.conv_dim() * c.conv_k,
+                                   w.ring.data() + size_t(sent(sg.slot)) * c.conv_dim() * c.conv_k,
                                    reinterpret_cast<float *>(reinterpret_cast<char *>(w.dstate.data()) +
                                                              size_t(sent(sg.slot)) * c.lin_nv * c.lin_kd * c.lin_vd *
                                                                  (std::getenv("QWEN_DSTATE_BF16") ? 2 : 4)),
@@ -1276,7 +1282,7 @@ void QwenStage::mtp_prefill_rows(const int *tokens_h, int rows, const std::vecto
         const int nx = segs.empty() ? next0 : (si < seg_next.size() ? seg_next[si] : -1);
         nt[size_t(sg.row0 + sg.n - 1)] = nx >= 0 ? nx : 0;
         const int p = sg.pos0 + sg.n - 1;
-        HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(sg.slot) * 2 + size_t(p & 1)) * H, mh.data() + size_t(sg.row0 + sg.n - 1) * H,
+        HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(sg.slot) * HS + size_t(p % HS)) * H, mh.data() + size_t(sg.row0 + sg.n - 1) * H,
                                  size_t(H) * 2, hipMemcpyDeviceToDevice, stream));
     }
     HIP_CHECK(hipMemcpyAsync(mtok_d.data(), nt.data(), size_t(rows) * 4, hipMemcpyHostToDevice, stream));
@@ -1361,12 +1367,15 @@ void QwenStage::alloc_batch(int bm) {
     if (logits_d.size() < size_t(bm) * cfg.vocab) logits_d.resize(size_t(bm) * cfg.vocab);
     cand_v.resize(size_t(bm) * TOPK);
     cand_i.resize(size_t(bm) * TOPK);
+    topk_sv.resize(size_t(q_topk_scratch(TOPK)));
+    topk_si.resize(size_t(q_topk_scratch(TOPK)));
     HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&cand_vh), size_t(bm) * TOPK * 4, hipHostMallocDefault));
     HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&cand_ih), size_t(bm) * TOPK * 4, hipHostMallocDefault));
 }
 
 void QwenStage::topk_rows(int nrows) {
-    q_topk(logits_d.data(), nrows, cfg.vocab, TOPK, voff, cand_v.data(), cand_i.data(), TOPK, stream);
+    q_topk(logits_d.data(), nrows, cfg.vocab, TOPK, voff, cand_v.data(), cand_i.data(), TOPK, topk_sv.data(),
+           topk_si.data(), stream);
     HIP_CHECK(hipMemcpyAsync(cand_vh, cand_v.data(), size_t(nrows) * TOPK * 4, hipMemcpyDeviceToHost, stream));
     HIP_CHECK(hipMemcpyAsync(cand_ih, cand_i.data(), size_t(nrows) * TOPK * 4, hipMemcpyDeviceToHost, stream));
 }
@@ -1423,7 +1432,7 @@ void QwenStage::mtp_input(int rows, const int *tok_d, const uint16_t *h, uint16_
 
 // One decode pass on rows [0, B) (B <= bmax): fp8 W8A8 decode GEMMs, paged attention, per-slot
 // DeltaNet, fp32 zero-copy all-reduce, fp8 lm_head + top-k candidates -> pinned host.
-void QwenStage::decode_enqueue(int B, int pass) {
+void QwenStage::decode_enqueue(int B, int pass, int T) {
     struct NoBig {  // decode GEMMs: the split-K decode kernel (prefill_big is for prefill passes)
         bool &f, old;
         explicit NoBig(bool &x) : f(x), old(x) { f = false; }
@@ -1431,15 +1440,18 @@ void QwenStage::decode_enqueue(int B, int pass) {
     } nobig(prefill_big);
     const QwenRuntimeConfig &c = cfg;
     const int H = c.hidden;
-    if (pass != MTP)
+    const bool mtp_pass = pass == MTP || pass == MTPC;
+    if (!mtp_pass)
         HIP_CHECK(hipMemcpyAsync(meta_d.data(), meta_h, size_t(NMETA) * bmax * 4, hipMemcpyHostToDevice, stream));
     if (has_mtp && pass != VERIFY)
         HIP_CHECK(hipMemcpyAsync(meta2_d.data(), meta2_h, size_t(NMETA) * bmax * 4, hipMemcpyHostToDevice, stream));
-    if (pass == MTP) {  // draft rows: (h_p, token p+1) at position p -> candidates for token p+2
-        q_moe_gather(hslot.data(), H, meta2_d.data() + 5 * bmax, mh.data(), B, stream);
+    if (mtp_pass) {  // draft rows: (h_p, token p+1) at position p -> candidates for token p+2
+        // MTP: h_p from hslot (main model); MTPC: the MTP layer's own output of the previous draft row
+        q_moe_gather(pass == MTP ? hslot.data() : mchain.data(), H, meta2_d.data() + 5 * bmax, mh.data(), B, stream);
         mtp_input(B, meta2_d.data(), mh.data(), state.data());
         decode_layer(mtpw, B, meta2_d.data(), 1);
         q_zc_norm(state.data(), B, H, mtp_norm.data(), c.eps, stream);
+        q_rows_scatter(state.data(), H, meta2_d.data() + 6 * bmax, mchain.data(), B, stream);  // chain input
     } else {
         if (has_mtp && pass == PLAIN) {  // MTP KV of position pos-1 (h_{pos-1}, this row's token): K/V only
             const int Wf = c.nq * 2 * c.hd + 2 * c.nkv * c.hd;
@@ -1451,7 +1463,7 @@ void QwenStage::decode_enqueue(int B, int pass) {
                      c.nkv, c.hd, c.rot_dim, c.theta, mtpw.q_norm.data(), mtpw.k_norm.data(), c.eps, stream);
         }
         q_embed_gather(embed.data(), meta_d.data(), state.data(), B, H, stream);
-        for (int L = l_begin; L < l_end; ++L) decode_layer(layers[size_t(L)], B, meta_d.data(), pass == VERIFY ? 2 : 1);
+        for (int L = l_begin; L < l_end; ++L) decode_layer(layers[size_t(L)], B, meta_d.data(), pass == VERIFY ? T : 1);
         q_zc_norm(state.data(), B, H, final_norm.data(), c.eps, stream);
         if (has_mtp) q_rows_scatter(state.data(), H, meta_d.data() + 6 * bmax, hslot.data(), B, stream);
     }
@@ -1463,25 +1475,26 @@ void QwenStage::decode_enqueue(int B, int pass) {
     topk_rows(B);
 }
 
-void QwenStage::decode_launch(int B, int pass) {
+void QwenStage::decode_launch(int B, int pass, int T) {
     static const bool no_graph = std::getenv("QWEN_NO_GRAPH") != nullptr;
     if (no_graph) {
-        decode_enqueue(B, pass);
+        decode_enqueue(B, pass, T);
         return;
     }
-    auto it = graphs.find(pass * 1024 + B);
+    const int key = (pass * 8 + T) * 1024 + B;
+    auto it = graphs.find(key);
     if (it == graphs.end()) {
         const unsigned h0 = ar_hseq;
         hipGraph_t g;
         HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
-        decode_enqueue(B, pass);
+        decode_enqueue(B, pass, T);
         HIP_CHECK(hipStreamEndCapture(stream, &g));
         Graph gr;
         HIP_CHECK(hipGraphInstantiate(&gr.exec, g, nullptr, nullptr, 0));
         HIP_CHECK(hipGraphDestroy(g));
         gr.exchanges = ar_hseq - h0;
         ar_hseq = h0;  // capture did not execute the exchanges
-        it = graphs.emplace(pass * 1024 + B, gr).first;
+        it = graphs.emplace(key, gr).first;
     }
     HIP_CHECK(hipGraphLaunch(it->second.exec, stream));
     ar_hseq += it->second.exchanges;
@@ -1510,9 +1523,12 @@ struct QwenModel::Impl {
     bool mtp = false;
     int mtp_seqs = 0;                          // max sequences per verify pass (snapshot entries)
     std::vector<int> mtp_len;                  // MTP KV written for positions [0, mtp_len)
-    std::vector<std::array<int, 2>> tok_at;    // input token of position p at [p & 1] (last verify rows)
+    std::vector<std::array<int, QwenStage::HS>> tok_at;  // input token of position p at [p % HS] (last verify rows)
+    std::vector<int> chain_d;                  // draft depth reached since the last mtp_draft (chained drafts)
+    int n_spare = 0;                           // spare DeltaNet state entries (verify snapshots)
     struct Pend {
-        int slot, L, snap;
+        int slot, L, k;
+        std::array<int, 3> snap;  // snapshot entries after rows 0..k-1
     };
     std::vector<Pend> pend;                    // verified, not yet accepted
     static constexpr int NM = QwenStage::NMETA;
@@ -1540,10 +1556,10 @@ struct QwenModel::Impl {
             if (b >= n) return std::min(b, bm);
         return bm;
     }
-    void launch_all(int B, int pass) {
+    void launch_all(int B, int pass, int T = 1) {
         for (auto &s : st) {
             HIP_CHECK(hipSetDevice(s->device));
-            s->decode_launch(B, pass);
+            s->decode_launch(B, pass, T);
         }
         for (auto &s : st) {
             HIP_CHECK(hipSetDevice(s->device));
@@ -1640,7 +1656,9 @@ struct QwenModel::Impl {
         sfree.clear();
         for (int e = entries - 1; e >= n_slots; --e) sfree.push_back(e);
         mtp_len.assign(size_t(n_slots), 0);
-        tok_at.assign(size_t(n_slots), {0, 0});
+        tok_at.assign(size_t(n_slots), {});
+        chain_d.assign(size_t(n_slots), 0);
+        n_spare = entries - n_slots;
         for (auto &s : st) {
             HIP_CHECK(hipSetDevice(s->device));
             s->phys = &phys;
@@ -1787,11 +1805,12 @@ struct QwenModel::Impl {
         for (int i = 0; i < B; ++i) {
             if (i < n) {
                 const int s = slots[i], L = seq_len[size_t(s)];
-                put_meta(m, bm, i, tokens[i], s, L, phys[size_t(s)], 0, 0, 2 * s + (L & 1));
-                put_meta(m2, bm, i, tokens[i], s, L - 1, 0, 0, 2 * s + ((L - 1) & 1), 0);
+                constexpr int HS = QwenStage::HS;
+                put_meta(m, bm, i, tokens[i], s, L, phys[size_t(s)], 0, 0, HS * s + L % HS);
+                put_meta(m2, bm, i, tokens[i], s, L - 1, 0, 0, HS * s + (L + HS - 1) % HS, 0);
             } else {
-                put_meta(m, bm, i, 0, dummy, 0, phys[size_t(dummy)], 0, 0, 2 * dummy);
-                put_meta(m2, bm, i, 0, dummy, 0, 0, 0, 2 * dummy, 0);
+                put_meta(m, bm, i, 0, dummy, 0, phys[size_t(dummy)], 0, 0, QwenStage::HS * dummy);
+                put_meta(m2, bm, i, 0, dummy, 0, 0, 0, QwenStage::HS * dummy, 0);
             }
         }
         sync_meta();
@@ -1803,76 +1822,106 @@ struct QwenModel::Impl {
         if (cand) merge_cands(n, cand);
         return true;
     }
-    // speculative verify: rows (tokens[i] at L, drafts[i] at L+1) of each sequence (L = seq_len);
-    // cand [2n][K] (row 2i: candidates for position L+1, 2i+1: for L+2). Nothing is committed until
-    // spec_accept. false: out of KV pages / context (nothing run).
-    bool decode_verify(const int *slots, const int *tokens, const int *drafts, int n, QwenCand *cand) {
-        const int bm = st[0]->bmax;
+    // max sequences of one decode_verify with k drafts each: T = k+1 rows per sequence within the
+    // decode rows, k snapshot entries per sequence within the spare entries
+    int verify_max(int k) const {
+        if (!mtp || k < 1 || k + 1 > QwenStage::HS) return 0;
+        return std::min(st[0]->bmax / (k + 1), n_spare / k);
+    }
+    // speculative verify: rows (tokens[i] at L, drafts[i][0..k) at L+1..L+k) of each sequence (L =
+    // seq_len); cand [n*(k+1)][K] (row i*(k+1)+t: candidates for position L+t+1). Nothing is committed
+    // until spec_accept. false: out of KV pages / context (nothing run).
+    bool decode_verify(const int *slots, const int *tokens, const int *drafts, int n, int k, QwenCand *cand) {
+        const int bm = st[0]->bmax, T = k + 1;
         if (!mtp) throw std::runtime_error("decode_verify: no MTP head loaded");
-        if (n < 1 || n > mtp_seqs || 2 * n > bm) throw std::runtime_error("decode_verify: 1..mtp_seqs sequences");
+        if (n < 1 || n > verify_max(k)) throw std::runtime_error("decode_verify: 1..verify_max(k) sequences");
         if (!pend.empty()) throw std::runtime_error("decode_verify: previous verify not accepted");
         for (int i = 0; i < n; ++i)
-            if (seq_len[size_t(slots[i])] + 2 > cfg.max_context || !ensure_pages(slots[i], seq_len[size_t(slots[i])] + 2))
+            if (seq_len[size_t(slots[i])] + T > cfg.max_context || !ensure_pages(slots[i], seq_len[size_t(slots[i])] + T))
                 return false;
-        const int nb = std::min(bucket(n), mtp_seqs), B = 2 * nb, dummy = n_slots - 1;
+        int nb = bucket(n);
+        if (nb > verify_max(k)) nb = verify_max(k);
+        const int B = T * nb, dummy = n_slots - 1, HS = QwenStage::HS;
         int *m = st[0]->meta_h;
         for (int g = 0; g < nb; ++g) {
             if (g < n) {
-                const int s = slots[g], L = seq_len[size_t(s)], X = sfree.back();
-                sfree.pop_back();
-                pend.push_back({s, L, X});
-                put_meta(m, bm, 2 * g, tokens[g], s, L, phys[size_t(s)], X, 0, 2 * s + (L & 1));
-                put_meta(m, bm, 2 * g + 1, drafts[g], s, L + 1, phys[size_t(s)], X, 0, 2 * s + ((L + 1) & 1));
-                tok_at[size_t(s)][size_t(L & 1)] = tokens[g];
-                tok_at[size_t(s)][size_t((L + 1) & 1)] = drafts[g];
+                const int s = slots[g], L = seq_len[size_t(s)];
+                Pend pd{s, L, k, {0, 0, 0}};
+                for (int t = 0; t < k; ++t) {
+                    pd.snap[size_t(t)] = sfree.back();
+                    sfree.pop_back();
+                }
+                for (int t = 0; t < T; ++t) {
+                    const int tok = t == 0 ? tokens[g] : drafts[size_t(g) * k + size_t(t - 1)];
+                    put_meta(m, bm, T * g + t, tok, s, L + t, phys[size_t(s)], t < k ? pd.snap[size_t(t)] : 0, 0,
+                             HS * s + (L + t) % HS);
+                    tok_at[size_t(s)][size_t((L + t) % HS)] = tok;
+                }
+                pend.push_back(pd);
             } else {
                 const int e = phys[size_t(dummy)];
-                put_meta(m, bm, 2 * g, 0, dummy, 0, e, e, 0, 2 * dummy);
-                put_meta(m, bm, 2 * g + 1, 0, dummy, 1, e, e, 0, 2 * dummy + 1);
+                for (int t = 0; t < T; ++t) put_meta(m, bm, T * g + t, 0, dummy, t, e, e, 0, HS * dummy + t % HS);
             }
         }
         sync_meta();
-        launch_all(B, QwenStage::VERIFY);
-        if (cand) merge_cands(2 * n, cand);
+        launch_all(B, QwenStage::VERIFY, T);
+        if (cand) merge_cands(T * n, cand);
         return true;
     }
-    // acc[i] (sequences of the last decode_verify, in order): 1 = draft accepted (2 tokens committed),
-    // 0 = rejected (1 token; the DeltaNet state of the first row is restored by switching entries)
+    // acc[i] (sequences of the last decode_verify, in order): number of accepted drafts j (0..k); the
+    // sequence commits last + j drafts (j + 1 tokens). The DeltaNet state / conv ring after the last
+    // committed row is selected by switching the slot's state entry (snapshot j, or the final entry).
     void spec_accept(const int *acc) {
         for (size_t i = 0; i < pend.size(); ++i) {
             const Pend &p = pend[i];
-            if (acc[i]) {
-                seq_len[size_t(p.slot)] = p.L + 2;
-                sfree.push_back(p.snap);
-            } else {
-                seq_len[size_t(p.slot)] = p.L + 1;
-                sfree.push_back(phys[size_t(p.slot)]);
-                phys[size_t(p.slot)] = p.snap;
+            const int j = std::max(0, std::min(p.k, acc[i]));
+            seq_len[size_t(p.slot)] = p.L + 1 + j;
+            for (int t = 0; t < p.k; ++t) {
+                if (t == j) {
+                    sfree.push_back(phys[size_t(p.slot)]);
+                    phys[size_t(p.slot)] = p.snap[size_t(t)];
+                } else {
+                    sfree.push_back(p.snap[size_t(t)]);
+                }
             }
         }
         pend.clear();
     }
     // MTP drafts: for each sequence (last[i] = newest token, at position seq_len, not yet in the
-    // KV), runs the MTP rows of the positions since its last draft (<= 2) and returns the candidates
-    // for the token after last[i] (cand [n][K]).
+    // KV), runs the MTP rows of the positions since its last draft (<= HS) and returns the candidates
+    // for the token after last[i] (cand [n][K]): draft depth 1.
     bool mtp_draft(const int *slots, const int *last, int n, QwenCand *cand) {
-        const int bm = st[0]->bmax;
+        const int bm = st[0]->bmax, HS = QwenStage::HS;
         if (!mtp) throw std::runtime_error("mtp_draft: no MTP head loaded");
+        {  // more catch-up rows than one pass holds: split the sequences
+            int rows = 0;
+            for (int i = 0; i < n; ++i) {
+                const int L = seq_len[size_t(slots[i])];
+                rows += L - std::min(std::max(mtp_len[size_t(slots[i])], L - HS), L - 1);
+            }
+            if (rows > bm && n > 1) {
+                const int h = n / 2;
+                return mtp_draft(slots, last, h, cand) &&
+                       mtp_draft(slots + h, last + h, n - h, cand ? cand + size_t(h) * QwenStage::TOPK : nullptr);
+            }
+        }
         int *m2 = st[0]->meta2_h;
         std::vector<int> want;
         int R = 0;
+        const int dummy = n_slots - 1;
         for (int i = 0; i < n; ++i) {
             const int s = slots[i], L = seq_len[size_t(s)];
-            const int p0 = std::min(std::max(mtp_len[size_t(s)], L - 2), L - 1);
+            const int p0 = std::min(std::max(mtp_len[size_t(s)], L - HS), L - 1);
             if (R + (L - p0) > bm) throw std::runtime_error("mtp_draft: too many rows");
             for (int p = p0; p < L; ++p) {
-                const int tok = p + 1 == L ? last[i] : tok_at[size_t(s)][size_t((p + 1) & 1)];
-                put_meta(m2, bm, R++, tok, s, p, 0, 0, 2 * s + (p & 1), 0);
+                const int tok = p + 1 == L ? last[i] : tok_at[size_t(s)][size_t((p + 1) % HS)];
+                put_meta(m2, bm, R++, tok, s, p, 0, 0, HS * s + p % HS, p + 1 == L ? s : dummy);
             }
             want.push_back(R - 1);
+            chain_d[size_t(s)] = 1;
         }
-        const int B = bucket(R), dummy = n_slots - 1;
-        for (int r = R; r < B; ++r) put_meta(m2, bm, r, 0, dummy, 0, 0, 0, 2 * dummy, 0);
+        const int B = bucket(R);
+        for (int r = R; r < B; ++r) put_meta(m2, bm, r, 0, dummy, 0, 0, 0, HS * dummy, dummy);
         sync_meta();
         launch_all(B, QwenStage::MTP);
         for (int i = 0; i < n; ++i) mtp_len[size_t(slots[i])] = seq_len[size_t(slots[i])];
@@ -1883,6 +1932,33 @@ struct QwenModel::Impl {
                 std::copy(all.begin() + long(want[size_t(i)]) * QwenStage::TOPK,
                           all.begin() + long(want[size_t(i)] + 1) * QwenStage::TOPK, cand + size_t(i) * QwenStage::TOPK);
         }
+        return true;
+    }
+    // chained MTP draft (depth d+1 after mtp_draft / mtp_draft_more reached depth d): the MTP layer
+    // applied to its own previous output hidden + embed(prev[i]) (prev[i] = the depth-d draft token) at
+    // position seq_len + d - 1; cand [n][K]. Its MTP K/V is provisional (rewritten by the next
+    // mtp_draft's catch-up rows). false: out of KV pages / context (nothing run).
+    bool mtp_draft_more(const int *slots, const int *prev, int n, QwenCand *cand) {
+        const int bm = st[0]->bmax, HS = QwenStage::HS, dummy = n_slots - 1;
+        if (!mtp) throw std::runtime_error("mtp_draft_more: no MTP head loaded");
+        if (n < 1 || n > bm) throw std::runtime_error("mtp_draft_more: 1..bmax sequences");
+        for (int i = 0; i < n; ++i) {
+            const int s = slots[i], d = chain_d[size_t(s)];
+            if (d < 1 || d >= HS) throw std::runtime_error("mtp_draft_more: no draft chain / too deep");
+            const int p = seq_len[size_t(s)] + d - 1;
+            if (p + 1 > cfg.max_context || !ensure_pages(s, p + 1)) return false;
+        }
+        int *m2 = st[0]->meta2_h;
+        for (int i = 0; i < n; ++i) {
+            const int s = slots[i], p = seq_len[size_t(s)] + chain_d[size_t(s)] - 1;
+            put_meta(m2, bm, i, prev[i], s, p, 0, 0, s, s);
+            ++chain_d[size_t(s)];
+        }
+        const int B = bucket(n);
+        for (int r = n; r < B; ++r) put_meta(m2, bm, r, 0, dummy, 0, 0, 0, dummy, dummy);
+        sync_meta();
+        launch_all(B, QwenStage::MTPC);
+        if (cand) merge_cands(n, cand);
         return true;
     }
     void lm_head_rows(int row0, int nrows) {
@@ -2155,7 +2231,14 @@ int QwenModel::chunk() const { return impl_->chunk; }
 bool QwenModel::has_mtp() const { return impl_->mtp; }
 int QwenModel::mtp_seqs() const { return impl_->mtp ? impl_->mtp_seqs : 0; }
 bool QwenModel::decode_verify(const int *slots, const int *tokens, const int *drafts, int n, QwenCand *cand) {
-    return impl_->decode_verify(slots, tokens, drafts, n, cand);
+    return impl_->decode_verify(slots, tokens, drafts, n, 1, cand);
+}
+bool QwenModel::decode_verify(const int *slots, const int *tokens, const int *drafts, int n, int k, QwenCand *cand) {
+    return impl_->decode_verify(slots, tokens, drafts, n, k, cand);
+}
+int QwenModel::verify_max(int k) const { return impl_->verify_max(k); }
+bool QwenModel::mtp_draft_more(const int *slots, const int *prev, int n, QwenCand *cand) {
+    return impl_->mtp_draft_more(slots, prev, n, cand);
 }
 void QwenModel::spec_accept(const int *accepted) { impl_->spec_accept(accepted); }
 bool QwenModel::mtp_draft(const int *slots, const int *last, int n, QwenCand *cand) {

@@ -10,13 +10,17 @@
 // usage  : qwen_worker --model DIR [--gpus 0,1] [--tp] [--chunk N] [--max-context N] [--max-seqs N]
 //          [--kv-tokens N] [--prefill-tokens N (prompt tokens per decode step, default chunk)]
 //          [--kv bf16|k8v16|fp8 (KV cache element type; sets QWEN_KV, default fp8)]
-//          [--mtp (MTP speculative decoding, draft k = 1)] [--mtp-seqs N (max sequences per verify pass,
-//           default 32)] [--mtp-max N (use MTP only while <= N sequences decode; 0 = adaptive, default)]
-// MTP: per step either a verify pass ([last, draft] per sequence; greedy: exact-match acceptance,
-// sampling: the speculative acceptance rule min(1, p/q) with residual resampling, so the output
-// distribution is the plain sampler's) + an MTP draft pass, or a plain decode pass. Adaptive mode
-// picks MTP while (1 + acceptance) beats the measured verify/plain step-time ratio of the batch size.
+//          [--mtp (MTP speculative decoding)] [--mtp-seqs N (spare DeltaNet state entries = max sequences
+//           per verify pass at k = 1, default 32)] [--mtp-max N (use MTP only while <= N sequences decode;
+//           0 = adaptive, default)] [--mtp-k N (max chained drafts per step, 1..3, default 3)]
+// MTP: per step either a verify pass ([last, d1..dk] per sequence; greedy: exact-match acceptance of
+// the longest draft prefix, sampling: the speculative acceptance rule min(1, p/q) per position with
+// residual resampling at the first rejection, so the output distribution is the plain sampler's) +
+// k chained MTP draft passes, or a plain decode pass. Adaptive mode picks k (0..kmax) per step from
+// the expected tokens per step (per-depth acceptance EMAs) over the verify/plain step-time ratio of
+// (batch size, k) (measured online, a measured TP2 R9700 table until both modes were seen).
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -36,6 +40,7 @@
 #include <nlohmann/json.hpp>
 
 #include "behemoth/qwen_model.hpp"
+#include "behemoth/qwen_spec.hpp"
 
 using json = nlohmann::json;
 using behemoth::QwenCand;
@@ -99,21 +104,7 @@ static std::vector<std::pair<int, double>> sampler_dist(const QwenCand *c, int K
     for (int i = 0; i < keep; ++i) d.push_back({c[i].id, p[size_t(i)] / tot});
     return d;
 }
-static double prob_of(const std::vector<std::pair<int, double>> &d, int id) {
-    for (auto &e : d)
-        if (e.first == id) return e.second;
-    return 0.0;
-}
-static int draw(const std::vector<std::pair<int, double>> &d, std::mt19937_64 &rng) {
-    double tot = 0;
-    for (auto &e : d) tot += e.second;
-    double u = std::uniform_real_distribution<double>(0, tot)(rng);
-    for (auto &e : d) {
-        u -= e.second;
-        if (u <= 0) return e.first;
-    }
-    return d.back().first;
-}
+using behemoth::spec_draw;
 
 struct Req {
     std::string id;
@@ -125,8 +116,8 @@ struct Req {
     size_t prefilled = 0;
     int ngen = 0, last = -1;
     bool decoding = false;
-    int draft = -1;                           // MTP draft for the token after `last` (-1: none)
-    std::vector<std::pair<int, double>> qd;   // its draft distribution
+    std::vector<int> drafts;                  // MTP drafts for the tokens after `last` (chained)
+    std::vector<behemoth::SpecDist> qds;  // their draft distributions
     long nver = 0, nacc = 0;                  // verified / accepted drafts
     double t_arrive = 0, t_first = 0;
 };
@@ -155,7 +146,7 @@ int main(int argc, char **argv) {
     long prefill_tokens = -1;
     long kv_tokens = 0;
     bool use_mtp = false;
-    int mtp_seqs = 32, mtp_max = 0;
+    int mtp_seqs = 32, mtp_max = 0, mtp_k = 3;
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> std::string { return argv[++i]; };
         if (!std::strcmp(argv[i], "--model")) model = next();
@@ -170,6 +161,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--mtp")) use_mtp = true;
         else if (!std::strcmp(argv[i], "--mtp-seqs")) mtp_seqs = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-max")) mtp_max = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--mtp-k")) mtp_k = std::max(1, std::min(3, std::atoi(next().c_str())));
         else {
             std::fprintf(stderr, "unknown arg %s\n", argv[i]);
             return 1;
@@ -260,26 +252,55 @@ int main(int argc, char **argv) {
             if (m.seq_len(r.slot) + 1 >= max_context) return "length";
             return "";
         };
-        // MTP bookkeeping: acceptance EMA, measured step times per batch size (plain / verify+draft)
+        // MTP bookkeeping: per-depth conditional acceptance EMAs, measured step times per (batch size,
+        // k) (plain = k 0; spec = verify + the draft passes of the step)
         std::vector<QwenCand> vcand, dcand;
-        double acc_ema = 0.7;
-        long mtp_ver = 0, mtp_acc = 0, mtp_steps = 0;
+        double acc_ema[4] = {0, 0.78, 0.70, 0.68};  // depth j: P(d_j accepted | d_<j accepted), measured init
+        long mtp_ver = 0, mtp_acc = 0, mtp_steps = 0, dver[4] = {}, dacc[4] = {};
         unsigned probe = 0;
-        std::vector<double> t_plain(65, 0.0), t_spec(65, 0.0);
-        auto note_step = [&](int n, bool sp, double dt) {
+        std::vector<std::array<double, 4>> t_step(65, std::array<double, 4>{0, 0, 0, 0});
+        auto note_step = [&](int n, int k, double dt) {
             if (n < 1 || n > 64) return;
-            double &e = (sp ? t_spec : t_plain)[size_t(n)];
+            double &e = t_step[size_t(n)][size_t(k)];
             e = e > 0 ? 0.9 * e + 0.1 * dt : dt;
         };
-        // verify+draft / plain step-time ratio: measured (both modes seen at n) or the TP2 R9700 table
-        auto step_ratio = [&](int n) -> double {
-            if (t_plain[size_t(n)] > 0 && t_spec[size_t(n)] > 0) return t_spec[size_t(n)] / t_plain[size_t(n)];
-            static const int bn[] = {1, 4, 8, 16, 24, 32};  // qwen_eval --bench-batch, ctx 1k / 8k mean
-            static const double br[] = {1.10, 1.155, 1.21, 1.29, 1.49, 1.55};
-            if (n <= 1) return br[0];
+        // spec(k) / plain step-time ratio: measured (both seen at n) or the TP2 R9700 table
+        // (qwen_eval --bench-batch --mtp-k k, ctx 1k / 8k mean)
+        auto step_ratio = [&](int n, int k) -> double {
+            const auto &ts = t_step[size_t(n)];
+            if (ts[0] > 0 && ts[size_t(k)] > 0) return ts[size_t(k)] / ts[0];
+            static const int bn[] = {1, 4, 8, 16, 24, 32};
+            static const double br[4][6] = {{1, 1, 1, 1, 1, 1},
+                                            {1.10, 1.155, 1.215, 1.305, 1.52, 1.58},
+                                            {1.19, 1.315, 1.43, 1.785, 1e9, 1e9},
+                                            {1.29, 1.45, 1.63, 2.2, 1e9, 1e9}};  // k 3: verify_max 10
+            if (n <= 1) return br[k][0];
             for (int i = 1; i < 6; ++i)
-                if (n <= bn[i]) return br[i - 1] + (br[i] - br[i - 1]) * double(n - bn[i - 1]) / double(bn[i] - bn[i - 1]);
+                if (n <= bn[i])
+                    return br[k][i - 1] + (br[k][i] - br[k][i - 1]) * double(n - bn[i - 1]) / double(bn[i] - bn[i - 1]);
             return 1e9;
+        };
+        // drafts per step for n decoding sequences (0 = plain)
+        auto choose_k = [&](int n) -> int {
+            int best = 0;
+            double bv = 1.03;  // plain: 1 token per step (hysteresis for MTP)
+            double e = 1, cum = 1;
+            for (int k = 1; k <= mtp_k; ++k) {
+                cum *= acc_ema[k];
+                e += cum;
+                if (n > m.verify_max(k)) break;
+                const double v = e / step_ratio(n, k);
+                if (v > bv) {
+                    bv = v;
+                    best = k;
+                }
+            }
+            // probes: MTP while plain looks better, one depth deeper than the choice (refresh EMAs)
+            if ((++probe % 64) == 0) {
+                if (best == 0 && n <= m.verify_max(1)) best = 1;
+                else if (best > 0 && best < mtp_k && n <= m.verify_max(best + 1)) best += 1;
+            }
+            return best;
         };
         bool eof = false;
         while (true) {
@@ -399,66 +420,68 @@ int main(int argc, char **argv) {
                     toks.push_back(kv.second->last);
                 }
             const int nd = int(slots.size());
-            bool spec = spec_on && nd > 0 && nd <= m.mtp_seqs() && (mtp_max <= 0 || nd <= mtp_max);
-            for (int s : slots) spec = spec && m.seq_len(s) + 3 < max_context;
-            if (spec && mtp_max <= 0) {  // adaptive: expected tokens per step vs the verify / plain time ratio
-                const double ratio = step_ratio(nd);
-                spec = (1.0 + acc_ema) > ratio * 1.03 || (++probe % 64) == 0;
-            }
+            // kd: draft depth for the next step (0: plain); drafts made last step are verified anyway
+            bool spec_ok = spec_on && nd > 0 && nd <= m.verify_max(1) && (mtp_max <= 0 || nd <= mtp_max);
+            for (int s : slots)
+                if (m.seq_len(s) + mtp_k + 2 >= max_context) spec_ok = false;
+            int kd = spec_ok ? mtp_k : 0;
+            while (kd > 0 && nd > m.verify_max(kd)) --kd;
+            if (kd > 0 && mtp_max <= 0) kd = choose_k(nd);  // adaptive
+            bool any_drafts = false;
+            for (int s : slots) any_drafts |= !running[s]->drafts.empty();
+            bool spec = spec_ok && (kd > 0 || any_drafts);
             if (spec) {
                 const double ts0 = now_s();
                 std::vector<int> vs, vt, vd;
+                int kv = 3;  // drafts verified this step: <= the drafts every verified sequence has
                 for (int s : slots) {
                     Req &r = *running[s];
-                    if (r.draft >= 0) {
+                    if (!r.drafts.empty()) {
                         vs.push_back(s);
-                        vt.push_back(r.last);
-                        vd.push_back(r.draft);
+                        kv = std::min(kv, int(r.drafts.size()));
                     }
+                }
+                while (kv > 1 && int(vs.size()) > m.verify_max(kv)) --kv;
+                for (int s : vs) {
+                    Req &r = *running[s];
+                    vt.push_back(r.last);
+                    for (int j = 0; j < kv; ++j) vd.push_back(r.drafts[size_t(j)]);
                 }
                 std::vector<std::pair<int, std::string>> done_now;
                 if (!vs.empty()) {
-                    const int nv = int(vs.size());
-                    vcand.resize(size_t(2 * nv) * K);
-                    if (!m.decode_verify(vs.data(), vt.data(), vd.data(), nv, vcand.data())) {
+                    const int nv = int(vs.size()), T = kv + 1;
+                    vcand.resize(size_t(T * nv) * K);
+                    if (!m.decode_verify(vs.data(), vt.data(), vd.data(), nv, kv, vcand.data())) {
                         spec = false;  // out of KV pages: plain step below retires a victim
                     } else {
                         std::vector<int> acc(static_cast<size_t>(nv));
                         std::vector<std::vector<int>> emitted(static_cast<size_t>(nv));
                         for (int i = 0; i < nv; ++i) {
                             Req &r = *running[vs[size_t(i)]];
-                            const QwenCand *c0 = vcand.data() + size_t(2 * i) * K, *c1 = c0 + K;
-                            auto p = sampler_dist(c0, K, r.temperature, r.top_p, r.top_k);
-                            const double pd = prob_of(p, r.draft), qd = std::max(prob_of(r.qd, r.draft), 1e-300);
-                            bool ok;
-                            if (r.temperature <= 0) ok = p[0].first == r.draft;
-                            else ok = std::uniform_real_distribution<double>(0, 1)(r.rng) < std::min(1.0, pd / qd);
-                            acc[size_t(i)] = ok;
-                            ++r.nver;
-                            ++mtp_ver;
-                            if (ok) {
-                                ++r.nacc;
-                                ++mtp_acc;
-                                emitted[size_t(i)] = {r.draft, sample(c1, K, r.temperature, r.top_p, r.top_k, r.rng)};
-                            } else {  // residual max(0, p - q)
-                                std::vector<std::pair<int, double>> res;
-                                if (r.temperature <= 0) {
-                                    res = p;
-                                } else {
-                                    for (auto &e : p) {
-                                        const double v = e.second - prob_of(r.qd, e.first);
-                                        if (v > 0) res.push_back({e.first, v});
-                                    }
-                                    if (res.empty()) res = p;
-                                }
-                                emitted[size_t(i)] = {draw(res, r.rng)};
+                            const QwenCand *cr = vcand.data() + size_t(T * i) * K;
+                            std::vector<behemoth::SpecDist> p(static_cast<size_t>(T));  // target distributions of rows 0..kv
+                            for (int t = 0; t < T; ++t)
+                                p[size_t(t)] = sampler_dist(cr + size_t(t) * K, K, r.temperature, r.top_p, r.top_k);
+                            const std::vector<int> dk(r.drafts.begin(), r.drafts.begin() + kv);
+                            const std::vector<behemoth::SpecDist> qk(r.qds.begin(), r.qds.begin() + kv);
+                            std::vector<int> okd;
+                            const int j = behemoth::spec_verify(p, dk, qk, r.temperature <= 0, r.rng, emitted[size_t(i)], &okd);
+                            for (int t = 0; t < kv && okd[size_t(t)] >= 0; ++t) {
+                                acc_ema[t + 1] = 0.98 * acc_ema[t + 1] + 0.02 * double(okd[size_t(t)]);
+                                ++dver[t + 1];
+                                dacc[t + 1] += okd[size_t(t)];
                             }
-                            acc_ema = 0.98 * acc_ema + 0.02 * double(ok);
+                            acc[size_t(i)] = j;
+                            ++r.nver;
+                            r.nacc += j;
+                            ++mtp_ver;
+                            mtp_acc += j;
                         }
                         m.spec_accept(acc.data());
                         for (int i = 0; i < nv; ++i) {
                             Req &r = *running[vs[size_t(i)]];
-                            r.draft = -1;
+                            r.drafts.clear();
+                            r.qds.clear();
                             for (int t : emitted[size_t(i)]) {
                                 const std::string why = accept(r, t);
                                 if (!why.empty()) {
@@ -471,7 +494,7 @@ int main(int argc, char **argv) {
                 }
                 if (spec) {
                     for (auto &d : done_now) retire(d.first, d.second);
-                    std::vector<int> ds, dl;  // next drafts of every sequence still decoding
+                    std::vector<int> ds, dl;  // next drafts (depth kd) of every sequence still decoding
                     for (int s : slots)
                         if (running.count(s)) {
                             ds.push_back(s);
@@ -480,22 +503,37 @@ int main(int argc, char **argv) {
                     if (!ds.empty()) {
                         dcand.resize(ds.size() * size_t(K));
                         m.mtp_draft(ds.data(), dl.data(), int(ds.size()), dcand.data());
-                        for (size_t i = 0; i < ds.size(); ++i) {
-                            Req &r = *running[ds[i]];
-                            r.qd = sampler_dist(dcand.data() + i * K, K, r.temperature, r.top_p, r.top_k);
-                            r.draft = r.temperature <= 0 ? r.qd[0].first : draw(r.qd, r.rng);
+                        for (int dep = 0; dep < kd; ++dep) {
+                            if (dep > 0) {
+                                std::vector<int> pv;
+                                for (int s : ds) pv.push_back(running[s]->drafts.back());
+                                if (!m.mtp_draft_more(ds.data(), pv.data(), int(ds.size()), dcand.data())) break;
+                            }
+                            for (size_t i = 0; i < ds.size(); ++i) {
+                                Req &r = *running[ds[i]];
+                                r.qds.push_back(sampler_dist(dcand.data() + i * K, K, r.temperature, r.top_p, r.top_k));
+                                r.drafts.push_back(r.temperature <= 0 ? r.qds.back()[0].first : spec_draw(r.qds.back(), r.rng));
+                            }
                         }
                     }
-                    if (!vs.empty()) note_step(int(vs.size()), true, now_s() - ts0);
+                    if (!vs.empty() && kv == kd) note_step(int(vs.size()), kd, now_s() - ts0);
                     if (++mtp_steps % 500 == 0)
-                        std::fprintf(stderr, "qwen_worker: MTP %ld spec steps, acceptance %.3f (ema %.3f)\n", mtp_steps,
-                                     double(mtp_acc) / double(std::max(1L, mtp_ver)), acc_ema);
+                        std::fprintf(stderr,
+                                     "qwen_worker: MTP %ld spec steps, %.3f drafts accepted / step; depth acceptance "
+                                     "%.3f %.3f %.3f (ema %.3f %.3f %.3f)\n",
+                                     mtp_steps, double(mtp_acc) / double(std::max(1L, mtp_ver)),
+                                     double(dacc[1]) / double(std::max(1L, dver[1])),
+                                     double(dacc[2]) / double(std::max(1L, dver[2])),
+                                     double(dacc[3]) / double(std::max(1L, dver[3])), acc_ema[1], acc_ema[2], acc_ema[3]);
                     flush_out();
                     continue;
                 }
             }
             for (int s : slots)
-                if (running.count(s)) running[s]->draft = -1;
+                if (running.count(s)) {
+                    running[s]->drafts.clear();
+                    running[s]->qds.clear();
+                }
             const double tp0 = now_s();
             if (!slots.empty()) {
                 if (!m.decode_batch(slots.data(), toks.data(), int(slots.size()), cand.data())) {
@@ -505,7 +543,7 @@ int main(int argc, char **argv) {
                         if (m.seq_len(s) > m.seq_len(victim)) victim = s;
                     retire(victim, "length");
                 } else {
-                    note_step(nd, false, now_s() - tp0);
+                    note_step(nd, 0, now_s() - tp0);
                     for (size_t i = 0; i < slots.size(); ++i) {
                         Req &r = *running[slots[i]];
                         const int t = sample(cand.data() + i * K, K, r.temperature, r.top_p, r.top_k, r.rng);
