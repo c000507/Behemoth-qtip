@@ -4,8 +4,9 @@
 The HF tokenizer renders the chat template (thinking models: the reasoning before </think> is
 returned as `reasoning_content`); generation runs in one qwen_worker process with continuous
 batching (concurrent requests share decode steps; a client disconnect cancels its request).
-Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (both with
-optional "stream": true).
+Endpoints: GET /health, GET /v1/models, GET /stats (prefix cache), POST /v1/chat/completions, POST
+/v1/completions (both with optional "stream": true; stream_options.include_usage sends a final usage chunk).
+usage.prompt_tokens_details.cached_tokens = prompt tokens resumed from the prefix cache.
 
 Tool calling (chat): `tools` are rendered by the chat template; the model answers in the Qwen3-Coder XML format
 (<tool_call>\n<function=NAME>\n<parameter=P>\nvalue\n</parameter>\n</function>\n</tool_call>), which is parsed
@@ -45,6 +46,9 @@ class Worker:
                "--chunk", str(args.chunk), "--max-seqs", str(args.max_seqs), "--kv", args.kv] + (["--tp"] if args.tp else [])
         if args.mtp:
             cmd += ["--mtp", "--mtp-seqs", str(args.mtp_seqs), "--mtp-max", str(args.mtp_max), "--mtp-k", str(args.mtp_k)]
+        cmd += ["--prefix-cache", str(args.prefix_cache), "--prefix-cache-host-gb", str(args.prefix_cache_host_gb),
+                "--prefix-cache-slots", str(args.prefix_cache_slots), "--prefix-cache-min-tokens", str(args.prefix_cache_min_tokens),
+                "--decode-prefill-cost", str(args.decode_prefill_cost)]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         ready = json.loads(self.p.stdout.readline())
         assert ready.get("ready"), ready
@@ -76,6 +80,22 @@ class Worker:
 
     def cancel(self, rid):
         self._send({"cancel": rid})
+
+    def stats(self, timeout=5.0):
+        """Prefix-cache / scheduler stats from the worker."""
+        rid = "stats-" + uuid.uuid4().hex[:12]
+        q = queue.Queue()
+        with self.qlock:
+            self.queues[rid] = q
+        try:
+            self._send({"stats": rid})
+            msg = q.get(timeout=timeout)
+            return (msg or {}).get("stats", {})
+        except queue.Empty:
+            return {"error": "worker did not answer"}
+        finally:
+            with self.qlock:
+                self.queues.pop(rid, None)
 
     def generate(self, rid, req):
         """Yields ("t", id) per token, then ("done", info)."""
@@ -315,6 +335,12 @@ def main():
     ap.add_argument("--mtp-seqs", type=int, default=32, help="max sequences per MTP verify pass")
     ap.add_argument("--mtp-max", type=int, default=0, help="MTP only while <= N sequences decode (0: adaptive)")
     ap.add_argument("--mtp-k", type=int, default=3, help="max chained MTP drafts per step (1..3; adaptive per step)")
+    ap.add_argument("--prefix-cache", type=int, default=1, help="prefix cache (KV + DeltaNet snapshots) 1/0")
+    ap.add_argument("--prefix-cache-host-gb", type=float, default=96, help="pinned host tier, GB for both GPUs")
+    ap.add_argument("--prefix-cache-slots", type=int, default=32, help="cached sequences")
+    ap.add_argument("--prefix-cache-min-tokens", type=int, default=512, help="shortest prefix saved / restored")
+    ap.add_argument("--decode-prefill-cost", type=int, default=1024,
+                    help="while sequences decode: prefill rows per step capped at N row equivalents (0: off)")
     ap.add_argument("--name", default="qwen3.8-27b-fp8")
     args = ap.parse_args()
     tok = AutoTokenizer.from_pretrained(args.model)
@@ -344,7 +370,10 @@ def main():
             if self.path == "/v1/models":
                 return self._json(200, {"object": "list", "data": [
                     {"id": args.name, "object": "model", "owned_by": "behemoth", "max_model_len": worker.max_context,
-                     "max_seqs": worker.info.get("max_seqs"), "kv_tokens": worker.info.get("kv_tokens")}]})
+                     "max_seqs": worker.info.get("max_seqs"), "kv_tokens": worker.info.get("kv_tokens"),
+                     "prefix_cache": worker.info.get("prefix_cache", False)}]})
+            if self.path in ("/stats", "/metrics"):
+                return self._json(200, {"prefix_cache": worker.stats()})
             self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
@@ -509,13 +538,20 @@ def main():
             if (tool_calls or n_sent_calls) and finish == "stop":
                 finish = "tool_calls"
             usage = {"prompt_tokens": len(ids), "completion_tokens": info.get("completion", len(out_ids)),
-                     "total_tokens": len(ids) + info.get("completion", len(out_ids))}
+                     "total_tokens": len(ids) + info.get("completion", len(out_ids)),
+                     "prompt_tokens_details": {"cached_tokens": int(info.get("cached", 0))}}
             dec = info.get("decode_s", 0) or 1e-9
             print(f"{rid}: prompt {len(ids)} tok ttft {info.get('ttft_s', 0):.2f}s, {usage['completion_tokens']} tok "
                   f"in {dec:.2f}s ({usage['completion_tokens'] / dec:.1f} tok/s), {finish}"
-                  + (f", mtp accepted {info['mtp'][0]} drafts / {info['mtp'][1]} steps" if "mtp" in info else ""), flush=True)
+                  + (f", mtp accepted {info['mtp'][0]} drafts / {info['mtp'][1]} steps" if "mtp" in info else "")
+                  + (f", cached {info.get('cached', 0)} tok ({'gpu' if info['restore'].get('gpu_tier') else 'host'}"
+                     f" {info['restore'].get('ms', 0):.0f} ms)" if info.get("cached") else ", cached 0"), flush=True)
             if stream:
                 chunk({}, finish)
+                if (body.get("stream_options") or {}).get("include_usage"):
+                    obj = {"id": rid, "object": "chat.completion.chunk" if chat else "text_completion", "created": created,
+                           "model": args.name, "choices": [], "usage": usage}
+                    self.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
                 return

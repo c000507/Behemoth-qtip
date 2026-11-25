@@ -5,7 +5,9 @@
 // dense GEMM prefill per linear. Linears load either QTIP trellis tensors or plain bf16 weights
 // (unquantized checkpoints), enabling bf16-vs-quantized comparison of the same code path.
 #include "qtip_gpu.hpp"
+#include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -38,6 +40,7 @@ struct QwenServeOptions {
     double reserve_gb = 1.5;
     bool mtp = false;   // load the checkpoint's MTP head (mtp.*) for speculative decoding
     int mtp_seqs = 16;  // max sequences per verify pass (one extra DeltaNet state entry each)
+    int snap_entries = 0;  // prefix cache: GPU DeltaNet snapshot entries (0: no prefix cache support)
 };
 struct QwenCand {
     float logit;
@@ -125,6 +128,33 @@ class QwenModel {
     // chained draft: candidates for the next draft depth (prev[i] = the draft token just chosen for
     // slots[i]); the MTP layer is applied again to its own output hidden (as vLLM for k > MTP layers).
     bool mtp_draft_more(const int *slots, const int *prev, int n, QwenCand *cand);
+
+    // ---- prefix cache support (QwenServeOptions::snap_entries > 0; docs/QWEN35_STATUS.md "Prefix cache"). The
+    // serving prefill is split invariant (a row's result does not depend on where the prompt was cut),
+    // so a sequence resumed from (KV pages of [0, p), DeltaNet state after p tokens) and prefilled from
+    // p gives the same bits as a cold prefill.
+    int snap_entries() const;
+    size_t kv_page_bytes() const;  // one KV page (all KV layers incl. MTP) per GPU
+    size_t snap_bytes() const;     // one DeltaNet snapshot (+ MTP hidden row) per GPU
+    // slot's DeltaNet state after seq_len(slot) tokens (+ MTP hidden of the last position) -> GPU entry
+    // (stream ordered: captures the state as of the work issued so far)
+    void snap_save(int slot, int entry);
+    void snap_load(int entry, int slot, int pos);  // entry -> slot (state of a sequence resumed at pos)
+    std::vector<int> seq_pages(int slot) const;
+    std::vector<int> seq_take_pages(int slot);  // detach the slot's KV pages (not freed), slot emptied
+    // slot (started, state restored) := KV pages covering [0, len), seq_len = len; next_token: the
+    // prompt token at len (MTP K/V of position len - 1 is rewritten with it; -1: none)
+    void seq_resume(int slot, const std::vector<int> &pages, int len, int next_token);
+    std::vector<int> pages_alloc(int n);  // from the pool (reclaim hook first); empty if short
+    void pages_free(const std::vector<int> &pages);
+    void set_reclaim(std::function<void(long)> f);  // called with the page deficit when the pool runs short
+    // pinned host arena per GPU (allocated now, never grown): `pages` KV pages + `snaps` snapshots
+    void host_reserve(size_t pages, size_t snaps);
+    // async transfers on copy streams (ordered after the compute work issued so far); poll for completion
+    uint64_t xfer_pages(bool save, const std::vector<int> &gpu, const std::vector<int> &host);
+    uint64_t xfer_snap_save(int entry, int host);
+    uint64_t xfer_snap_restore(int host, int slot, int pos);
+    bool xfer_poll(uint64_t id, float *gpu_ms = nullptr);  // gpu_ms: slower GPU's start -> done
 };
 
 }  // namespace behemoth

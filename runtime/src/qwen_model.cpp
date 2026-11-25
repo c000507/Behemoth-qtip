@@ -11,6 +11,10 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <cctype>
+#include <functional>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -511,6 +515,178 @@ struct QwenStage {
     void moe_block(LayerW &w, int rows);
     void lm_head_rows(int row0, int nrows);  // logits_all[row0..] from state rows
     void reset();
+
+    // ---- prefix cache (docs/QWEN35_STATUS.md "Prefix cache"): DeltaNet state snapshots in spare state entries
+    // [snap_e0, snap_e0 + n_snap) (+ the MTP hidden row of the snapshot position - 1 in snap_h),
+    // KV page / snapshot transfers to a pinned host arena (pack kernel + copy engine)
+    int n_snap = 0, snap_e0 = 0;
+    DeviceBuffer<uint16_t> snap_h;  // [n_snap][H]
+    size_t dstate_es() const { return std::getenv("QWEN_DSTATE_BF16") ? 2 : 4; }
+    size_t ring_n() const { return size_t(cfg.conv_dim()) * cfg.conv_k; }
+    size_t dstate_n() const { return size_t(cfg.lin_nv) * cfg.lin_kd * cfg.lin_vd; }
+    size_t snap_bytes() const {  // host layout: per DeltaNet layer [ring f32 | state] + MTP hidden row
+        size_t b = 0;
+        for (int L = l_begin; L < l_end; ++L)
+            if (!cfg.is_full(L)) b += ring_n() * 4 + dstate_n() * dstate_es();
+        if (has_mtp) b += size_t(cfg.hidden) * 2;
+        return b;
+    }
+    // pieces of a snapshot: (device address of state entry `e`, bytes), host order
+    template <class F> void snap_pieces(int e, F f) {
+        for (int L = l_begin; L < l_end; ++L) {
+            LayerW &w = layers[size_t(L)];
+            if (w.full) continue;
+            f(reinterpret_cast<char *>(w.ring.data()) + size_t(e) * ring_n() * 4, ring_n() * 4);
+            f(reinterpret_cast<char *>(w.dstate.data()) + size_t(e) * dstate_n() * dstate_es(), dstate_n() * dstate_es());
+        }
+    }
+    // slot state (entry sent(slot)) + hidden of position pos-1 -> snapshot entry e (stream ordered)
+    void snap_save(int slot, int e, int pos) {
+        std::vector<char *> dst;
+        snap_pieces(snap_e0 + e, [&](char *p, size_t) { dst.push_back(p); });
+        size_t i = 0;
+        snap_pieces(sent(slot), [&](char *p, size_t n) {
+            HIP_CHECK(hipMemcpyAsync(dst[i++], p, n, hipMemcpyDeviceToDevice, stream));
+        });
+        if (has_mtp && pos > 0)
+            HIP_CHECK(hipMemcpyAsync(snap_h.data() + size_t(e) * cfg.hidden,
+                                     hslot.data() + (size_t(slot) * HS + size_t((pos - 1) % HS)) * cfg.hidden,
+                                     size_t(cfg.hidden) * 2, hipMemcpyDeviceToDevice, stream));
+    }
+    void snap_load(int e, int slot, int pos) {
+        std::vector<char *> src;
+        snap_pieces(snap_e0 + e, [&](char *p, size_t) { src.push_back(p); });
+        size_t i = 0;
+        snap_pieces(sent(slot), [&](char *p, size_t n) {
+            HIP_CHECK(hipMemcpyAsync(p, src[i++], n, hipMemcpyDeviceToDevice, stream));
+        });
+        if (has_mtp && pos > 0)
+            HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(slot) * HS + size_t((pos - 1) % HS)) * cfg.hidden,
+                                     snap_h.data() + size_t(e) * cfg.hidden, size_t(cfg.hidden) * 2,
+                                     hipMemcpyDeviceToDevice, stream));
+    }
+    // MTP K/V of position pos = (hidden of pos from hslot, token tok): what the prefill writes for
+    // a chunk's last row, for a sequence resumed at pos + 1
+    void mtp_kv_row(int slot, int pos, int tok) {
+        const QwenRuntimeConfig &c = cfg;
+        const int H = c.hidden, A = c.nq * c.hd, Wq = c.nq * 2 * c.hd, Wk = c.nkv * c.hd, Wf = Wq + 2 * Wk;
+        HIP_CHECK(hipMemcpyAsync(mh.data(), hslot.data() + (size_t(slot) * HS + size_t(pos % HS)) * H, size_t(H) * 2,
+                                 hipMemcpyDeviceToDevice, stream));
+        HIP_CHECK(hipMemcpyAsync(mtok_d.data(), &tok, 4, hipMemcpyHostToDevice, stream));
+        mtp_input(1, mtok_d.data(), mh.data(), mstate.data());
+        q_zc_norm_to(h_norm.data(), mstate.data(), 1, H, mtpw.ln_in.data(), c.eps, stream);
+        run_linear(mtpw.f_qkv, h_norm.data(), H, 1, z.data());
+        q_sv_cast(z.data(), ones_f.data(), q.data(), 1, Wq, Wf, stream);
+        q_sv_cast(z.data() + Wq, ones_f.data(), k.data(), 1, Wk, Wf, stream);
+        q_sv_cast(z.data() + Wq + Wk, ones_f.data(), v.data(), 1, Wk, Wf, stream);
+        q_qk_norm_rope(q.data(), k.data(), v.data(), gate.data(), kvc(mtpw), 1, pos, c.nq, c.nkv, c.hd, c.rot_dim, c.theta,
+                       mtpw.q_norm.data(), mtpw.k_norm.data(), c.eps, stream, ptab_d.data() + size_t(slot) * maxpages);
+        HIP_CHECK(hipStreamSynchronize(stream));  // &tok (pageable) consumed
+    }
+    // KV page sections of the pool (all KV layers incl. MTP): K / V / scale bytes per page
+    size_t pg_kb() const { return size_t(PAGE) * cfg.nkv * cfg.hd * (kv_k8 ? 1 : 2); }
+    size_t pg_vb() const { return size_t(PAGE) * cfg.nkv * cfg.hd * (kv_v8 ? 1 : 2); }
+    size_t pg_sb() const { return kv_k8 ? size_t(PAGE) * cfg.nkv * 4 : 0; }
+    static constexpr int XSTG = 32;   // pages per staging buffer (two per GPU)
+    static constexpr int HBLK = 64;   // host pages per pinned block
+    hipStream_t xs{}, xc{};           // transfer kernel stream / copy stream
+    DeviceBuffer<uint8_t> xstg[2];
+    hipEvent_t xready[2]{}, xfree[2]{}, xcev{};
+    int xpar = 0;
+    DeviceBuffer<QPageLayer> xlayers;
+    int n_xlayers = 0;
+    std::vector<char *> hblocks, hsnaps;
+    void xfer_init() {
+        HIP_CHECK(hipStreamCreateWithFlags(&xs, hipStreamNonBlocking));
+        HIP_CHECK(hipStreamCreateWithFlags(&xc, hipStreamNonBlocking));
+        HIP_CHECK(hipEventCreateWithFlags(&xcev, hipEventDisableTiming));
+        for (int b = 0; b < 2; ++b) {
+            xstg[b].resize(size_t(XSTG) * page_bytes());
+            HIP_CHECK(hipEventCreateWithFlags(&xready[b], hipEventDisableTiming));
+            HIP_CHECK(hipEventCreateWithFlags(&xfree[b], hipEventDisableTiming));
+            HIP_CHECK(hipEventRecord(xfree[b], xs));
+        }
+        std::vector<QPageLayer> t;
+        for (LayerW *w : kv_layers())
+            t.push_back({w->kc.data(), w->vc.data(), reinterpret_cast<uint8_t *>(w->ksc.data()),
+                         reinterpret_cast<uint8_t *>(w->vsc.data())});
+        n_xlayers = int(t.size());
+        xlayers.resize(t.size());
+        HIP_CHECK(hipMemcpy(xlayers.data(), t.data(), t.size() * sizeof(QPageLayer), hipMemcpyHostToDevice));
+        snap_h.resize(size_t(std::max(1, n_snap)) * cfg.hidden);
+    }
+    char *host_page(int p) const {
+        return hblocks.at(size_t(p) / HBLK) + (size_t(p) % HBLK) * page_bytes();
+    }
+    // KV pages gpu[i] <-> host page host[i] (save: pool -> host). start / done recorded on this stage.
+    void xfer_pages(bool save, const std::vector<int> &gpu, const std::vector<int> &host, hipEvent_t start, hipEvent_t done) {
+        const size_t pb = page_bytes(), n = gpu.size();
+        HIP_CHECK(hipEventRecord(xcev, stream));  // after the compute work enqueued so far
+        HIP_CHECK(hipStreamWaitEvent(xs, xcev, 0));
+        HIP_CHECK(hipStreamWaitEvent(xc, xcev, 0));
+        HIP_CHECK(hipEventRecord(start, save ? xs : xc));
+        for (size_t c0 = 0; c0 < n; c0 += XSTG) {
+            const size_t cnt = std::min(n - c0, size_t(XSTG));
+            const int b = xpar;
+            xpar ^= 1;
+            QPageList list;
+            list.n = int(cnt);
+            for (size_t i = 0; i < cnt; ++i) list.ids[i] = gpu[c0 + i];
+            uint8_t *stg = xstg[b].data();
+            auto copies = [&]() {  // runs of consecutive host pages in one block -> one copy
+                for (size_t i = 0; i < cnt;) {
+                    size_t j = i + 1;
+                    while (j < cnt && host[c0 + j] == host[c0 + j - 1] + 1 && host[c0 + j] % HBLK != 0) ++j;
+                    char *h = host_page(host[c0 + i]);
+                    if (save) HIP_CHECK(hipMemcpyAsync(h, stg + i * pb, (j - i) * pb, hipMemcpyDeviceToHost, xc));
+                    else HIP_CHECK(hipMemcpyAsync(stg + i * pb, h, (j - i) * pb, hipMemcpyHostToDevice, xc));
+                    i = j;
+                }
+            };
+            if (save) {
+                HIP_CHECK(hipStreamWaitEvent(xs, xfree[b], 0));
+                q_kv_pack_pages(xlayers.data(), n_xlayers, list, pg_kb(), pg_vb(), pg_sb(), stg, false, xs);
+                HIP_CHECK(hipEventRecord(xready[b], xs));
+                HIP_CHECK(hipStreamWaitEvent(xc, xready[b], 0));
+                copies();
+                HIP_CHECK(hipEventRecord(xfree[b], xc));
+            } else {
+                HIP_CHECK(hipStreamWaitEvent(xc, xfree[b], 0));
+                copies();
+                HIP_CHECK(hipEventRecord(xready[b], xc));
+                HIP_CHECK(hipStreamWaitEvent(xs, xready[b], 0));
+                q_kv_pack_pages(xlayers.data(), n_xlayers, list, pg_kb(), pg_vb(), pg_sb(), stg, true, xs);
+                HIP_CHECK(hipEventRecord(xfree[b], xs));
+            }
+        }
+        if (save) {
+            HIP_CHECK(hipEventRecord(done, xc));
+        } else {  // done after the last unpack
+            HIP_CHECK(hipEventRecord(done, xs));
+        }
+    }
+    // snapshot: save = GPU snapshot entry e -> host snapshot h; restore = host h -> slot's state (+ hslot row)
+    void xfer_snap(bool save, int e_or_slot, int h, int pos, hipEvent_t start, hipEvent_t done) {
+        HIP_CHECK(hipEventRecord(xcev, stream));
+        HIP_CHECK(hipStreamWaitEvent(xc, xcev, 0));
+        HIP_CHECK(hipEventRecord(start, xc));
+        char *hp = hsnaps.at(size_t(h));
+        size_t off = 0;
+        snap_pieces(save ? snap_e0 + e_or_slot : sent(e_or_slot), [&](char *p, size_t n) {
+            if (save) HIP_CHECK(hipMemcpyAsync(hp + off, p, n, hipMemcpyDeviceToHost, xc));
+            else HIP_CHECK(hipMemcpyAsync(p, hp + off, n, hipMemcpyHostToDevice, xc));
+            off += n;
+        });
+        if (has_mtp) {
+            const size_t hb = size_t(cfg.hidden) * 2;
+            if (save)
+                HIP_CHECK(hipMemcpyAsync(hp + off, snap_h.data() + size_t(e_or_slot) * cfg.hidden, hb, hipMemcpyDeviceToHost, xc));
+            else if (pos > 0)
+                HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(e_or_slot) * HS + size_t((pos - 1) % HS)) * cfg.hidden, hp + off,
+                                         hb, hipMemcpyHostToDevice, xc));
+        }
+        HIP_CHECK(hipEventRecord(done, xc));
+    }
 };
 
 qtip::HostLinear QwenStage::load_host(const QwenCheckpoint &ck, int layer, const std::string &name,
@@ -1099,7 +1275,9 @@ void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0)
                                v.data() + size_t(sg.row0) * Wk, gate.data() + size_t(sg.row0) * A, kvc(w), sg.n, sg.pos0, c.nq, c.nkv, c.hd, c.rot_dim, c.theta, w.q_norm.data(),
                                w.k_norm.data(), c.eps, stream, spt);
                 static const bool split_attn = std::getenv("QWEN_ATTN_SPLIT") != nullptr;
-                if (c.hd == 256 && sg.n >= 16 && !split_attn)  // bf16 WMMA flash attention
+                // bf16 WMMA flash attention; serving prefill uses it for pieces of any length: a row's
+                // result then does not depend on how the prompt is split (prefix cache resumes)
+                if (c.hd == 256 && (sg.n >= 16 || prefill_big) && !split_attn)
                     q_flash_prefill(q.data() + size_t(sg.row0) * Wq, kvc(w),
                                     gate.data() + size_t(sg.row0) * A, attn_out.data() + size_t(sg.row0) * A, sg.n,
                                     sg.pos0, c.nq, c.nkv, c.hd, 1.0f / std::sqrt(float(c.hd)), spt, stream);
@@ -1519,6 +1697,114 @@ struct QwenModel::Impl {
     int dummy_page = 0;
     // ---- DeltaNet state entries: slot -> entry (phys); spare entries hold verify snapshots
     std::vector<int> phys, sfree;
+    // ---- prefix cache: GPU snapshot entries, reclaim hook (pool short), host transfers
+    int n_snap = 0;
+    std::function<void(long)> reclaim;
+    struct Xfer {
+        std::vector<hipEvent_t> start, done;  // per stage
+    };
+    std::map<uint64_t, Xfer> xfers;
+    std::vector<Xfer> xpool;
+    uint64_t xnext = 1;
+    Xfer xget() {
+        if (!xpool.empty()) {
+            Xfer x = xpool.back();
+            xpool.pop_back();
+            return x;
+        }
+        Xfer x;
+        for (auto &s : st) {
+            HIP_CHECK(hipSetDevice(s->device));
+            hipEvent_t a, b;
+            HIP_CHECK(hipEventCreate(&a));
+            HIP_CHECK(hipEventCreate(&b));
+            x.start.push_back(a);
+            x.done.push_back(b);
+        }
+        return x;
+    }
+    template <class F> uint64_t xissue(F f) {
+        Xfer x = xget();
+        for (size_t i = 0; i < st.size(); ++i) {
+            HIP_CHECK(hipSetDevice(st[i]->device));
+            f(*st[i], x.start[i], x.done[i]);
+        }
+        xfers.emplace(xnext, x);
+        return xnext++;
+    }
+    bool xpoll(uint64_t id, float *ms) {
+        auto it = xfers.find(id);
+        if (it == xfers.end()) throw std::runtime_error("xfer_poll: unknown transfer");
+        float mx = 0;
+        for (size_t i = 0; i < st.size(); ++i) {
+            HIP_CHECK(hipSetDevice(st[i]->device));
+            hipError_t e = hipEventQuery(it->second.done[i]);
+            if (e == hipErrorNotReady) return false;
+            HIP_CHECK(e);
+            float t = 0;
+            HIP_CHECK(hipEventElapsedTime(&t, it->second.start[i], it->second.done[i]));
+            mx = std::max(mx, t);
+        }
+        if (ms) *ms = mx;
+        xpool.push_back(it->second);
+        xfers.erase(it);
+        return true;
+    }
+    void host_reserve(size_t pages, size_t snaps) {
+        static const bool numa = [] {
+            const char *v = std::getenv("BEHEMOTH_KV_NUMA");
+            return !v || std::atoi(v) != 0;
+        }();
+        std::vector<std::exception_ptr> err(st.size());
+        auto alloc = [&](size_t r) {
+            try {
+                QwenStage &s = *st[r];
+                HIP_CHECK(hipSetDevice(s.device));
+                int node = -1;
+                if (numa) {
+                    char bus[64]{};
+                    if (hipDeviceGetPCIBusId(bus, sizeof(bus), s.device) == hipSuccess) {
+                        std::string id(bus);
+                        for (auto &ch : id) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+                        std::ifstream f("/sys/bus/pci/devices/" + id + "/numa_node");
+                        f >> node;
+                    }
+                }
+                unsigned long mask = node >= 0 && node < 64 ? 1UL << node : 0;
+                const bool bound = mask && syscall(SYS_set_mempolicy, 2 /* MPOL_BIND */, &mask, 65UL) == 0;
+                const unsigned fl = hipHostMallocPortable | (bound ? hipHostMallocNumaUser : 0);
+                for (size_t b = 0; b * QwenStage::HBLK < pages; ++b) {
+                    void *p = nullptr;
+                    HIP_CHECK(hipHostMalloc(&p, size_t(QwenStage::HBLK) * s.page_bytes(), fl));
+                    s.hblocks.push_back(static_cast<char *>(p));
+                }
+                for (size_t i = 0; i < snaps; ++i) {
+                    void *p = nullptr;
+                    HIP_CHECK(hipHostMalloc(&p, s.snap_bytes(), fl));
+                    s.hsnaps.push_back(static_cast<char *>(p));
+                }
+                if (bound) (void)syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0UL);
+            } catch (...) {
+                err[r] = std::current_exception();
+            }
+        };
+        std::vector<std::thread> th;
+        for (size_t r = 1; r < st.size(); ++r) th.emplace_back(alloc, r);
+        alloc(0);
+        for (auto &t : th) t.join();
+        for (auto &e : err)
+            if (e) std::rethrow_exception(e);
+    }
+    void set_slot_pages(int slot) {  // whole page-table row -> every stage
+        const auto &pg = seq_pages[size_t(slot)];
+        for (size_t i = 0; i < pg.size(); ++i) ptab_h[size_t(slot) * maxpages + i] = pg[i];
+        if (pg.empty()) return;
+        for (auto &s : st) {
+            HIP_CHECK(hipSetDevice(s->device));
+            HIP_CHECK(hipMemcpy(s->ptab_d.data() + size_t(slot) * maxpages, ptab_h.data() + size_t(slot) * maxpages,
+                                pg.size() * 4, hipMemcpyHostToDevice));
+        }
+    }
     // ---- MTP speculative decoding (host bookkeeping, see decode_verify / spec_accept / mtp_draft)
     bool mtp = false;
     int mtp_seqs = 0;                          // max sequences per verify pass (snapshot entries)
@@ -1611,6 +1897,7 @@ struct QwenModel::Impl {
         const int need = (len + QwenStage::PAGE - 1) / QwenStage::PAGE;
         if (need > maxpages) return false;
         auto &pg = seq_pages[size_t(slot)];
+        if (need - int(pg.size()) > int(free_pages.size()) && reclaim) reclaim(long(need - int(pg.size())) - long(free_pages.size()));
         if (need - int(pg.size()) > int(free_pages.size())) return false;
         while (int(pg.size()) < need) {
             const int p = free_pages.back();
@@ -1643,26 +1930,35 @@ struct QwenModel::Impl {
             }
             const size_t reserve = size_t(reserve_gb * 1e9);
             const size_t sb = st[0]->slot_bytes(), pb = st[0]->page_bytes();
-            const size_t need_slots = sb * size_t(n_slots + (mtp ? mtp_seqs : 0));
+            size_t need_slots = sb * size_t(n_slots + (mtp ? mtp_seqs : 0) + n_snap);
+            if (n_snap > 0) need_slots += size_t(2 * QwenStage::XSTG) * pb + size_t(n_snap) * cfg.hidden * 2;
             if (minfree < reserve + need_slots + pb * 64)
                 throw std::runtime_error("not enough GPU memory for " + std::to_string(seqs) + " sequence slots");
             long avail_pages = long((minfree - reserve - need_slots) / pb);
             if (kv_tokens > 0) avail_pages = std::min(avail_pages, long((kv_tokens + QwenStage::PAGE - 1) / QwenStage::PAGE) + 1);
             pages = int(std::min<long>(avail_pages, long(mp) * seqs + 1));
         }
-        const int entries = n_slots + (seqs > 0 && mtp ? mtp_seqs : 0);
+        if (seqs == 0) n_snap = 0;
+        const int spare = seqs > 0 && mtp ? mtp_seqs : 0;
+        const int entries = n_slots + spare + n_snap;
         phys.resize(size_t(n_slots));
         for (int i = 0; i < n_slots; ++i) phys[size_t(i)] = i;
         sfree.clear();
-        for (int e = entries - 1; e >= n_slots; --e) sfree.push_back(e);
+        for (int e = n_slots + spare - 1; e >= n_slots; --e) sfree.push_back(e);
         mtp_len.assign(size_t(n_slots), 0);
         tok_at.assign(size_t(n_slots), {});
         chain_d.assign(size_t(n_slots), 0);
-        n_spare = entries - n_slots;
+        n_spare = spare;
         for (auto &s : st) {
             HIP_CHECK(hipSetDevice(s->device));
             s->phys = &phys;
+            s->n_snap = n_snap;
+            s->snap_e0 = n_slots + spare;
             s->alloc_pools(n_slots, entries, pages, mp);
+            if (n_snap > 0) {
+                if (s->kv_k8 != s->kv_v8) throw std::runtime_error("prefix cache: KV mode must be bf16 or fp8");
+                s->xfer_init();
+            }
         }
         maxpages = mp;
         ptab_h.assign(size_t(n_slots) * mp, 0);
@@ -2150,6 +2446,7 @@ QwenModel::QwenModel(const std::filesystem::path &dir, const std::vector<int> &d
         impl_->logits_h.resize(size_t(impl_->cfg.vocab));
         impl_->mtp = impl_->st[0]->has_mtp;
         impl_->mtp_seqs = std::max(1, std::min(32, opt.mtp_seqs));
+        impl_->n_snap = std::max(0, opt.snap_entries);
         impl_->setup_pools(opt.max_seqs, opt.kv_tokens, opt.reserve_gb);
         impl_->reset();
         return;
@@ -2189,6 +2486,7 @@ QwenModel::QwenModel(const std::filesystem::path &dir, const std::vector<int> &d
     impl_->logits_h.resize(size_t(impl_->cfg.vocab));
     impl_->mtp = impl_->st[0]->has_mtp;
     impl_->mtp_seqs = std::max(1, std::min(32, opt.mtp_seqs));
+    impl_->n_snap = std::max(0, opt.snap_entries);
     impl_->setup_pools(opt.max_seqs, opt.kv_tokens, opt.reserve_gb);
     impl_->reset();
 }
@@ -2245,5 +2543,85 @@ bool QwenModel::mtp_draft(const int *slots, const int *last, int n, QwenCand *ca
     return impl_->mtp_draft(slots, last, n, cand);
 }
 
-}  // namespace behemoth
+// ---- prefix cache
+int QwenModel::snap_entries() const { return impl_->n_snap; }
+size_t QwenModel::kv_page_bytes() const { return impl_->st[0]->page_bytes(); }
+size_t QwenModel::snap_bytes() const { return impl_->st[0]->snap_bytes(); }
+void QwenModel::snap_save(int slot, int entry) {
+    auto &I = *impl_;
+    if (entry < 0 || entry >= I.n_snap) throw std::runtime_error("snap_save: bad entry");
+    for (auto &s : I.st) {
+        HIP_CHECK(hipSetDevice(s->device));
+        s->snap_save(slot, entry, I.seq_len[size_t(slot)]);
+    }
+}
+void QwenModel::snap_load(int entry, int slot, int pos) {
+    auto &I = *impl_;
+    if (entry < 0 || entry >= I.n_snap) throw std::runtime_error("snap_load: bad entry");
+    for (auto &s : I.st) {
+        HIP_CHECK(hipSetDevice(s->device));
+        s->snap_load(entry, slot, pos);
+    }
+}
+std::vector<int> QwenModel::seq_pages(int slot) const { return impl_->seq_pages[size_t(slot)]; }
+std::vector<int> QwenModel::seq_take_pages(int slot) {
+    auto &I = *impl_;
+    std::vector<int> p;
+    p.swap(I.seq_pages[size_t(slot)]);
+    I.seq_len[size_t(slot)] = 0;
+    I.mtp_len[size_t(slot)] = 0;
+    return p;
+}
+void QwenModel::seq_resume(int slot, const std::vector<int> &pages, int len, int next_token) {
+    auto &I = *impl_;
+    if (!I.seq_pages[size_t(slot)].empty()) throw std::runtime_error("seq_resume: slot has pages");
+    if (int(pages.size()) * QwenStage::PAGE < len || int(pages.size()) > I.maxpages)
+        throw std::runtime_error("seq_resume: pages do not cover the prefix");
+    I.seq_pages[size_t(slot)] = pages;
+    I.set_slot_pages(slot);
+    I.seq_len[size_t(slot)] = len;
+    I.mtp_len[size_t(slot)] = len - 1;
+    if (I.mtp && next_token >= 0 && len > 0) {
+        for (auto &s : I.st) {
+            HIP_CHECK(hipSetDevice(s->device));
+            s->mtp_kv_row(slot, len - 1, next_token);
+        }
+        I.mtp_len[size_t(slot)] = len;
+    }
+}
+std::vector<int> QwenModel::pages_alloc(int n) {
+    auto &I = *impl_;
+    if (n > int(I.free_pages.size()) && I.reclaim) I.reclaim(long(n) - long(I.free_pages.size()));
+    if (n > int(I.free_pages.size())) return {};
+    std::vector<int> p;
+    for (int i = 0; i < n; ++i) {
+        p.push_back(I.free_pages.back());
+        I.free_pages.pop_back();
+    }
+    return p;
+}
+void QwenModel::pages_free(const std::vector<int> &pages) {
+    for (int p : pages) impl_->free_pages.push_back(p);
+}
+void QwenModel::set_reclaim(std::function<void(long)> f) { impl_->reclaim = std::move(f); }
+void QwenModel::host_reserve(size_t pages, size_t snaps) {
+    if (impl_->n_snap <= 0) throw std::runtime_error("host_reserve: no snapshot entries (prefix cache off)");
+    impl_->host_reserve(pages, snaps);
+}
+uint64_t QwenModel::xfer_pages(bool save, const std::vector<int> &gpu, const std::vector<int> &host) {
+    if (gpu.size() != host.size()) throw std::runtime_error("xfer_pages: list sizes differ");
+    return impl_->xissue([&](QwenStage &s, hipEvent_t a, hipEvent_t b) {
+        for (int h : host)
+            if (h < 0 || size_t(h) >= s.hblocks.size() * QwenStage::HBLK) throw std::runtime_error("xfer_pages: host page outside the arena");
+        s.xfer_pages(save, gpu, host, a, b);
+    });
+}
+uint64_t QwenModel::xfer_snap_save(int entry, int host) {
+    return impl_->xissue([&](QwenStage &s, hipEvent_t a, hipEvent_t b) { s.xfer_snap(true, entry, host, 0, a, b); });
+}
+uint64_t QwenModel::xfer_snap_restore(int host, int slot, int pos) {
+    return impl_->xissue([&](QwenStage &s, hipEvent_t a, hipEvent_t b) { s.xfer_snap(false, slot, host, pos, a, b); });
+}
+bool QwenModel::xfer_poll(uint64_t id, float *ms) { return impl_->xpoll(id, ms); }
 
+}  // namespace behemoth

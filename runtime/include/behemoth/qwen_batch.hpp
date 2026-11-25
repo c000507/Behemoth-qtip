@@ -123,3 +123,21 @@ void q_flash_prefill(const uint16_t *q, const uint16_t *kc, const uint16_t *vc, 
 void q_flash_prefill(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, int rows, int pos0,
                      int nq, int nkv, int hd, float scale, const int *pt, hipStream_t st);
 }  // namespace behemoth
+
+namespace behemoth {
+// ------------------------------------------------------------------ prefix-cache KV page transfers
+// One KV layer's page sections (pool arrays, 64-token pages): page p's K bytes at k + p * kb, V at
+// v + p * vb, K / V scales at ks + p * sb / vs + p * sb (sb = 0: no scale arrays). Sizes multiples of 16.
+struct QPageLayer {
+    uint8_t *k = nullptr, *v = nullptr, *ks = nullptr, *vs = nullptr;
+};
+constexpr int Q_PAGE_XFER_MAX = 64;  // pages per pack / unpack launch
+struct QPageList {
+    int n = 0;
+    int ids[Q_PAGE_XFER_MAX]{};
+};
+// staging page i = [layer 0: K | V | KS | VS][layer 1 ...] (kb + vb + 2 sb bytes per layer). unpack:
+// staging -> pool. layers: device array [nl].
+void q_kv_pack_pages(const QPageLayer *layers, int nl, const QPageList &pages, size_t kb, size_t vb, size_t sb,
+                     uint8_t *staging, bool unpack, hipStream_t st);
+}  // namespace behemoth

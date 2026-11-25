@@ -3,13 +3,19 @@
 // requests are admitted between decode steps, prompts are prefilled in chunks interleaved with the
 // batched decode steps, finished sequences are retired immediately.
 // stdin  (JSON lines): {"id":"r1","tokens":[...],"max_new":N,"temperature":T,"top_p":P,"top_k":K,"seed":S,
-//                       "stop":[ids]}   |   {"cancel":"r1"}
+//                       "stop":[ids]}   |   {"cancel":"r1"}   |   {"stats":"q1"}
 // stdout (JSON lines): {"ready":true,...} once, then {"id":"r1","t":id} per token and
 //                      {"id":"r1","done":"stop|length|cancelled|error","prompt":n,"completion":n,"ttft_s":s,
-//                       "decode_s":s}
+//                       "decode_s":s,"cached":n}   |   {"id":"q1","stats":{...}}
 // usage  : qwen_worker --model DIR [--gpus 0,1] [--tp] [--chunk N] [--max-context N] [--max-seqs N]
 //          [--kv-tokens N] [--prefill-tokens N (prompt tokens per decode step, default chunk)]
 //          [--kv bf16|k8v16|fp8 (KV cache element type; sets QWEN_KV, default fp8)]
+//          [--prefix-cache 0|1 (default 1)] [--prefix-cache-host-gb G (pinned host tier, both GPUs, default 96)]
+//          [--prefix-cache-slots N (32)] [--prefix-cache-min-tokens N (512)] [--prefix-cache-snaps N (host
+//           snapshot buffers, 128)] [--prefix-cache-gpu-snaps N (GPU snapshot entries, 16)]
+//          [--prefix-cache-points N (resume points per cached sequence, 8)] [--prefix-cache-gpu 0|1 (GPU tier, 1)]
+//          [--decode-prefill-cost N (while sequences decode, prefill rows per step are capped at N row
+//           equivalents, a row at context c costing 1 + c/16384; 0: --prefill-tokens rows; default 1024)]
 //          [--mtp (MTP speculative decoding)] [--mtp-seqs N (spare DeltaNet state entries = max sequences
 //           per verify pass at k = 1, default 32)] [--mtp-max N (use MTP only while <= N sequences decode;
 //           0 = adaptive, default)] [--mtp-k N (max chained drafts per step, 1..3, default 3)]
@@ -19,6 +25,11 @@
 // k chained MTP draft passes, or a plain decode pass. Adaptive mode picks k (0..kmax) per step from
 // the expected tokens per step (per-depth acceptance EMAs) over the verify/plain step-time ratio of
 // (batch size, k) (measured online, a measured TP2 R9700 table until both modes were seen).
+// Prefix cache (docs/QWEN35_STATUS.md "Prefix cache"): a request resumes at the deepest DeltaNet state snapshot of a cached
+// sequence within its common token prefix (KV pages from the GPU tier or the pinned host tier, the
+// snapshot from a GPU entry or host); snapshots are taken at the prompt end, at the branch point (common
+// prefix with the cache), at 2048 * 2^k <= 32768 and at a cancel; a prompt is inserted when its prefill
+// completes (pages + snapshots copied to host while it decodes), its pages become the GPU tier when it ends.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -32,6 +43,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -39,6 +51,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "behemoth/prefix_cache.hpp"
 #include "behemoth/qwen_model.hpp"
 #include "behemoth/qwen_spec.hpp"
 
@@ -120,6 +133,19 @@ struct Req {
     std::vector<behemoth::SpecDist> qds;  // their draft distributions
     long nver = 0, nacc = 0;                  // verified / accepted drafts
     double t_arrive = 0, t_first = 0;
+    // prefix cache
+    std::optional<behemoth::PrefixCache::Lease> lease;
+    int rphase = 0;                    // 0 none, 1 waiting for the slot's save, 2 copies in flight
+    bool cancel_req = false;           // cancelled while restoring
+    std::vector<uint64_t> rtickets;
+    std::vector<int> rpages;
+    size_t resume = 0, cached = 0;     // resumed at / tokens reused
+    size_t lcp = 0;
+    bool gpu_hit = false;
+    double t_rst = 0, rst_ms = 0;
+    std::vector<size_t> points;                 // snapshot positions still ahead (sorted)
+    std::vector<std::pair<size_t, int>> taken;  // (position, GPU snapshot entry) not yet inserted
+    long save_id = -1;
 };
 
 struct Inbox {
@@ -147,6 +173,10 @@ int main(int argc, char **argv) {
     long kv_tokens = 0;
     bool use_mtp = false;
     int mtp_seqs = 32, mtp_max = 0, mtp_k = 3;
+    bool pc_on = true, pc_gpu = true;
+    double pc_host_gb = 96;
+    int pc_slots = 32, pc_min = 512, pc_snaps = 128, pc_gpu_snaps = 16, pc_points = 8;
+    long decode_prefill_cost = 1024;
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> std::string { return argv[++i]; };
         if (!std::strcmp(argv[i], "--model")) model = next();
@@ -162,6 +192,15 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--mtp-seqs")) mtp_seqs = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-max")) mtp_max = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-k")) mtp_k = std::max(1, std::min(3, std::atoi(next().c_str())));
+        else if (!std::strcmp(argv[i], "--prefix-cache")) pc_on = std::atoi(next().c_str()) != 0;
+        else if (!std::strcmp(argv[i], "--prefix-cache-gpu")) pc_gpu = std::atoi(next().c_str()) != 0;
+        else if (!std::strcmp(argv[i], "--prefix-cache-host-gb")) pc_host_gb = std::atof(next().c_str());
+        else if (!std::strcmp(argv[i], "--prefix-cache-slots")) pc_slots = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--prefix-cache-min-tokens")) pc_min = std::max(1, std::atoi(next().c_str()));
+        else if (!std::strcmp(argv[i], "--prefix-cache-snaps")) pc_snaps = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--prefix-cache-gpu-snaps")) pc_gpu_snaps = std::max(1, std::atoi(next().c_str()));
+        else if (!std::strcmp(argv[i], "--prefix-cache-points")) pc_points = std::max(2, std::atoi(next().c_str()));
+        else if (!std::strcmp(argv[i], "--decode-prefill-cost")) decode_prefill_cost = std::atol(next().c_str());
         else {
             std::fprintf(stderr, "unknown arg %s\n", argv[i]);
             return 1;
@@ -184,6 +223,8 @@ int main(int argc, char **argv) {
         so.kv_tokens = kv_tokens;
         so.mtp = use_mtp;
         so.mtp_seqs = mtp_seqs;
+        if (pc_slots <= 0 || pc_snaps <= 0 || pc_host_gb <= 0) pc_on = false;
+        if (pc_on) so.snap_entries = pc_gpu_snaps;
         behemoth::QwenModel m(model, devs, chunk, max_context, tp, so);
         const bool spec_on = use_mtp && m.has_mtp();
         if (use_mtp && !spec_on) std::fprintf(stderr, "qwen_worker: --mtp but the checkpoint has no MTP head\n");
@@ -194,7 +235,40 @@ int main(int argc, char **argv) {
                      "chunk %d, MTP %s\n",
                      now_s() - t0, devs.size(), max_seqs, pages * PT, std::getenv("QWEN_KV") ? std::getenv("QWEN_KV") : "bf16",
                      max_context, chunk, spec_on ? "on" : "off");
-        emit(json{{"ready", true}, {"max_context", max_context}, {"max_seqs", max_seqs}, {"kv_tokens", pages * PT}});
+        // ---- prefix cache: index + pinned host arena (allocated in full now: growing pinned memory while
+        // the GPUs run triggered MES TLB-invalidation failures, PREFIX_CACHE_REPORT.md)
+        std::unique_ptr<behemoth::PrefixCache> cache;
+        std::vector<int> free_ent;  // free GPU snapshot entries
+        if (pc_on) {
+            const double pb = double(m.kv_page_bytes()) * double(devs.size()), sb = double(m.snap_bytes()) * double(devs.size());
+            double budget = pc_host_gb * 1e9;
+            const size_t nsnaps = size_t(std::min(double(pc_snaps), 0.5 * budget / sb));
+            const size_t hpages = size_t((budget - double(nsnaps) * sb) / pb);
+            behemoth::PrefixCacheOptions co;
+            co.slots = size_t(pc_slots);
+            co.host_pages = hpages;
+            co.min_tokens = size_t(pc_min);
+            co.gpu_tier = pc_gpu;
+            co.page_tokens = size_t(PT);
+            co.snapshots = nsnaps;
+            co.points_per_slot = size_t(pc_points);
+            const double th = now_s();
+            m.host_reserve(hpages, nsnaps);
+            cache = std::make_unique<behemoth::PrefixCache>(co);
+            for (int e = m.snap_entries() - 1; e >= 0; --e) free_ent.push_back(e);
+            m.set_reclaim([&](long need) {
+                std::vector<int> rel;
+                cache->reclaim_gpu(size_t(std::max(1L, need)), rel);
+                m.pages_free(rel);
+            });
+            std::fprintf(stderr,
+                         "qwen_worker: prefix cache on: %d slots, host %.1f GB pinned in %.1f s (%zu KV pages = %zu tokens, "
+                         "%zu snapshots of %.0f MB), %d GPU snapshot entries, min %d tokens, %d points/slot, GPU tier %s\n",
+                         pc_slots, (double(hpages) * pb + double(nsnaps) * sb) / 1e9, now_s() - th, hpages, hpages * size_t(PT),
+                         nsnaps, sb / 1e6, m.snap_entries(), pc_min, pc_points, pc_gpu ? "on" : "off");
+        }
+        emit(json{{"ready", true}, {"max_context", max_context}, {"max_seqs", max_seqs}, {"kv_tokens", pages * PT},
+                  {"prefix_cache", pc_on}});
         flush_out();
 
         Inbox inbox;
@@ -226,20 +300,271 @@ int main(int argc, char **argv) {
         for (int s = max_seqs - 1; s >= 0; --s) free_slots.push_back(s);
         std::vector<QwenCand> cand(size_t(max_seqs) * K);
 
+        // ---- prefix cache bookkeeping
+        struct Save {
+            behemoth::PrefixCache::SavePlan plan;
+            std::vector<uint64_t> tickets;
+            std::vector<int> entries;  // GPU snapshot entries aligned with plan.new_points
+            std::vector<int> park;     // the ended sequence's pages (GPU tier once saved)
+            bool saved = false, owner_done = false;
+            double t0 = 0, ms = 0;
+        };
+        std::map<long, Save> saves;
+        long next_save = 1;
+        struct PcStats {
+            long hits = 0, misses = 0, gpu_hits = 0, host_restores = 0, aborted = 0, saves = 0, snapshots = 0,
+                 snap_skipped = 0, cancel_saves = 0;
+            long tokens_reused = 0, prompt_tokens = 0;
+            double restore_ms_last = 0, restore_wall_last = 0, save_ms_last = 0, save_ms_max = 0;
+        } pcs;
+        auto drain = [&](std::vector<int> &rel) {
+            if (!rel.empty()) m.pages_free(rel);
+            rel.clear();
+            if (cache)
+                for (int e : cache->take_released_entries()) free_ent.push_back(e);
+        };
+        auto take_snapshot = [&](Req &r, int slot) {
+            if (free_ent.empty()) {
+                std::vector<int> re;
+                cache->reclaim_snap_gpu(1, re);
+                free_ent.insert(free_ent.end(), re.begin(), re.end());
+            }
+            if (free_ent.empty()) {
+                ++pcs.snap_skipped;
+                return;
+            }
+            const int e = free_ent.back();
+            free_ent.pop_back();
+            m.snap_save(slot, e);
+            r.taken.push_back({size_t(m.seq_len(slot)), e});
+            ++pcs.snapshots;
+        };
+        // r's prompt [0, n) is prefilled (KV on the GPU) with snapshots r.taken: index it, copy to host
+        auto do_insert = [&](Req &r, int slot, size_t n) {
+            std::vector<size_t> pos;
+            for (auto &t : r.taken) pos.push_back(t.first);
+            std::sort(pos.begin(), pos.end());
+            std::vector<int> rel;
+            auto plan = cache->insert_points(std::span<const int>(r.toks.data(), n), r.lease ? &*r.lease : nullptr, pos, rel);
+            drain(rel);
+            Save sv;
+            sv.t0 = now_s();
+            for (auto &np : plan.new_points) {
+                int e = -1;
+                for (auto &t : r.taken)
+                    if (t.first == np.pos && t.second >= 0) {
+                        e = t.second;
+                        t.second = -1;
+                        break;
+                    }
+                sv.entries.push_back(e);
+                if (e >= 0) sv.tickets.push_back(m.xfer_snap_save(e, np.snap));
+            }
+            for (auto &t : r.taken)
+                if (t.second >= 0) free_ent.push_back(t.second);  // shared / trimmed / covered: no copy
+            r.taken.clear();
+            if (r.lease) {
+                cache->release(*r.lease);
+                r.lease.reset();
+                drain(rel);
+            }
+            if (!plan.slot) return;
+            const auto gp = m.seq_pages(slot);
+            std::vector<int> g, h;
+            for (size_t k = plan.first_page; k < plan.slot->host.size(); ++k) {
+                g.push_back(gp.at(k));
+                h.push_back(plan.slot->host[k]);
+            }
+            if (!g.empty()) sv.tickets.push_back(m.xfer_pages(true, g, h));
+            sv.plan = plan;
+            r.save_id = next_save;
+            saves.emplace(next_save++, std::move(sv));
+            ++pcs.saves;
+        };
+        auto poll_saves = [&]() {
+            for (auto it = saves.begin(); it != saves.end();) {
+                Save &sv = it->second;
+                if (!sv.saved) {
+                    for (size_t i = 0; i < sv.tickets.size();) {
+                        float ms = 0;
+                        if (m.xfer_poll(sv.tickets[i], &ms)) {
+                            sv.ms = std::max(sv.ms, double(ms));
+                            sv.tickets.erase(sv.tickets.begin() + long(i));
+                        } else ++i;
+                    }
+                    if (!sv.tickets.empty()) {
+                        ++it;
+                        continue;
+                    }
+                    std::vector<int> rel, rel_e;
+                    cache->saved_points(sv.plan, sv.entries, rel, rel_e);
+                    free_ent.insert(free_ent.end(), rel_e.begin(), rel_e.end());
+                    drain(rel);
+                    sv.saved = true;
+                    pcs.save_ms_last = sv.ms;
+                    pcs.save_ms_max = std::max(pcs.save_ms_max, sv.ms);
+                }
+                if (sv.owner_done) {
+                    std::vector<int> rel;
+                    cache->attach_gpu(sv.plan.slot, sv.park, rel);
+                    drain(rel);
+                    it = saves.erase(it);
+                } else ++it;
+            }
+        };
         auto finish = [&](Req &r, const std::string &reason) {
             const double t = now_s();
             json j{{"id", r.id}, {"done", reason}, {"prompt", r.toks.size()}, {"completion", r.ngen},
                    {"ttft_s", r.t_first > 0 ? r.t_first - r.t_arrive : 0.0},
-                   {"decode_s", r.t_first > 0 ? t - r.t_first : 0.0}};
+                   {"decode_s", r.t_first > 0 ? t - r.t_first : 0.0}, {"cached", r.cached}};
             if (r.nver > 0) j["mtp"] = {r.nacc, r.nver};
+            if (r.cached) j["restore"] = {{"gpu_tier", r.gpu_hit}, {"ms", r.rst_ms}};
             emit(j);
         };
         auto retire = [&](int slot, const std::string &reason) {
             auto it = running.find(slot);
-            finish(*it->second, reason);
+            Req &r = *it->second;
+            if (r.rphase == 2) {  // copies into the slot in flight: finish when they land
+                r.cancel_req = true;
+                return;
+            }
+            if (cache) {
+                // cancelled / failed during prefill: cache the prefilled part (snapshot of the state now)
+                if (!r.decoding && r.rphase == 0 && r.save_id < 0 && r.prefilled >= size_t(pc_min) &&
+                    r.prefilled > r.resume && size_t(m.seq_len(slot)) == r.prefilled) {
+                    if (r.taken.empty() || r.taken.back().first != r.prefilled) take_snapshot(r, slot);
+                    if (!r.taken.empty()) {
+                        do_insert(r, slot, r.prefilled);
+                        ++pcs.cancel_saves;
+                    }
+                }
+                for (auto &t : r.taken)
+                    if (t.second >= 0) free_ent.push_back(t.second);
+                r.taken.clear();
+                auto pg = m.seq_take_pages(slot);
+                auto sv = r.save_id >= 0 ? saves.find(r.save_id) : saves.end();
+                if (sv != saves.end()) {
+                    sv->second.park = std::move(pg);
+                    sv->second.owner_done = true;
+                } else {
+                    m.pages_free(pg);
+                }
+                if (r.lease) {
+                    cache->release(*r.lease);
+                    r.lease.reset();
+                }
+                std::vector<int> rel;
+                drain(rel);
+            }
+            finish(r, reason);
             m.seq_free(slot);
             free_slots.push_back(slot);
             running.erase(it);
+            if (cache) poll_saves();
+        };
+        // snapshot positions for a prompt resumed at l: 2048 * 2^k <= 32768, the branch point, the end
+        auto set_points = [&](Req &r, size_t l) {
+            const size_t n = r.toks.size();
+            r.points.clear();
+            for (size_t p = 2048; p <= 32768; p *= 2)
+                if (p > l && p < n) r.points.push_back(p);
+            if (r.lcp >= l + 256 && r.lcp < n) r.points.push_back(r.lcp);
+            r.points.push_back(n);
+            std::sort(r.points.begin(), r.points.end());
+            r.points.erase(std::unique(r.points.begin(), r.points.end()), r.points.end());
+            r.points.erase(std::remove_if(r.points.begin(), r.points.end(), [&](size_t p) { return p < size_t(pc_min); }),
+                           r.points.end());
+        };
+        // restore state machine of a request admitted with a lease
+        auto start_restore = [&](Req &r, int slot) -> bool {  // false: fall back to a cold prefill
+            const size_t l = r.lease->tokens, np = (l + size_t(PT) - 1) / size_t(PT);
+            std::vector<int> rel;
+            r.rpages = cache->take_gpu(r.lease->slot, np, rel);
+            drain(rel);
+            r.gpu_hit = !r.rpages.empty();
+            r.t_rst = now_s();
+            if (r.rpages.empty()) {
+                r.rpages = m.pages_alloc(int(np));
+                if (r.rpages.empty()) return false;
+                std::vector<int> h(r.lease->host.begin(), r.lease->host.begin() + long(np));
+                r.rtickets.push_back(m.xfer_pages(false, r.rpages, h));
+            }
+            const int e = cache->snap_gpu(r.lease->point.snap);
+            if (e >= 0) m.snap_load(e, slot, int(l));
+            else r.rtickets.push_back(m.xfer_snap_restore(r.lease->point.snap, slot, int(l)));
+            r.rphase = 2;
+            return true;
+        };
+        auto cold = [&](Req &r) {
+            if (r.lease) {
+                cache->release(*r.lease);
+                r.lease.reset();
+            }
+            r.rphase = 0;
+            r.resume = 0;
+            set_points(r, 0);
+        };
+        auto poll_restores = [&]() {
+            std::vector<int> done_cancel;
+            for (auto &kv : running) {
+                Req &r = *kv.second;
+                if (r.rphase == 1) {
+                    if (r.lease->slot->ready && cache->snap_ready(r.lease->point.snap)) {
+                        if (!start_restore(r, kv.first)) {
+                            ++pcs.aborted;
+                            cold(r);
+                        }
+                    } else if (now_s() - r.t_arrive > 10.0) {
+                        ++pcs.aborted;
+                        cold(r);
+                    }
+                }
+                if (r.rphase != 2) continue;
+                for (size_t i = 0; i < r.rtickets.size();) {
+                    float ms = 0;
+                    if (m.xfer_poll(r.rtickets[i], &ms)) {
+                        r.rst_ms = std::max(r.rst_ms, double(ms));
+                        r.rtickets.erase(r.rtickets.begin() + long(i));
+                    } else ++i;
+                }
+                if (!r.rtickets.empty()) continue;
+                const size_t l = r.lease->tokens;
+                m.seq_resume(kv.first, r.rpages, int(l), r.toks[l]);
+                r.rpages.clear();
+                r.rphase = 0;
+                r.prefilled = r.resume = r.cached = l;
+                set_points(r, l);
+                ++pcs.hits;
+                (r.gpu_hit ? pcs.gpu_hits : pcs.host_restores) += 1;
+                pcs.tokens_reused += long(l);
+                pcs.restore_ms_last = r.rst_ms;
+                pcs.restore_wall_last = (now_s() - r.t_rst) * 1e3;
+                if (r.cancel_req) done_cancel.push_back(kv.first);
+            }
+            for (int s : done_cancel) retire(s, "cancelled");
+        };
+        auto stats_json = [&]() {
+            json j{{"enabled", bool(cache)}};
+            if (!cache) return j;
+            const auto &cs = cache->stats();
+            j.update({{"hits", pcs.hits}, {"misses", pcs.misses}, {"gpu_tier_hits", pcs.gpu_hits},
+                      {"host_restores", pcs.host_restores}, {"aborted_restores", pcs.aborted}, {"tokens_reused", pcs.tokens_reused},
+                      {"prompt_tokens", pcs.prompt_tokens},
+                      {"hit_token_ratio", pcs.prompt_tokens ? double(pcs.tokens_reused) / double(pcs.prompt_tokens) : 0.0},
+                      {"restore_gpu_ms_last", pcs.restore_ms_last}, {"restore_wall_ms_last", pcs.restore_wall_last},
+                      {"saves", pcs.saves}, {"cancel_saves", pcs.cancel_saves}, {"save_gpu_ms_last", pcs.save_ms_last},
+                      {"save_gpu_ms_max", pcs.save_ms_max}, {"saves_in_flight", saves.size()}, {"snapshots_taken", pcs.snapshots},
+                      {"snapshots_skipped", pcs.snap_skipped}, {"slots_used", cache->slots()},
+                      {"slots_max", cache->options().slots}, {"cached_tokens", cache->cached_tokens()},
+                      {"host_pages_used", cache->host_pages_used()}, {"host_pages_cap", cache->options().host_pages},
+                      {"host_snaps_used", cache->snaps_used()}, {"host_snaps_cap", cache->options().snapshots},
+                      {"gpu_tier_pages", cache->gpu_pages()}, {"gpu_snap_copies", cache->snap_gpu_count()},
+                      {"gpu_snap_entries_free", free_ent.size()}, {"kv_pages_free", m.kv_pages_free()},
+                      {"evictions", cs.evictions}, {"covered", cs.covered}, {"shared_points", cs.shared_points},
+                      {"new_points", cs.new_points}, {"trimmed_points", cs.trimmed_points},
+                      {"gpu_reclaimed_pages", cs.gpu_reclaimed_pages}, {"gpu_reclaimed_snaps", cs.gpu_reclaimed_snaps},
+                      {"skipped", cs.skipped}});
+            return j;
         };
         // accepts token t for r; returns the finish reason if r is done
         auto accept = [&](Req &r, int t) -> std::string {
@@ -314,6 +639,14 @@ int main(int argc, char **argv) {
                 while (!inbox.q.empty()) {
                     json j = std::move(inbox.q.front());
                     inbox.q.pop_front();
+                    if (j.contains("stats")) {
+                        json st = stats_json();
+                        st["running"] = running.size();
+                        st["waiting"] = waiting.size();
+                        emit(json{{"id", j["stats"]}, {"stats", st}});
+                        flush_out();
+                        continue;
+                    }
                     if (j.contains("cancel")) {
                         const std::string id = j["cancel"].get<std::string>();
                         for (auto it = waiting.begin(); it != waiting.end(); ++it)
@@ -349,26 +682,53 @@ int main(int argc, char **argv) {
                 }
             }
             (void)eof;
-            // admit: a free slot and KV pages for the prompt + some headroom
+            if (cache) {
+                poll_saves();
+                poll_restores();
+            }
+            // admit: a free slot and KV pages for the prompt + some headroom (GPU-tier pages are free
+            // memory: reclaimed on demand)
             while (!waiting.empty() && !free_slots.empty()) {
                 Req &r = *waiting.front();
                 const long need = long((r.toks.size() + std::min(r.max_new, 256) + PT - 1) / PT) + long(running.size());
-                if (m.kv_pages_free() < need && !running.empty()) break;
+                const long avail = m.kv_pages_free() + (cache ? long(cache->gpu_pages()) : 0);
+                if (avail < need && !running.empty()) break;
                 r.slot = free_slots.back();
                 free_slots.pop_back();
                 m.seq_start(r.slot);
+                if (cache) {
+                    pcs.prompt_tokens += long(r.toks.size());
+                    r.lcp = cache->longest_prefix(r.toks);
+                    auto lease = cache->lookup(r.toks);
+                    if (lease) {
+                        r.lease = std::move(lease);
+                        r.rphase = 1;
+                        if (r.lease->slot->ready && cache->snap_ready(r.lease->point.snap) && !start_restore(r, r.slot)) {
+                            ++pcs.aborted;
+                            cold(r);
+                        }
+                    } else {
+                        ++pcs.misses;
+                        set_points(r, 0);
+                    }
+                }
                 running[r.slot] = std::move(waiting.front());
                 waiting.pop_front();
             }
+            if (cache) poll_restores();  // GPU-tier hits complete at once
             // prefill: oldest prefilling sequences first; while sequences are decoding, at most
             // prefill_tokens prompt tokens (whole chunks, >= 1 chunk) between two decode steps, so
             // short prompts are admitted several per step and a long one cannot stall the batch
             bool any_decoding = false;
             for (auto &kv : running) any_decoding |= kv.second->decoding;
-            long budget = any_decoding ? prefill_tokens : long(chunk);
+            // while sequences decode, a prefill pass is capped (decode priority): --decode-prefill-cost row
+            // equivalents, a row at context c costing 1 + c / 16384 (attention), or --prefill-tokens rows.
+            // The serving prefill is split invariant, so the cut does not change any result.
+            const bool cost_cap = any_decoding && decode_prefill_cost > 0;
+            double budget = cost_cap ? double(decode_prefill_cost) : double(any_decoding ? prefill_tokens : long(chunk));
             std::vector<int> pre;
             for (auto &kv : running)
-                if (!kv.second->decoding) pre.push_back(kv.first);
+                if (!kv.second->decoding && kv.second->rphase == 0) pre.push_back(kv.first);
             // alternate shortest-remaining-first (short prompts are not stuck behind a long one) and
             // oldest-first (a long prompt still progresses under a stream of short ones)
             static unsigned iter = 0;
@@ -387,13 +747,22 @@ int main(int argc, char **argv) {
             long rows = 0;
             for (int slot : pre) {
                 Req &r = *running[slot];
-                const size_t n = std::min<size_t>(size_t(chunk), r.toks.size() - r.prefilled);
-                if (!parts.empty() && (rows + long(n) > chunk || long(n) > budget)) break;
+                size_t n = std::min<size_t>(size_t(chunk), r.toks.size() - r.prefilled);
+                while (!r.points.empty() && r.points.front() <= r.prefilled) r.points.erase(r.points.begin());
+                if (!r.points.empty()) n = std::min(n, r.points.front() - r.prefilled);  // snapshot there
+                const double rc = cost_cap ? 1.0 + double(r.prefilled) / 16384.0 : 1.0;
+                if (cost_cap) {
+                    const size_t cap = size_t(std::max(0.0, budget / rc));
+                    if (parts.empty()) n = std::min(n, std::max<size_t>(64, cap));
+                    else if (cap < 16) break;
+                    else n = std::min(n, cap);
+                }
+                if (!parts.empty() && (rows + long(n) > chunk || double(n) * rc > budget)) break;
                 const bool fin = r.prefilled + n == r.toks.size();
                 parts.push_back({slot, r.toks.data() + r.prefilled, n, fin, fin ? -1 : r.toks[r.prefilled + n]});
                 part_slot.push_back(slot);
                 rows += long(n);
-                budget -= long(n);
+                budget -= double(n) * rc;
             }
             if (!parts.empty()) {
                 if (!m.prefill_multi(parts, cand.data())) {
@@ -403,6 +772,11 @@ int main(int argc, char **argv) {
                     for (size_t i = 0; i < parts.size(); ++i) {
                         Req &r = *running[part_slot[i]];
                         r.prefilled += parts[i].n;
+                        if (cache && !r.points.empty() && r.points.front() == r.prefilled) {
+                            take_snapshot(r, part_slot[i]);  // stream ordered: before the next pass
+                            r.points.erase(r.points.begin());
+                        }
+                        if (cache && parts[i].want && !r.taken.empty()) do_insert(r, part_slot[i], r.toks.size());
                         if (!parts[i].want) continue;
                         r.decoding = true;
                         const int t = sample(cand.data() + size_t(ci++) * K, K, r.temperature, r.top_p, r.top_k, r.rng);
@@ -535,6 +909,7 @@ int main(int argc, char **argv) {
                     running[s]->qds.clear();
                 }
             const double tp0 = now_s();
+            if (slots.empty() && parts.empty()) std::this_thread::sleep_for(std::chrono::microseconds(200));  // restores in flight
             if (!slots.empty()) {
                 if (!m.decode_batch(slots.data(), toks.data(), int(slots.size()), cand.data())) {
                     // out of KV pages: finish the longest sequence and retry next iteration

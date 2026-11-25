@@ -1586,3 +1586,33 @@ void q_flash_prefill(const uint16_t *q, const uint16_t *kc, const uint16_t *vc, 
     q_flash_prefill(q, kv, G, out, rows, pos0, nq, nkv, hd, scale, pt, st);
 }
 }  // namespace behemoth
+
+// ------------------------------------------------------------------ prefix-cache KV page transfers
+namespace behemoth {
+namespace {
+__global__ void kv_pack_pages_kernel(const QPageLayer *layers, QPageList list, long kw, long vw, long sw,
+                                     uint8_t *staging, int nl, int unpack) {
+    const int i = int(blockIdx.x), l = int(blockIdx.y);
+    const long page = list.ids[i];
+    const QPageLayer L = layers[l];
+    const long lw = kw + vw + 2 * sw;  // 16-byte words per (page, layer)
+    uint4 *packed = reinterpret_cast<uint4 *>(staging) + (long(i) * nl + l) * lw;
+    uint4 *k = reinterpret_cast<uint4 *>(L.k) + page * kw, *v = reinterpret_cast<uint4 *>(L.v) + page * vw;
+    uint4 *ks = sw ? reinterpret_cast<uint4 *>(L.ks) + page * sw : nullptr;
+    uint4 *vs = sw ? reinterpret_cast<uint4 *>(L.vs) + page * sw : nullptr;
+    for (long w = threadIdx.x; w < lw; w += blockDim.x) {
+        uint4 *src = w < kw ? k + w : w < kw + vw ? v + (w - kw) : w < kw + vw + sw ? ks + (w - kw - vw) : vs + (w - kw - vw - sw);
+        if (unpack) *src = packed[w];
+        else packed[w] = *src;
+    }
+}
+}  // namespace
+void q_kv_pack_pages(const QPageLayer *layers, int nl, const QPageList &pages, size_t kb, size_t vb, size_t sb,
+                     uint8_t *staging, bool unpack, hipStream_t st) {
+    if (pages.n < 1 || pages.n > Q_PAGE_XFER_MAX || nl < 1 || kb % 16 || vb % 16 || sb % 16)
+        throw std::invalid_argument("q_kv_pack_pages: bad page list / sizes");
+    kv_pack_pages_kernel<<<dim3(unsigned(pages.n), unsigned(nl)), 256, 0, st>>>(
+        layers, pages, long(kb / 16), long(vb / 16), long(sb / 16), staging, nl, unpack ? 1 : 0);
+    HIP_CHECK(hipGetLastError());
+}
+}  // namespace behemoth

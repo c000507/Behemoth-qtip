@@ -574,6 +574,104 @@ static void test_spec_sampling(int k) {
     std::printf("spec sampling k %d: %d trials, %.2f drafts accepted / step, joint of %d tokens == target (max z %.2f)\n",
                 k, N, double(accepted) / N, L, maxz);
 }
+// prefix cache: flash prefill is split invariant (rows of one call == the same rows computed in
+// pieces of any size, incl. < 16 rows), so a restored prefix + tail prefill == a cold prefill
+static void test_flash_split(int rows, int pos0, std::mt19937 &rng) {
+    const int nq = 12, nkv = 2, hd = 256, len = pos0 + rows;
+    const int pages = (len + 63) / 64 + 1;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> q(size_t(rows) * nq * 2 * hd), g(size_t(rows) * nq * hd);
+    for (auto &x : q) x = f2bf(nd(rng) * 0.25f);
+    for (auto &x : g) x = f2bf(nd(rng));
+    KvPair kv = make_kv(size_t(pages) * 64, nkv, hd, rng);
+    std::vector<int> pt;
+    for (int i = 0; i < pages; ++i) pt.push_back((i * 5 + 1) % pages);
+    DeviceBuffer<uint16_t> dq, dg, o1(size_t(rows) * nq * hd), o2(size_t(rows) * nq * hd);
+    DeviceBuffer<uint8_t> dk8, dv8;
+    DeviceBuffer<float> dks, dvs;
+    DeviceBuffer<int> dpt;
+    dq.upload(q);
+    dg.upload(g);
+    dk8.upload(kv.k8);
+    dv8.upload(kv.v8);
+    dks.upload(kv.ks);
+    dvs.upload(kv.vs);
+    dpt.upload(pt);
+    QKvCache c8;
+    c8.k = dk8.data();
+    c8.ks = dks.data();
+    c8.v = dv8.data();
+    c8.vs = dvs.data();
+    const float sc = 1.0f / 16.0f;
+    q_flash_prefill(dq.data(), c8, dg.data(), o1.data(), rows, pos0, nq, nkv, hd, sc, dpt.data(), nullptr);
+    const int cuts[] = {1, 7, 16, 33, 3, 100, 64};
+    int r = 0, ci = 0;
+    while (r < rows) {
+        const int n = std::min(rows - r, cuts[ci++ % 7]);
+        q_flash_prefill(dq.data() + size_t(r) * nq * 2 * hd, c8, dg.data() + size_t(r) * nq * hd,
+                        o2.data() + size_t(r) * nq * hd, n, pos0 + r, nq, nkv, hd, sc, dpt.data(), nullptr);
+        r += n;
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    const auto a = o1.download(), b = o2.download();
+    CHECK(std::memcmp(a.data(), b.data(), a.size() * 2) == 0, "flash split rows %d pos0 %d: pieces differ from one call",
+          rows, pos0);
+    std::printf("flash split invariance rows %d pos0 %d: %s\n", rows, pos0,
+                std::memcmp(a.data(), b.data(), a.size() * 2) == 0 ? "bit-identical" : "DIFFERS");
+}
+// prefix cache: pack pages (2 layers, fp8 K/V + scales) -> staging -> unpack into other pages
+static void test_kv_pack(std::mt19937 &rng) {
+    const int nl = 3, pages = 40;
+    const size_t kb = 64 * 2 * 256, vb = kb, sb = 64 * 2 * 4;
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::vector<DeviceBuffer<uint8_t>> k(nl), v(nl), ks(nl), vs(nl);
+    std::vector<std::vector<uint8_t>> hk(nl), hv(nl), hks(nl), hvs(nl);
+    std::vector<QPageLayer> tab(nl);
+    for (int l = 0; l < nl; ++l) {
+        hk[l].resize(kb * pages);
+        hv[l].resize(vb * pages);
+        hks[l].resize(sb * pages);
+        hvs[l].resize(sb * pages);
+        for (auto *x : {&hk[l], &hv[l], &hks[l], &hvs[l]})
+            for (auto &b : *x) b = uint8_t(byte(rng));
+        k[l].upload(hk[l]);
+        v[l].upload(hv[l]);
+        ks[l].upload(hks[l]);
+        vs[l].upload(hvs[l]);
+        tab[l] = {k[l].data(), v[l].data(), ks[l].data(), vs[l].data()};
+    }
+    DeviceBuffer<QPageLayer> dtab;
+    dtab.resize(nl);
+    HIP_CHECK(hipMemcpy(dtab.data(), tab.data(), sizeof(QPageLayer) * nl, hipMemcpyHostToDevice));
+    QPageList src, dst;
+    src.n = dst.n = 13;
+    for (int i = 0; i < 13; ++i) {
+        src.ids[i] = (i * 3 + 1) % 20;   // pages 0..19
+        dst.ids[i] = 20 + (i * 7) % 13;  // pages 20..32
+    }
+    const size_t lpb = kb + vb + 2 * sb;
+    DeviceBuffer<uint8_t> stg(size_t(13) * nl * lpb);
+    q_kv_pack_pages(dtab.data(), nl, src, kb, vb, sb, stg.data(), false, nullptr);
+    q_kv_pack_pages(dtab.data(), nl, dst, kb, vb, sb, stg.data(), true, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const auto packed = stg.download();
+    bool ok = true;
+    for (int l = 0; l < nl; ++l) {
+        const auto ak = k[l].download(), av = v[l].download(), aks = ks[l].download(), avs = vs[l].download();
+        for (int i = 0; i < 13; ++i) {
+            const size_t s = size_t(src.ids[i]), d = size_t(dst.ids[i]);
+            ok &= !std::memcmp(ak.data() + d * kb, hk[l].data() + s * kb, kb);
+            ok &= !std::memcmp(av.data() + d * vb, hv[l].data() + s * vb, vb);
+            ok &= !std::memcmp(aks.data() + d * sb, hks[l].data() + s * sb, sb);
+            ok &= !std::memcmp(avs.data() + d * sb, hvs[l].data() + s * sb, sb);
+            ok &= !std::memcmp(packed.data() + (size_t(i) * nl + l) * lpb, hk[l].data() + s * kb, kb);
+            ok &= !std::memcmp(packed.data() + (size_t(i) * nl + l) * lpb + kb + vb + sb, hvs[l].data() + s * sb, sb);
+        }
+        for (int p = 0; p < 20; ++p) ok &= !std::memcmp(ak.data() + size_t(p) * kb, hk[l].data() + size_t(p) * kb, kb);
+    }
+    CHECK(ok, "kv page pack / unpack round trip");
+    std::printf("kv page pack/unpack round trip: %s\n", ok ? "ok" : "MISMATCH");
+}
 int main() {
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) {
@@ -603,6 +701,10 @@ int main() {
     test_delta_bt(4, 4, rng);
     for (int r : {1, 3, 8, 16, 31, 40}) test_topk_split(r, rng);
     for (int k = 1; k <= 3; ++k) test_spec_sampling(k);
+    test_flash_split(200, 0, rng);
+    test_flash_split(300, 4097, rng);
+    test_flash_split(5, 20000, rng);
+    test_kv_pack(rng);
     std::printf(fails ? "%d FAILURES\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

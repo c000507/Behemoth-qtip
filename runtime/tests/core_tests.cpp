@@ -465,6 +465,123 @@ static void prefix_cache_tests() {
         CHECK(!off.insert(seq(100, 1), 0, nullptr, release).slot && !off.lookup(seq(100, 1)));
     }
 }
+// Resume-point mode (Qwen3.5 hybrid models: KV prefix + DeltaNet state snapshots).
+static void prefix_cache_points_tests() {
+    auto seq = [](size_t n, int base) {
+        std::vector<int> v(n);
+        for (size_t i = 0; i < n; ++i)
+            v[i] = base + int(i % 1000);
+        return v;
+    };
+    auto cat = [](std::vector<int> a, const std::vector<int> &b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    auto head = [](const std::vector<int> &a, size_t n) { return std::vector<int>(a.begin(), a.begin() + long(n)); };
+    PrefixCacheOptions o;
+    o.slots = 8;
+    o.host_pages = 1000;
+    o.min_tokens = 64;
+    o.page_tokens = 64;
+    o.snapshots = 16;
+    o.points_per_slot = 6;
+    {
+        PrefixCache c(o);
+        std::vector<int> rel, rel_e;
+        auto a = seq(1000, 1);
+        rejects([&] { c.insert(a, 0, nullptr, rel); }); // KV-only insert is not valid here
+        const std::vector<size_t> pa{256, 512, 1000};
+        auto plan = c.insert_points(a, nullptr, pa, rel);
+        CHECK(plan.slot && plan.first_page == 0 && plan.slot->host.size() == 16 && plan.new_points.size() == 3);
+        CHECK(plan.slot->points.size() == 3 && !plan.slot->ready && c.snaps_used() == 3);
+        CHECK(!c.snap_ready(plan.new_points[0].snap));
+        const std::vector<int> ent{5, 6, 7};
+        c.saved_points(plan, ent, rel, rel_e);
+        CHECK(plan.slot->ready && rel_e.empty() && c.snap_gpu_count() == 3);
+        CHECK(c.snap_gpu(plan.slot->points[2].snap) == 7 && c.snap_ready(plan.slot->points[2].snap));
+        // next turn: resumes at the deepest point; a match inside resumes at the point below it
+        auto hit = c.lookup(cat(a, seq(50, 5000)));
+        CHECK(hit && hit->tokens == 1000 && hit->point.pos == 1000 && hit->host.size() == 16);
+        auto mid = c.lookup(cat(head(a, 700), seq(40, 8000)));
+        CHECK(mid && mid->tokens == 512 && mid->point.pos == 512 && mid->host.size() == 8);
+        c.release(*mid);
+        auto same = c.lookup(a); // capped at prompt - 1: the point at 1000 is not usable
+        CHECK(same && same->tokens == 512);
+        c.release(*same);
+        CHECK(!c.lookup(cat(head(a, 200), seq(40, 8000)))); // no point <= 200
+        CHECK(c.longest_prefix(cat(head(a, 200), seq(40, 8000))) == 200);
+        // GPU-tier pages attach once the sequence ended
+        c.attach_gpu(plan.slot, {40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}, rel);
+        CHECK(c.gpu_pages() == 16 && rel == (std::vector<int>{56, 57}));
+        rel.clear();
+        auto taken = c.take_gpu(hit->slot, 16, rel);
+        CHECK(taken.size() == 16 && taken[0] == 40 && c.gpu_pages() == 0);
+        // next turn supersedes the slot, inherits its points, copies only the new point and the
+        // pages from the partial page on
+        auto b = cat(a, seq(300, 3000));
+        const std::vector<size_t> pb{1300};
+        auto plan_b = c.insert_points(b, &*hit, pb, rel);
+        CHECK(plan_b.slot && !plan.slot->indexed && c.slots() == 1);
+        CHECK(plan_b.first_page == 15 && plan_b.slot->host.size() == 21 && plan_b.new_points.size() == 1);
+        CHECK(plan_b.slot->points.size() == 4 && plan_b.slot->points[3].pos == 1300);
+        CHECK(plan_b.slot->points[0].snap == plan.slot->points[0].snap); // shared, not copied
+        c.release(*hit);
+        c.saved_points(plan_b, std::vector<int>{8}, rel, rel_e);
+        CHECK(c.snaps_used() == 4 && c.snap_gpu_count() == 4);
+        // covered: the same prompt again
+        CHECK(!c.insert_points(b, nullptr, pb, rel).slot && c.stats().covered == 1);
+        // another conversation sharing 600 tokens, prefilled cold: points at the same positions
+        // with the same tokens share the snapshots
+        auto cc = cat(head(a, 600), seq(500, 9000));
+        const std::vector<size_t> pc{256, 512, 1100};
+        auto plan_c = c.insert_points(cc, nullptr, pc, rel);
+        CHECK(plan_c.slot && plan_c.new_points.size() == 1 && plan_c.new_points[0].pos == 1100);
+        CHECK(plan_c.slot->points.size() == 3 && c.slots() == 2 && plan_b.slot->indexed);
+        c.saved_points(plan_c, std::vector<int>{-1}, rel, rel_e);
+        // trim: shallowest 4 + deepest 2
+        auto d = seq(2000, 20000);
+        const std::vector<size_t> pd{64, 128, 192, 256, 320, 400, 1500};
+        auto plan_d = c.insert_points(d, nullptr, pd, rel);
+        CHECK(plan_d.slot && plan_d.slot->points.size() == 6 && c.stats().trimmed_points == 1);
+        CHECK(plan_d.slot->points[3].pos == 256 && plan_d.slot->points[4].pos == 400 &&
+              plan_d.slot->tokens.size() == 1500);
+        c.saved_points(plan_d, std::vector<int>{}, rel, rel_e);
+        // device copies reclaimed LRU
+        CHECK(c.reclaim_snap_gpu(1, rel_e) == 1 && rel_e.size() == 1 && c.snap_gpu_count() == 3);
+    }
+    {
+        // snapshot buffer cap: 4 buffers, 2 points per sequence -> the third sequence evicts the
+        // least recently used slot; device copies of freed snapshots are handed back
+        PrefixCacheOptions q = o;
+        q.snapshots = 4;
+        PrefixCache c(q);
+        std::vector<int> rel, rel_e;
+        const std::vector<size_t> pts{100, 200};
+        auto s1 = c.insert_points(seq(200, 1), nullptr, pts, rel);
+        c.saved_points(s1, std::vector<int>{1, 2}, rel, rel_e);
+        auto s2 = c.insert_points(seq(200, 5000), nullptr, pts, rel);
+        c.saved_points(s2, std::vector<int>{3, 4}, rel, rel_e);
+        CHECK(c.snaps_used() == 4 && rel_e.empty());
+        auto s3 = c.insert_points(seq(200, 9000), nullptr, pts, rel);
+        CHECK(s3.slot && !s1.slot->indexed && s2.slot->indexed && c.stats().evictions == 1);
+        auto freed = c.take_released_entries();
+        std::sort(freed.begin(), freed.end());
+        CHECK(freed == (std::vector<int>{1, 2}));
+        // a lease keeps its snapshot alive after the slot is evicted
+        auto l2 = c.lookup(cat(seq(200, 5000), seq(10, 7)));
+        CHECK(l2 && l2->point.pos == 200);
+        c.abandon(s3);
+        auto s4 = c.insert_points(seq(200, 11000), nullptr, pts, rel);
+        CHECK(s4.slot && s2.slot->indexed && c.snaps_used() == 4);
+        c.saved_points(s4, std::vector<int>{}, rel, rel_e);
+        // full: evicting s2 frees only its unleased point, so s4 goes as well
+        auto s5 = c.insert_points(seq(200, 13000), nullptr, pts, rel);
+        CHECK(s5.slot && !s2.slot->indexed && !s4.slot->indexed && c.snaps_used() == 3);
+        c.release(*l2);
+        CHECK(c.snaps_used() == 2);
+        c.saved_points(s5, std::vector<int>{}, rel, rel_e);
+    }
+}
 // Scheduler hooks used by the prefix cache.
 static void scheduler_restore_tests() {
     Scheduler s(16, 64, 64);
@@ -993,6 +1110,7 @@ int main() {
                  {"scheduler", scheduler_tests},
                  {"scheduler_policy", scheduler_policy_tests},
                  {"prefix_cache", prefix_cache_tests},
+                 {"prefix_cache_points", prefix_cache_points_tests},
                  {"scheduler_restore", scheduler_restore_tests},
                   {"sampling", sampling_tests},
                  {"reasoning", reasoning_tests},

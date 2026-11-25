@@ -139,6 +139,8 @@ static void spec_greedy(behemoth::QwenModel &m, const std::vector<int> &slots, s
 int main(int argc, char **argv) {
     bool tp = false, mtp = false;
     int mtp_test = 0, mtp_seqs = 16;
+    int prefix_test = 0, prefix_split = 0;
+    std::string prefix_file;
     std::string mtp_file, bench_file;
     std::string model, prompt_file, tokens_file, ppl_file;
     std::string gpus;
@@ -185,6 +187,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--mtp-seqs")) mtp_seqs = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-test")) { mtp_test = std::atoi(next().c_str()); mtp_file = next(); }
         else if (!std::strcmp(argv[i], "--bench-file")) bench_file = next();
+        else if (!std::strcmp(argv[i], "--prefix-test")) { prefix_test = std::atoi(next().c_str()); prefix_split = std::atoi(next().c_str()); prefix_file = next(); }
         else if (!std::strcmp(argv[i], "--mtp-k")) g_mtp_k = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-depth")) g_mtp_depth = std::atoi(next().c_str());
         else { std::fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
@@ -211,6 +214,7 @@ int main(int argc, char **argv) {
         so.max_seqs = serve_seqs;
         so.mtp = mtp;
         so.mtp_seqs = mtp_seqs;
+        if (prefix_test > 0) so.snap_entries = 4;
         behemoth::QwenModel m(model, devs, chunk, max_context, tp, so);
         if (mtp) std::printf("MTP head %s (verify <= %d seqs)\n", m.has_mtp() ? "loaded" : "NOT FOUND", m.mtp_seqs());
         std::printf("load %.1f s on %zu gpu(s)\n", behemoth_now() - tl, devs.size());
@@ -391,6 +395,118 @@ int main(int argc, char **argv) {
                 }
                 std::printf("batch test: %d prompts x %d greedy tokens: %d identical alone vs batched (%.1f s batched)\n",
                             btest_n, G, same, behemoth_now() - t0);
+            }
+            if (prefix_test > 0) {  // prefix cache: restored state + KV + tail prefill == cold prefill (bits)
+                // --prefix-test N P FILE: prompt = first N tokens of FILE, resume point P
+                const auto src = load_tokens(prefix_file);
+                const int N = prefix_test, P = prefix_split, G = btest_gen;
+                if (N > int(src.size()) || P < 1 || P >= N) throw std::runtime_error("--prefix-test: bad N / P");
+                std::vector<int> prompt(src.begin(), src.begin() + N);
+                std::vector<behemoth::QwenCand> cand(static_cast<size_t>(K));
+                // prefill [from, to) of slot in pieces cut at `cuts` (absolute positions) and the chunk size
+                auto prefill = [&](int slot, int from, int to, std::vector<int> cuts) {
+                    cuts.push_back(to);
+                    std::sort(cuts.begin(), cuts.end());
+                    int at = from;
+                    for (int c : cuts) {
+                        while (at < std::min(c, to)) {
+                            const int n = std::min(m.chunk(), std::min(c, to) - at);
+                            const bool fin = at + n == N;
+                            behemoth::QwenModel::PrefillPart pp{slot, prompt.data() + at, size_t(n), fin, fin ? -1 : prompt[size_t(at + n)]};
+                            if (!m.prefill_multi({pp}, cand.data())) throw std::runtime_error("prefix test: out of pages");
+                            at += n;
+                        }
+                    }
+                };
+                auto greedy_from = [&](int slot) {
+                    std::vector<int> out;
+                    std::vector<behemoth::QwenCand> c = cand;
+                    for (int g = 0; g < G; ++g) {
+                        int t = c[0].id;
+                        out.push_back(t);
+                        if (g + 1 < G) m.decode_batch(&slot, &t, 1, c.data());
+                    }
+                    return out;
+                };
+                auto same_cand = [&](const std::vector<behemoth::QwenCand> &a, const std::vector<behemoth::QwenCand> &b) {
+                    for (int i = 0; i < K; ++i)
+                        if (a[size_t(i)].id != b[size_t(i)].id || std::memcmp(&a[size_t(i)].logit, &b[size_t(i)].logit, 4)) return false;
+                    return true;
+                };
+                int fails = 0;
+                auto report = [&](const char *what, bool ok) {
+                    std::printf("prefix test %s: %s\n", what, ok ? "PASS" : "FAIL");
+                    std::fflush(stdout);
+                    fails += !ok;
+                };
+                // A: cold, chunk split from 0
+                m.seq_start(0);
+                prefill(0, 0, N, {});
+                const auto cA = cand;
+                const auto gA = greedy_from(0);
+                m.seq_free(0);
+                // B: cold, split at P and odd places (incl. pieces < 16 rows)
+                m.seq_start(0);
+                prefill(0, 0, N, {P, P + 5, P + 13, std::min(N - 1, P + 777)});
+                report("split invariance (cold split at P, P+5, P+13, P+777 vs chunk split): logits bits", same_cand(cA, cand));
+                m.seq_free(0);
+                // C: GPU tier: prefill [0, P) in slot 0, snapshot, hand the pages to slot 1, tail there
+                m.seq_start(0);
+                prefill(0, 0, P, {});
+                m.snap_save(0, 0);
+                auto pages = m.seq_take_pages(0);
+                m.seq_free(0);
+                m.seq_start(1);
+                m.snap_load(0, 1, P);
+                m.seq_resume(1, pages, P, prompt[size_t(P)]);
+                prefill(1, P, N, {});
+                report("GPU snapshot + pages, tail prefill vs cold: logits bits", same_cand(cA, cand));
+                report("GPU restore: greedy tokens identical", greedy_from(1) == gA);
+                m.seq_free(1);
+                // D: host tier: prefill [0, P), save pages + snapshot to host, free, restore into other
+                // pages of another slot
+                const int np = (P + m.page_tokens() - 1) / m.page_tokens();
+                double t0 = behemoth_now();
+                m.host_reserve(size_t(np), 2);
+                std::printf("host arena %d pages + 2 snapshots: %.2f s (page %zu B, snapshot %zu B per GPU)\n", np,
+                            behemoth_now() - t0, m.kv_page_bytes(), m.snap_bytes());
+                std::vector<int> hostp(static_cast<size_t>(np));
+                for (int i = 0; i < np; ++i) hostp[size_t(i)] = i;
+                auto hog = m.pages_alloc(7);  // restore lands on different physical pages
+                m.seq_start(0);
+                prefill(0, 0, P, {});
+                m.snap_save(0, 1);
+                float ms1 = 0, ms2 = 0;
+                const uint64_t x1 = m.xfer_pages(true, m.seq_pages(0), hostp), x2 = m.xfer_snap_save(1, 1);
+                while (!m.xfer_poll(x1, &ms1)) {}
+                while (!m.xfer_poll(x2, &ms2)) {}
+                std::printf("save %d pages: %.2f ms GPU (%.1f GB/s per GPU), snapshot %.2f ms\n", np, ms1,
+                            double(np) * double(m.kv_page_bytes()) / (ms1 * 1e6), ms2);
+                m.seq_free(0);
+                m.pages_free(hog);
+                m.seq_start(2);
+                auto rp = m.pages_alloc(np);
+                std::reverse(rp.begin(), rp.end());
+                const uint64_t y1 = m.xfer_pages(false, rp, hostp), y2 = m.xfer_snap_restore(1, 2, P);
+                while (!m.xfer_poll(y1, &ms1)) {}
+                while (!m.xfer_poll(y2, &ms2)) {}
+                std::printf("restore %d pages: %.2f ms GPU (%.1f GB/s per GPU), snapshot %.2f ms\n", np, ms1,
+                            double(np) * double(m.kv_page_bytes()) / (ms1 * 1e6), ms2);
+                m.seq_resume(2, rp, P, prompt[size_t(P)]);
+                prefill(2, P, N, {});
+                report("host restore (permuted pages), tail prefill vs cold: logits bits", same_cand(cA, cand));
+                if (m.has_mtp()) {  // MTP after a restore: greedy spec == plain greedy of the cold run
+                    std::vector<std::vector<int>> o;
+                    SpecStats ss;
+                    spec_greedy(m, {2}, {cand[0].id}, G, o, ss);
+                    o[0].resize(size_t(G));
+                    report("MTP speculative greedy after host restore == cold plain greedy", o[0] == gA);
+                    std::printf("  (MTP accept %.3f)\n", double(ss.accepted) / double(std::max(1L, ss.verified)));
+                } else {
+                    report("host restore: greedy tokens identical", greedy_from(2) == gA);
+                }
+                m.seq_free(2);
+                std::printf("prefix test N %d P %d: %s\n", N, P, fails ? "FAILED" : "all passed");
             }
             if (mtp_test > 0 && m.has_mtp()) {  // greedy MTP speculative == greedy plain (alone and batched)
                 std::vector<behemoth::QwenCand> cand(static_cast<size_t>(K));
