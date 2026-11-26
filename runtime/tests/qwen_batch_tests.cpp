@@ -687,6 +687,65 @@ static void test_flash_split(int rows, int pos0, std::mt19937 &rng) {
     std::printf("flash split invariance rows %d pos0 %d: %s\n", rows, pos0,
                 std::memcmp(a.data(), b.data(), a.size() * 2) == 0 ? "bit-identical" : "DIFFERS");
 }
+// flash v2 (split-K over absolute key ranges, e4m3 K + V): one call == pieces of any size (crossing split
+// boundaries) == row batches forced by a small scratch, bit for bit; vs v1 and the fp32 split-K kernel
+// within bf16-P tolerance (v1's own distance to the fp32 kernel printed alongside)
+static void test_flash2(int rows, int pos0, int ksplit, std::mt19937 &rng) {
+    const int nq = 12, nkv = 2, hd = 256, len = pos0 + rows;
+    const int pages = (len + 63) / 64 + 1;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> q(size_t(rows) * nq * 2 * hd), g(size_t(rows) * nq * hd);
+    for (auto &x : q) x = f2bf(nd(rng) * 0.25f);
+    for (auto &x : g) x = f2bf(nd(rng));
+    KvPair kv = make_kv(size_t(pages) * 64, nkv, hd, rng);
+    std::vector<int> pt;
+    for (int i = 0; i < pages; ++i) pt.push_back((i * 5 + 1) % pages);
+    DeviceBuffer<uint16_t> dq, dg, o[5];
+    for (auto &x : o) x.resize(size_t(rows) * nq * hd);
+    DeviceBuffer<uint8_t> dk8, dv8;
+    DeviceBuffer<float> dks, dvs;
+    DeviceBuffer<int> dpt;
+    dq.upload(q);
+    dg.upload(g);
+    dk8.upload(kv.k8);
+    dv8.upload(kv.v8);
+    dks.upload(kv.ks);
+    dvs.upload(kv.vs);
+    dpt.upload(pt);
+    QKvCache c8;
+    c8.k = dk8.data();
+    c8.ks = dks.data();
+    c8.v = dv8.data();
+    c8.vs = dvs.data();
+    const float sc = 1.0f / 16.0f;
+    const int old = q_flash_ksplit();
+    q_flash_ksplit(ksplit);
+    const size_t big = q_flash_scratch(rows, nq, len) + 16, small = size_t(32) * nq * ((len - 1) / ksplit + 1) * 258 + 64;
+    DeviceBuffer<float> sbig(big), ssmall(small), scr(q_attn_split_scratch(rows, nq, nkv, hd, len) + 16);
+    q_flash_prefill(dq.data(), c8, dg.data(), o[0].data(), rows, pos0, nq, nkv, hd, sc, dpt.data(), sbig.data(), big, nullptr);
+    const int cuts[] = {1, 7, 16, 33, 3, 100, 64, 250};
+    int r = 0, ci = 0;
+    while (r < rows) {
+        const int n = std::min(rows - r, cuts[ci++ % 8]);
+        q_flash_prefill(dq.data() + size_t(r) * nq * 2 * hd, c8, dg.data() + size_t(r) * nq * hd,
+                        o[1].data() + size_t(r) * nq * hd, n, pos0 + r, nq, nkv, hd, sc, dpt.data(), sbig.data(), big, nullptr);
+        r += n;
+    }
+    q_flash_prefill(dq.data(), c8, dg.data(), o[2].data(), rows, pos0, nq, nkv, hd, sc, dpt.data(), ssmall.data(), small, nullptr);
+    q_flash_prefill(dq.data(), c8, dg.data(), o[3].data(), rows, pos0, nq, nkv, hd, sc, dpt.data(), nullptr);  // v1
+    q_attn_split(dq.data(), c8, dg.data(), o[4].data(), rows, pos0, nq, nkv, hd, sc, scr.data(), scr.size(), nullptr, dpt.data());
+    HIP_CHECK(hipDeviceSynchronize());
+    q_flash_ksplit(old);
+    const auto a = o[0].download(), b = o[1].download(), c = o[2].download(), v1 = o[3].download(), ref = o[4].download();
+    const bool same_p = !std::memcmp(a.data(), b.data(), a.size() * 2), same_b = !std::memcmp(a.data(), c.data(), a.size() * 2);
+    CHECK(same_p, "flash2 rows %d pos0 %d split %d: pieces differ from one call", rows, pos0, ksplit);
+    CHECK(same_b, "flash2 rows %d pos0 %d split %d: row batches differ from one call", rows, pos0, ksplit);
+    double mm = 0;
+    const double d2 = max_abs_diff(ref, a, &mm), d1 = max_abs_diff(ref, v1), d21 = max_abs_diff(v1, a);
+    CHECK(d2 < 0.02 * mm + 1e-3, "flash2 vs fp32 split-K rows %d pos0 %d: %.4g (max |o| %.3g)", rows, pos0, d2, mm);
+    std::printf("flash2 rows %d pos0 %d split %d: pieces %s, batches %s; vs fp32 split-K %.3g (v1 %.3g), vs v1 %.3g (max |o| %.3g)\n",
+                rows, pos0, ksplit, same_p ? "bit-identical" : "DIFFER", same_b ? "bit-identical" : "DIFFER", d2, d1, d21, mm);
+}
 // prefix cache: pack pages (2 layers, fp8 K/V + scales) -> staging -> unpack into other pages
 static void test_kv_pack(std::mt19937 &rng) {
     const int nl = 3, pages = 40;
@@ -779,6 +838,14 @@ int main() {
     test_flash_split(200, 0, rng);
     test_flash_split(300, 4097, rng);
     test_flash_split(5, 20000, rng);
+    test_flash2(200, 0, 8192, rng);
+    test_flash2(33, 0, 32, rng);
+    test_flash2(300, 4097, 256, rng);
+    test_flash2(130, 1000, 96, rng);
+    test_flash2(64, 8150, 8192, rng);
+    test_flash2(5, 20000, 8192, rng);
+    test_flash2(700, 7900, 8192, rng);
+    test_flash2(513, 30000, 4096, rng);
     test_kv_pack(rng);
     std::printf(fails ? "%d FAILURES\n" : "all passed\n", fails);
     return fails ? 1 : 0;

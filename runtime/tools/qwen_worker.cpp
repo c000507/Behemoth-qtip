@@ -14,8 +14,14 @@
 //          [--prefix-cache-slots N (32)] [--prefix-cache-min-tokens N (512)] [--prefix-cache-snaps N (host
 //           snapshot buffers, 128)] [--prefix-cache-gpu-snaps N (GPU snapshot entries, 16)]
 //          [--prefix-cache-points N (resume points per cached sequence, 8)] [--prefix-cache-gpu 0|1 (GPU tier, 1)]
-//          [--decode-prefill-cost N (while sequences decode, prefill rows per step are capped at N row
-//           equivalents, a row at context c costing 1 + c/16384; 0: --prefill-tokens rows; default 1024)]
+//          [--step-target-ms T (while sequences decode, each step's prefill pass gets T minus the measured
+//           decode time, from a cost model fitted online to the measured prefill passes; default 100;
+//           0: the --decode-prefill-cost cap)] [--prefill-min-ms P (prefill time per step at least, 30)]
+//          [--prefill-min-rows N (time mode: a prefill pass waits until the accumulated time credit covers a
+//           piece of N rows (or the prompt's rest), so the per-pass weight reads are amortised; 256)]
+//          [--decode-prefill-cost N (--step-target-ms 0 only: while sequences decode, prefill rows per step
+//           are capped at N row equivalents, a row at context c costing 1 + c/16384; 0: --prefill-tokens
+//           rows; default 1024)]
 //          [--mtp (MTP speculative decoding)] [--mtp-seqs N (spare DeltaNet state entries = max sequences
 //           per verify pass at k = 1, default 32)] [--mtp-max N (use MTP only while <= N sequences decode;
 //           0 = adaptive, default)] [--mtp-k N (max chained drafts per step, 1..3, default 3)]
@@ -148,6 +154,54 @@ struct Req {
     long save_id = -1;
 };
 
+// Prefill pass time model, t_ms = c0 + c1 rows + c2 rowkeys (rowkeys: sum over the pass's rows of the
+// context they attend to, in M), least squares over the last 64 measured passes with a ridge pull to
+// the prior (TP2 R9700, split-K flash): the scheduler sizes the prefill pieces by predicted time.
+struct PrefillCost {
+    double c[3] = {25.0, 0.33, 5.0};
+    const double prior[3] = {25.0, 0.33, 5.0}, ridge[3] = {4.0, 2000.0, 40.0};  // pull per parameter
+    std::deque<std::array<double, 3>> obs;
+    long n = 0;
+    double pred(double rows, double rk) const { return c[0] + c[1] * rows + c[2] * rk; }
+    // rows needed so that a piece of n rows at context p..p+n costs <= ms (first: includes c0)
+    double rows_for(double ms, double p, bool first) const {
+        if (first) ms -= c[0];
+        if (ms <= 0) return 0;
+        const double a = c[2] * 0.5e-6, b = c[1] + c[2] * p * 1e-6;
+        return a > 0 ? (-b + std::sqrt(b * b + 4 * a * ms)) / (2 * a) : ms / b;
+    }
+    void add(double rows, double rk, double ms) {
+        obs.push_back({rows, rk, ms});
+        if (obs.size() > 64) obs.pop_front();
+        ++n;
+        double A[3][4] = {};
+        for (int i = 0; i < 3; ++i) {
+            A[i][i] = ridge[i];
+            A[i][3] = ridge[i] * prior[i];
+        }
+        for (const auto &o : obs) {
+            const double x[3] = {1.0, o[0], o[1]};
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) A[i][j] += x[i] * x[j];
+                A[i][3] += x[i] * o[2];
+            }
+        }
+        for (int i = 0; i < 3; ++i) {  // Gauss-Jordan (A is SPD)
+            const double d = A[i][i];
+            if (!(d > 0)) return;
+            for (int j = 0; j < 4; ++j) A[i][j] /= d;
+            for (int r = 0; r < 3; ++r)
+                if (r != i) {
+                    const double f = A[r][i];
+                    for (int j = 0; j < 4; ++j) A[r][j] -= f * A[i][j];
+                }
+        }
+        c[0] = std::max(1.0, A[0][3]);
+        c[1] = std::max(0.02, A[1][3]);
+        c[2] = std::max(0.1, A[2][3]);
+    }
+};
+
 struct Inbox {
     std::mutex mu;
     std::condition_variable cv;
@@ -177,6 +231,8 @@ int main(int argc, char **argv) {
     double pc_host_gb = 96;
     int pc_slots = 32, pc_min = 512, pc_snaps = 128, pc_gpu_snaps = 16, pc_points = 8;
     long decode_prefill_cost = 1024;
+    double step_target_ms = 100, prefill_min_ms = 30;
+    int prefill_min_rows = 256;
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> std::string { return argv[++i]; };
         if (!std::strcmp(argv[i], "--model")) model = next();
@@ -201,6 +257,9 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--prefix-cache-gpu-snaps")) pc_gpu_snaps = std::max(1, std::atoi(next().c_str()));
         else if (!std::strcmp(argv[i], "--prefix-cache-points")) pc_points = std::max(2, std::atoi(next().c_str()));
         else if (!std::strcmp(argv[i], "--decode-prefill-cost")) decode_prefill_cost = std::atol(next().c_str());
+        else if (!std::strcmp(argv[i], "--step-target-ms")) step_target_ms = std::atof(next().c_str());
+        else if (!std::strcmp(argv[i], "--prefill-min-ms")) prefill_min_ms = std::max(1.0, std::atof(next().c_str()));
+        else if (!std::strcmp(argv[i], "--prefill-min-rows")) prefill_min_rows = std::max(16, std::atoi(next().c_str()));
         else {
             std::fprintf(stderr, "unknown arg %s\n", argv[i]);
             return 1;
@@ -299,6 +358,13 @@ int main(int argc, char **argv) {
         std::vector<int> free_slots;
         for (int s = max_seqs - 1; s >= 0; --s) free_slots.push_back(s);
         std::vector<QwenCand> cand(size_t(max_seqs) * K);
+        // scheduler: prefill cost model, decode time per step (EMA, ms), prefill pass counters
+        PrefillCost pfc;
+        double dec_ema = 0, pf_credit = 0;
+        struct {
+            long passes = 0, rows = 0, shared = 0, steps = 0;
+            double ms = 0, shared_ms = 0, dec_ms = 0;
+        } sch;
 
         // ---- prefix cache bookkeeping
         struct Save {
@@ -545,6 +611,12 @@ int main(int argc, char **argv) {
         };
         auto stats_json = [&]() {
             json j{{"enabled", bool(cache)}};
+            j["sched"] = json{{"step_target_ms", step_target_ms}, {"prefill_min_ms", prefill_min_ms},
+                              {"prefill_min_rows", prefill_min_rows}, {"prefill_credit_ms", pf_credit},
+                              {"decode_ms_ema", dec_ema}, {"prefill_cost_ms", {pfc.c[0], pfc.c[1], pfc.c[2]}},
+                              {"prefill_passes", sch.passes}, {"prefill_rows", sch.rows}, {"prefill_ms", sch.ms},
+                              {"prefill_passes_shared", sch.shared}, {"prefill_ms_shared", sch.shared_ms},
+                              {"decode_steps", sch.steps}, {"decode_ms", sch.dec_ms}};
             if (!cache) return j;
             const auto &cs = cache->stats();
             j.update({{"hits", pcs.hits}, {"misses", pcs.misses}, {"gpu_tier_hits", pcs.gpu_hits},
@@ -606,15 +678,20 @@ int main(int argc, char **argv) {
             return 1e9;
         };
         // drafts per step for n decoding sequences (0 = plain)
-        auto choose_k = [&](int n) -> int {
+        // pf_ms: this step's prefill pass: tokens per (prefill + decode) time, so a step that carries a
+        // prefill pass favours deeper drafts (the plain step time t0 measured at n, else the ratio alone)
+        auto choose_k = [&](int n, double pf_ms) -> int {
             int best = 0;
             double bv = 1.03;  // plain: 1 token per step (hysteresis for MTP)
             double e = 1, cum = 1;
+            const double t0 = n >= 1 && n <= 64 ? t_step[size_t(n)][0] * 1e3 : 0.0;
             for (int k = 1; k <= mtp_k; ++k) {
                 cum *= acc_ema[k];
                 e += cum;
                 if (n > m.verify_max(k)) break;
-                const double v = e / step_ratio(n, k);
+                double ratio = step_ratio(n, k);
+                if (t0 > 0 && pf_ms > 0) ratio = (ratio * t0 + pf_ms) / (t0 + pf_ms);
+                const double v = e / ratio;
                 if (v > bv) {
                     bv = v;
                     best = k;
@@ -721,11 +798,24 @@ int main(int argc, char **argv) {
             // short prompts are admitted several per step and a long one cannot stall the batch
             bool any_decoding = false;
             for (auto &kv : running) any_decoding |= kv.second->decoding;
-            // while sequences decode, a prefill pass is capped (decode priority): --decode-prefill-cost row
-            // equivalents, a row at context c costing 1 + c / 16384 (attention), or --prefill-tokens rows.
-            // The serving prefill is split invariant, so the cut does not change any result.
-            const bool cost_cap = any_decoding && decode_prefill_cost > 0;
+            // while sequences decode, a prefill pass is capped (decode priority): time mode (--step-target-ms):
+            // the pass gets max(prefill-min, target - decode time EMA) ms by the fitted cost model; else
+            // --decode-prefill-cost row equivalents (a row at context c costing 1 + c / 16384) or
+            // --prefill-tokens rows. No decodes: whole chunks (full speed). The serving prefill is split
+            // invariant, so the cut does not change any result.
+            const bool time_cap = any_decoding && step_target_ms > 0;
+            const bool cost_cap = any_decoding && !time_cap && decode_prefill_cost > 0;
             double budget = cost_cap ? double(decode_prefill_cost) : double(any_decoding ? prefill_tokens : long(chunk));
+            double tbudget = 0, tspent = 0;
+            bool pf_skip = false;
+            if (time_cap) {
+                // time credit: each step adds max(prefill-min, target - decode EMA) ms; a pass runs once the
+                // credit covers a piece of >= --prefill-min-rows rows (or the rest of the first prompt in
+                // line): fewer, larger passes amortise the per-pass weight reads (c0) at the same decode share
+                pf_credit = std::min(pf_credit + std::max(prefill_min_ms, step_target_ms - (dec_ema > 0 ? dec_ema : 0.5 * step_target_ms)),
+                                     pfc.pred(double(chunk), 0.0) + pfc.c[2] * double(chunk) * double(max_context) * 1e-6);
+                tbudget = pf_credit;
+            }
             std::vector<int> pre;
             for (auto &kv : running)
                 if (!kv.second->decoding && kv.second->rphase == 0) pre.push_back(kv.first);
@@ -740,6 +830,16 @@ int main(int argc, char **argv) {
                 });
             else
                 std::sort(pre.begin(), pre.end(), [&](int a, int b) { return running[a]->t_arrive < running[b]->t_arrive; });
+            if (time_cap && !pre.empty()) {
+                const Req &r0 = *running[pre.front()];
+                size_t want = std::min<size_t>(size_t(std::max(16, prefill_min_rows)), r0.toks.size() - r0.prefilled);
+                if (!r0.points.empty() && r0.points.front() > r0.prefilled) want = std::min(want, r0.points.front() - r0.prefilled);
+                const double p0 = double(r0.prefilled);
+                if (pfc.c[0] + pfc.c[1] * double(want) + pfc.c[2] * double(want) * (p0 + 0.5 * double(want)) * 1e-6 > tbudget)
+                    pf_skip = true;  // keep the credit for a larger pass
+            }
+            if (pre.empty()) pf_credit = 0;
+            if (pf_skip) pre.clear();
             // pack the next piece of several prompts into one forward pass (<= chunk rows); each
             // prompt is still split at the same chunk boundaries as when prefilled alone
             std::vector<behemoth::QwenModel::PrefillPart> parts;
@@ -751,21 +851,46 @@ int main(int argc, char **argv) {
                 while (!r.points.empty() && r.points.front() <= r.prefilled) r.points.erase(r.points.begin());
                 if (!r.points.empty()) n = std::min(n, r.points.front() - r.prefilled);  // snapshot there
                 const double rc = cost_cap ? 1.0 + double(r.prefilled) / 16384.0 : 1.0;
-                if (cost_cap) {
+                if (time_cap) {
+                    const size_t cap = size_t(std::max(0.0, pfc.rows_for(tbudget - tspent, double(r.prefilled), parts.empty())));
+                    if (parts.empty()) n = std::min(n, std::max<size_t>(32, cap));  // progress: >= 32 rows a step
+                    else if (cap < 16) break;
+                    else n = std::min(n, cap);
+                    if (!parts.empty() && rows + long(n) > chunk) break;
+                    tspent += (parts.empty() ? pfc.c[0] : 0.0) + pfc.c[1] * double(n) +
+                              pfc.c[2] * double(n) * (double(r.prefilled) + 0.5 * double(n)) * 1e-6;
+                } else if (cost_cap) {
                     const size_t cap = size_t(std::max(0.0, budget / rc));
                     if (parts.empty()) n = std::min(n, std::max<size_t>(64, cap));
                     else if (cap < 16) break;
                     else n = std::min(n, cap);
                 }
-                if (!parts.empty() && (rows + long(n) > chunk || double(n) * rc > budget)) break;
+                if (!time_cap && !parts.empty() && (rows + long(n) > chunk || double(n) * rc > budget)) break;
                 const bool fin = r.prefilled + n == r.toks.size();
                 parts.push_back({slot, r.toks.data() + r.prefilled, n, fin, fin ? -1 : r.toks[r.prefilled + n]});
                 part_slot.push_back(slot);
                 rows += long(n);
                 budget -= double(n) * rc;
             }
+            double pf_ms = 0;  // this step's prefill pass (wall, synchronous)
             if (!parts.empty()) {
-                if (!m.prefill_multi(parts, cand.data())) {
+                double rk = 0;
+                for (auto &pp : parts) rk += double(pp.n) * (double(m.seq_len(pp.slot)) + 0.5 * double(pp.n)) * 1e-6;
+                const double tpf0 = now_s();
+                const bool pf_ok = m.prefill_multi(parts, cand.data());
+                pf_ms = (now_s() - tpf0) * 1e3;
+                if (pf_ok) {
+                    pfc.add(double(rows), rk, pf_ms);
+                    if (time_cap) pf_credit = std::max(0.0, pf_credit - pf_ms);
+                    ++sch.passes;
+                    sch.rows += rows;
+                    sch.ms += pf_ms;
+                    if (any_decoding) {
+                        ++sch.shared;
+                        sch.shared_ms += pf_ms;
+                    }
+                }
+                if (!pf_ok) {
                     retire(part_slot.back(), "error");  // no KV pages for the prompt
                 } else {
                     int ci = 0;
@@ -800,7 +925,7 @@ int main(int argc, char **argv) {
                 if (m.seq_len(s) + mtp_k + 2 >= max_context) spec_ok = false;
             int kd = spec_ok ? mtp_k : 0;
             while (kd > 0 && nd > m.verify_max(kd)) --kd;
-            if (kd > 0 && mtp_max <= 0) kd = choose_k(nd);  // adaptive
+            if (kd > 0 && mtp_max <= 0) kd = choose_k(nd, pf_ms);  // adaptive
             bool any_drafts = false;
             for (int s : slots) any_drafts |= !running[s]->drafts.empty();
             bool spec = spec_ok && (kd > 0 || any_drafts);
@@ -891,6 +1016,12 @@ int main(int argc, char **argv) {
                         }
                     }
                     if (!vs.empty() && kv == kd) note_step(int(vs.size()), kd, now_s() - ts0);
+                    {
+                        const double dms = (now_s() - ts0) * 1e3;
+                        dec_ema = dec_ema > 0 ? 0.8 * dec_ema + 0.2 * dms : dms;
+                        ++sch.steps;
+                        sch.dec_ms += dms;
+                    }
                     if (++mtp_steps % 500 == 0)
                         std::fprintf(stderr,
                                      "qwen_worker: MTP %ld spec steps, %.3f drafts accepted / step; depth acceptance "
@@ -919,6 +1050,10 @@ int main(int argc, char **argv) {
                     retire(victim, "length");
                 } else {
                     note_step(nd, 0, now_s() - tp0);
+                    const double dms = (now_s() - tp0) * 1e3;
+                    dec_ema = dec_ema > 0 ? 0.8 * dec_ema + 0.2 * dms : dms;
+                    ++sch.steps;
+                    sch.dec_ms += dms;
                     for (size_t i = 0; i < slots.size(); ++i) {
                         Req &r = *running[slots[i]];
                         const int t = sample(cand.data() + i * K, K, r.temperature, r.top_p, r.top_k, r.rng);

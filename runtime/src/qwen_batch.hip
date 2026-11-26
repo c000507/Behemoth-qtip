@@ -1560,6 +1560,260 @@ __global__ __launch_bounds__(32 * GQ) void flash_prefill_kernel(const uint16_t *
     }
 }
 
+__device__ __forceinline__ uint4 fp8x8_bf_(uint32_t lo, uint32_t hi) {  // 8 e4m3 -> 8 bf16 (exact)
+    float f[8];
+    kvd::dec4(lo, f);
+    kvd::dec4(hi, f + 4);
+    return make_uint4(trunc_bf2(f[0], f[1]), trunc_bf2(f[2], f[3]), trunc_bf2(f[4], f[5]), trunc_bf2(f[6], f[7]));
+}
+// ------------------------------------------------------------------ flash attention v2 (prefill, split-K, e4m3 K + V)
+// grid (row tiles of 16 MT rows, kv head, kv split), block MT x GQ waves: wave (mt, g) = rows r0 + 16 mt ..
+// +16 of q head kh * GQ + g. Keys of split sp: [sp * ksplit, (sp + 1) * ksplit) (absolute positions, fixed per
+// process), so long-context tails of few rows still fill the GPU. Per 32-key tile (K bf16 [key][dim] and
+// V^T bf16 [dim][key] in LDS, e4m3 -> bf16 exact at the fill, next tile prefetched in registers):
+//   S^T = K Q^T (bf16 WMMA, A = K tile, B = Q fragments in registers, fp32 accumulators): lane (c, h) gets
+//     row c, keys 8h + i -> the softmax of a row is one lane pair (one xor-16 shuffle), and the bf16 P^T
+//     packs straight into the B operand of O^T += V^T P^T (no LDS round trip for P).
+//   K scale on S, V scale on P (as v1); the o rescale is skipped while no row max of the wave grew (x 1.0).
+// A row's bits depend only on its q, its position and the KV: the key tiles of each split are walked from
+// the split start in the same 32-key steps whatever the launch, fully masked tiles are exact identities
+// (or skipped), splits are merged in index order by flash2_combine_kernel. Rows at positions < ksplit (one
+// split) are normalised in place; others leave (m, l, o) partials: part = [rows][nq][nsplit][2] floats, then
+// [rows][nq][nsplit][256].
+constexpr int F2K = 32;         // keys per tile
+constexpr int F2KP = 256 + 8;   // K tile row stride (bf16)
+constexpr int F2VP = F2K + 8;   // V^T tile row stride (bf16)
+constexpr int F2ITEMS = 768;
+    // fill items per tile: 512 K chunks (16 dims of a key) + 256 V chunk pairs
+#ifndef F2_AHEAD
+#define F2_AHEAD 3
+#endif
+// scheduling: 16 (LDS read -> WMMA) pairs as F2_AHEAD reads, then (WMMA, read) x (16 - F2_AHEAD), then WMMAs
+__device__ __forceinline__ void f2_pipe16() {
+#if F2_AHEAD > 0
+    __builtin_amdgcn_sched_group_barrier(0x100, F2_AHEAD, 0);
+#pragma unroll
+    for (int i = 0; i < 16 - F2_AHEAD; ++i) {
+        __builtin_amdgcn_sched_group_barrier(0x008, 1, 0);
+        __builtin_amdgcn_sched_group_barrier(0x100, 1, 0);
+    }
+    __builtin_amdgcn_sched_group_barrier(0x008, F2_AHEAD, 0);
+#endif
+}
+__device__ __forceinline__ void fp8x16_bf(uint4 a, uint4 &lo, uint4 &hi) {  // 16 e4m3 -> 16 bf16 (exact)
+    lo = fp8x8_bf_(a.x, a.y);
+    hi = fp8x8_bf_(a.z, a.w);
+}
+__host__ __device__ __forceinline__ long f2_oofs(long rows, long nq, long nsplit) {  // o partials offset (64-float aligned)
+    return (rows * nq * nsplit * 2 + 63) / 64 * 64;
+}
+template <int MT, int GQ>
+__global__ __launch_bounds__(32 * MT * GQ) void flash2_kernel(const uint16_t *__restrict__ q, QKvCache kv,
+                                                              const uint16_t *__restrict__ G, uint16_t *__restrict__ out,
+                                                              float *__restrict__ part, int rows, int pos0, int nq,
+                                                              int nkv, float scale, const int *__restrict__ pt,
+                                                              int ksplit, int nsplit) {
+    constexpr int HD = 256, NT = 32 * MT * GQ, NI = (F2ITEMS + NT - 1) / NT;
+    __shared__ __align__(16) uint16_t ks[F2K][F2KP];
+    __shared__ __align__(16) uint16_t vt[HD][F2VP];
+    __shared__ __align__(16) float kss[F2K];
+    __shared__ __align__(16) float vss[F2K];
+    const int r0 = int(blockIdx.x) * 16 * MT, kh = blockIdx.y, sp = blockIdx.z;
+    const int last = pos0 + min(r0 + 16 * MT - 1, rows - 1);  // last key any row of the block needs
+    const int t_beg = sp * ksplit;
+    if (t_beg > last) return;
+    const int t_end = min(last + 1, t_beg + ksplit);
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, c = lane & 15, h = lane >> 4;
+    const int mt = wave / GQ, qh = kh * GQ + (wave - mt * GQ);
+    const int rw0 = r0 + 16 * mt, row = rw0 + c, pos = pos0 + row;
+    const int wlast = pos0 + min(rw0 + 15, rows - 1);  // last position of the wave's real rows
+    const bool wact = rw0 < rows && wlast >= t_beg;
+    uint4 qa[16];
+    {
+        const uint16_t *qr = q + (long(min(row, rows - 1)) * nq + qh) * 2 * HD + 8 * h;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) qa[k] = *reinterpret_cast<const uint4 *>(qr + k * 16);
+    }
+    const long kst = long(nkv) * HD;
+    const uint8_t *K8 = reinterpret_cast<const uint8_t *>(kv.k) + long(kh) * HD;
+    const uint8_t *V8 = reinterpret_cast<const uint8_t *>(kv.v) + long(kh) * HD;
+    // fill items (wave-uniform kind): it < 512: K chunk (key it >> 4, dims 16 (it & 15) ..); else V pair
+    // (keys 2 kp, 2 kp + 1 with kp = (it - 512) & 15, dims 16 ((it - 512) >> 4) ..); scales: threads 0..63
+    float m_r = -1e30f, l_r = 0.f;  // row c (both lane halves hold the same m)
+    v8f o[16];
+#pragma unroll
+    for (int t = 0; t < 16; ++t) o[t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int kt0 = t_beg; kt0 < t_end; kt0 += F2K) {
+        uint4 pa[NI], pb[NI];
+        float sc_ = 0.f;
+#pragma unroll
+        for (int j = 0; j < NI; ++j) {
+            const int it = tid + j * NT;
+            pa[j] = pb[j] = make_uint4(0, 0, 0, 0);
+            if (it < 512) {
+                const int t = kt0 + (it >> 4);
+                if (t < t_end) {
+                    const long pr = pt ? long(pt[t >> 6]) * 64 + (t & 63) : long(t);
+                    pa[j] = *reinterpret_cast<const uint4 *>(K8 + pr * kst + 16 * (it & 15));
+                }
+            } else if (it < F2ITEMS) {
+                const int pi = it - 512, t = kt0 + 2 * (pi & 15), dc = pi >> 4;
+                if (t < t_end) {
+                    const long pr = pt ? long(pt[t >> 6]) * 64 + (t & 63) : long(t);
+                    pa[j] = *reinterpret_cast<const uint4 *>(V8 + pr * kst + 16 * dc);
+                }
+                if (t + 1 < t_end) {
+                    const long pr = pt ? long(pt[(t + 1) >> 6]) * 64 + ((t + 1) & 63) : long(t + 1);
+                    pb[j] = *reinterpret_cast<const uint4 *>(V8 + pr * kst + 16 * dc);
+                }
+            }
+        }
+        if (tid < 2 * F2K) {
+            const int t = kt0 + (tid & (F2K - 1));
+            if (t < t_end) {
+                const long pr = pt ? long(pt[t >> 6]) * 64 + (t & 63) : long(t);
+                sc_ = tid < F2K ? kv.ks[pr * nkv + kh] : kv.vs[pr * nkv + kh];
+            }
+        }
+        __syncthreads();  // previous tile consumed
+#pragma unroll
+        for (int j = 0; j < NI; ++j) {
+            const int it = tid + j * NT;
+            if (it < 512) {
+                const int key = it >> 4, dc = it & 15;
+                uint4 lo, hi;
+                fp8x16_bf(pa[j], lo, hi);
+                *reinterpret_cast<uint4 *>(&ks[key][16 * dc]) = lo;
+                *reinterpret_cast<uint4 *>(&ks[key][16 * dc + 8]) = hi;
+            } else if (it < F2ITEMS) {
+                const int pi = it - 512, kp = pi & 15, dc = pi >> 4;
+                const uint32_t wa[4] = {pa[j].x, pa[j].y, pa[j].z, pa[j].w}, wb[4] = {pb[j].x, pb[j].y, pb[j].z, pb[j].w};
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    float fa[4], fb[4];
+                    kvd::dec4(wa[w], fa);
+                    kvd::dec4(wb[w], fb);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        *reinterpret_cast<uint32_t *>(&vt[16 * dc + 4 * w + e][2 * kp]) = trunc_bf2(fa[e], fb[e]);
+                }
+            }
+        }
+        if (tid < F2K) kss[tid] = sc_;
+        else if (tid < 2 * F2K) vss[tid - F2K] = sc_;
+        __syncthreads();
+        if (!wact || kt0 > wlast) continue;  // wave-uniform: no key of this tile is visible to its rows
+        // per 16-key subtile: S^T (16 WMMA), softmax of the lane's row over its 8 keys + the lane pair,
+        // O^T += V^T P^T (16 WMMA)
+#pragma unroll 1
+        for (int sub = 0; sub < 2; ++sub) {
+            const int kb = kt0 + 16 * sub;
+            if (kb > wlast) break;  // wave-uniform
+            v8f s = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int k = 0; k < 16; ++k)
+                s = wmma_bf(*reinterpret_cast<const uint4 *>(&ks[sub * 16 + c][k * 16 + 8 * h]), qa[k], s);
+            f2_pipe16();  // LDS fragment reads at most F2_AHEAD ahead of the WMMAs (256-VGPR budget)
+            // s[i]: key kb + 8h + i, row c
+            const bool diag = kb + 15 > pos0 + rw0;  // some key of the subtile is past some row of the wave
+            const float4 k0 = *reinterpret_cast<const float4 *>(&kss[sub * 16 + 8 * h]);
+            const float4 k1 = *reinterpret_cast<const float4 *>(&kss[sub * 16 + 8 * h + 4]);
+            const float kf[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+            float mx = -1e30f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float v = s[i] * (kf[i] * scale);
+                if (diag && kb + 8 * h + i > pos) v = -1e30f;
+                s[i] = v;
+                mx = fmaxf(mx, v);
+            }
+            mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
+            const float mn = fmaxf(m_r, mx);
+            const float corr = __expf(m_r - mn);
+            m_r = mn;
+            const float4 v0 = *reinterpret_cast<const float4 *>(&vss[sub * 16 + 8 * h]);
+            const float4 v1 = *reinterpret_cast<const float4 *>(&vss[sub * 16 + 8 * h + 4]);
+            const float vf[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+            float ps = 0.f;
+            uint32_t pw[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float p0 = s[2 * e] > -1e29f ? __expf(s[2 * e] - mn) : 0.f;
+                const float p1 = s[2 * e + 1] > -1e29f ? __expf(s[2 * e + 1] - mn) : 0.f;
+                ps += p0;
+                ps += p1;
+                pw[e] = uint32_t(f2bf(p0 * vf[2 * e])) | (uint32_t(f2bf(p1 * vf[2 * e + 1])) << 16);
+            }
+            const uint4 pp = make_uint4(pw[0], pw[1], pw[2], pw[3]);
+            l_r = l_r * corr + ps;
+            if (__any(corr != 1.f)) {  // x 1.0 is exact: skipping it changes no bit
+#pragma unroll
+                for (int t = 0; t < 16; ++t)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) o[t][i] *= corr;
+            }
+#pragma unroll
+            for (int t = 0; t < 16; ++t)
+                o[t] = wmma_bf(*reinterpret_cast<const uint4 *>(&vt[t * 16 + c][sub * 16 + 8 * h]), pp, o[t]);
+            f2_pipe16();
+        }
+    }
+    if (!wact || row >= rows || pos < t_beg) return;
+    const float lt = l_r + __shfl_xor(l_r, 16, 32);
+    // o[t][i]: row, dim 16 t + 8h + i
+    if (pos < ksplit) {  // one split: final output here
+        const float inv = 1.0f / lt;
+        const long base = long(row) * nq * HD + long(qh) * HD + 8 * h;
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            const uint4 gv = *reinterpret_cast<const uint4 *>(G + base + 16 * t);
+            const uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w};
+            uint32_t ow[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float g0 = bf2f(uint16_t(gw[e])), g1 = bf2f(uint16_t(gw[e] >> 16));
+                ow[e] = uint32_t(f2bf(o[t][2 * e] * inv / (1.0f + __expf(-g0)))) |
+                        (uint32_t(f2bf(o[t][2 * e + 1] * inv / (1.0f + __expf(-g1)))) << 16);
+            }
+            *reinterpret_cast<uint4 *>(out + base + 16 * t) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        }
+        return;
+    }
+    const long e = (long(row) * nq + qh) * nsplit + sp;
+    if (h == 0) {
+        part[2 * e] = m_r;
+        part[2 * e + 1] = lt;
+    }
+    float *po = part + f2_oofs(rows, nq, nsplit) + e * HD + 8 * h;
+#pragma unroll
+    for (int t = 0; t < 16; ++t) {
+        *reinterpret_cast<float4 *>(po + 16 * t) = make_float4(o[t][0], o[t][1], o[t][2], o[t][3]);
+        *reinterpret_cast<float4 *>(po + 16 * t + 4) = make_float4(o[t][4], o[t][5], o[t][6], o[t][7]);
+    }
+}
+// merge the splits 0 .. pos / ksplit of every row at a position >= ksplit (index order), gate, bf16
+__global__ __launch_bounds__(256) void flash2_combine_kernel(const float *__restrict__ part, int nsplit,
+                                                             const uint16_t *__restrict__ G, uint16_t *__restrict__ out,
+                                                             int rows, int pos0, int nq, int ksplit) {
+    const int r = blockIdx.x, qh = blockIdx.y, d = threadIdx.x;
+    const int pos = pos0 + r;
+    if (pos < ksplit) return;
+    const int ns = pos / ksplit + 1;
+    const long e0 = (long(r) * nq + qh) * nsplit;
+    const float *ml = part + 2 * e0;
+    const float *po = part + f2_oofs(rows, nq, nsplit) + e0 * 256 + d;
+    float M = -1e30f;
+    for (int s = 0; s < ns; ++s) M = fmaxf(M, ml[2 * s]);
+    float L = 0.f, O = 0.f;
+    for (int s = 0; s < ns; ++s) {
+        const float w = __expf(ml[2 * s] - M);
+        L += ml[2 * s + 1] * w;
+        O += po[long(s) * 256] * w;
+    }
+    const long idx = (long(r) * nq + qh) * 256 + d;
+    out[idx] = f2bf(O / L / (1.0f + __expf(-bf2f(G[idx]))));
+}
+
 // ------------------------------------------------------------------ decode attention, KV read once per sequence
 // grid (maxsplit, nkv, B / T), block 256 (8 waves): block = (split of asplit keys, kv head, sequence).
 // The sequence's T rows (consecutive positions, rows s*T + j) x GQ q heads = NR <= 32 query vectors
@@ -1813,6 +2067,61 @@ static void flash_launch(int g, dim3 grid, hipStream_t st, const uint16_t *q, co
     case 6: flash_prefill_kernel<6, K8, V8><<<grid, 192, 0, st>>>(q, kv, G, out, rows, pos0, nq, nkv, scale, pt); break;
     case 8: flash_prefill_kernel<8, K8, V8><<<grid, 256, 0, st>>>(q, kv, G, out, rows, pos0, nq, nkv, scale, pt); break;
     default: throw std::runtime_error("q_flash_prefill: unsupported GQA group");
+    }
+}
+// v2 (flash2_kernel, split-K) unless QWEN_FLASH_V1 / q_flash_impl(1); split / tile rows fixed per process
+// (a row's bits depend on the split size)
+static int g_flash_impl = std::getenv("QWEN_FLASH_V1") ? 1 : 0;
+static int g_flash_split = std::getenv("QWEN_FLASH_SPLIT") ? std::atoi(std::getenv("QWEN_FLASH_SPLIT")) : 4096;
+static int g_flash_mt = std::getenv("QWEN_FLASH_MT") ? std::atoi(std::getenv("QWEN_FLASH_MT")) : 2;
+void q_flash_impl(int v) { g_flash_impl = v; }
+void q_flash_ksplit(int s) { g_flash_split = s; }
+void q_flash_mt(int mt) { g_flash_mt = mt; }
+int q_flash_ksplit() { return g_flash_split; }
+size_t q_flash_scratch(int rows, int nq, int max_len) {
+    const int ns = (std::max(1, max_len) - 1) / std::max(F2K, g_flash_split) + 1;
+    return ns > 1 ? size_t(rows) * nq * ns * (256 + 2) + 64 : 0;
+}
+template <int MT, int GQ>
+static void flash2_launch(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, float *part, int rows,
+                          int pos0, int nq, int nkv, float scale, const int *pt, int ksplit, hipStream_t st) {
+    const int nsplit = (pos0 + rows - 1) / ksplit + 1;
+    const dim3 grid{unsigned((rows + 16 * MT - 1) / (16 * MT)), unsigned(nkv), unsigned(nsplit)};
+    flash2_kernel<MT, GQ><<<grid, 32 * MT * GQ, 0, st>>>(q, kv, G, out, part, rows, pos0, nq, nkv, scale, pt, ksplit, nsplit);
+    HIP_CHECK(hipGetLastError());
+    if (nsplit > 1) {
+        flash2_combine_kernel<<<dim3(unsigned(rows), unsigned(nq)), 256, 0, st>>>(part, nsplit, G, out, rows, pos0, nq, ksplit);
+        HIP_CHECK(hipGetLastError());
+    }
+}
+bool q_flash_v2(const QKvCache &kv, int nq, int nkv, int hd) {
+    const int g = nkv > 0 ? nq / nkv : 0;
+    return g_flash_impl == 0 && hd == 256 && kv.k8() && kv.v8() && (g == 4 || g == 6) && g * nkv == nq;
+}
+void q_flash_prefill(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, int rows, int pos0,
+                     int nq, int nkv, int hd, float scale, const int *pt, float *scratch, size_t scratch_n,
+                     hipStream_t st) {
+    if (!q_flash_v2(kv, nq, nkv, hd)) return q_flash_prefill(q, kv, G, out, rows, pos0, nq, nkv, hd, scale, pt, st);
+    const int ks = g_flash_split, mt = g_flash_mt == 1 ? 1 : 2, g = nq / nkv;
+    if (ks < F2K || ks % F2K) throw std::runtime_error("q_flash_prefill: split must be a multiple of 32");
+    if (rows < 1) return;
+    // rows per launch: the partials of a launch must fit the scratch (rows are independent: same bits)
+    const int nsplit = (pos0 + rows - 1) / ks + 1;
+    int rb = rows;
+    if (nsplit > 1) {
+        const size_t per_row = size_t(nq) * nsplit * (256 + 2);
+        rb = int(std::min<size_t>(size_t(rows), scratch && scratch_n > 64 ? (scratch_n - 64) / per_row : 0));
+        if (rb < rows) rb = rb / 32 * 32;
+        if (rb < 1) throw std::runtime_error("q_flash_prefill: scratch too small");
+    }
+    for (int r = 0; r < rows; r += rb) {
+        const int n = std::min(rb, rows - r);
+        const uint16_t *qr = q + size_t(r) * nq * 2 * hd, *gr = G + size_t(r) * nq * hd;
+        uint16_t *orow = out + size_t(r) * nq * hd;
+        if (g == 6 && mt == 2) flash2_launch<2, 6>(qr, kv, gr, orow, scratch, n, pos0 + r, nq, nkv, scale, pt, ks, st);
+        else if (g == 6) flash2_launch<1, 6>(qr, kv, gr, orow, scratch, n, pos0 + r, nq, nkv, scale, pt, ks, st);
+        else if (mt == 2) flash2_launch<2, 4>(qr, kv, gr, orow, scratch, n, pos0 + r, nq, nkv, scale, pt, ks, st);
+        else flash2_launch<1, 4>(qr, kv, gr, orow, scratch, n, pos0 + r, nq, nkv, scale, pt, ks, st);
     }
 }
 void q_flash_prefill(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, int rows, int pos0,

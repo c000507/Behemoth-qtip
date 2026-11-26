@@ -12,6 +12,10 @@
 #include <fstream>
 #include <vector>
 
+#include <hip/hip_runtime.h>
+#include <unistd.h>
+
+#include "behemoth/qwen_batch.hpp"
 #include "behemoth/qwen_model.hpp"
 
 static double behemoth_now() {
@@ -140,6 +144,11 @@ int main(int argc, char **argv) {
     bool tp = false, mtp = false;
     int mtp_test = 0, mtp_seqs = 16;
     int prefix_test = 0, prefix_split = 0;
+    struct PTest {
+        int n, p;
+        std::string file;
+    };
+    std::vector<PTest> ptests;
     std::string prefix_file;
     std::string mtp_file, bench_file;
     std::string model, prompt_file, tokens_file, ppl_file;
@@ -153,6 +162,8 @@ int main(int argc, char **argv) {
         std::string file;
     };
     std::vector<SPpl> sppl;  // --serve-ppl (repeatable)
+    std::vector<int> tail_ctxs, tail_rows, flash_impls{0};  // --bench-tail ctxs rows, --bench-flash impls
+    int tail_cold_max = 32768;
     auto int_list = [](const std::string &v) {
         std::vector<int> r;
         for (size_t p = 0; p < v.size();) {
@@ -201,6 +212,9 @@ int main(int argc, char **argv) {
             sppl.push_back(sp);
         }
         else if (!std::strcmp(argv[i], "--bench-ctxs")) bench_ctxs = int_list(next());
+        else if (!std::strcmp(argv[i], "--bench-tail")) { tail_ctxs = int_list(next()); tail_rows = int_list(next()); }
+        else if (!std::strcmp(argv[i], "--bench-flash")) flash_impls = int_list(next());
+        else if (!std::strcmp(argv[i], "--bench-tail-cold-max")) tail_cold_max = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--bench-steps")) bench_steps = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--batch-test")) { btest_n = std::atoi(next().c_str()); btest_file = next(); }
         else if (!std::strcmp(argv[i], "--batch-test-gen")) btest_gen = std::atoi(next().c_str());
@@ -212,7 +226,14 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--mtp-seqs")) mtp_seqs = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-test")) { mtp_test = std::atoi(next().c_str()); mtp_file = next(); }
         else if (!std::strcmp(argv[i], "--bench-file")) bench_file = next();
-        else if (!std::strcmp(argv[i], "--prefix-test")) { prefix_test = std::atoi(next().c_str()); prefix_split = std::atoi(next().c_str()); prefix_file = next(); }
+        else if (!std::strcmp(argv[i], "--prefix-test")) {  // repeatable
+            PTest t;
+            t.n = std::atoi(next().c_str());
+            t.p = std::atoi(next().c_str());
+            t.file = next();
+            ptests.push_back(t);
+            prefix_test = t.n;
+        }
         else if (!std::strcmp(argv[i], "--mtp-k")) g_mtp_k = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-depth")) g_mtp_depth = std::atoi(next().c_str());
         else { std::fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
@@ -250,6 +271,69 @@ int main(int argc, char **argv) {
                         std::min<long>(m.max_seqs(), pages / ((8192 + 63) / 64)),
                         std::min<long>(m.max_seqs(), pages / ((32768 + 63) / 64)));
             const int K = m.topk();
+            // --bench-tail ctxs rows: serving prefill (prefill_multi, one part) of a cold ctx-token prompt (timed
+            // per chunk), then tails of R rows at that context (forked copies, best of 3); per flash impl
+            // (--bench-flash 0,1: v2 / v1)
+            for (int bctx : tail_ctxs) {
+                auto bt = bench_file.empty() ? std::vector<int>{} : load_tokens(bench_file);
+                int maxr = 0;
+                for (int r : tail_rows) maxr = std::max(maxr, r);
+                std::vector<int> toks(size_t(bctx + maxr));
+                for (size_t i = 0; i < toks.size(); ++i) toks[i] = bt.empty() ? 1000 + int(i * 7919 % 100000) : bt[i % bt.size()];
+                std::vector<behemoth::QwenCand> c0(static_cast<size_t>(K));
+                const int src = m.max_seqs() - 1;
+                // cold prefill: the first impl always, the others up to --bench-tail-cold-max tokens
+                for (size_t ii = flash_impls.size(); ii-- > 0;) {
+                    const int impl = flash_impls[ii];
+                    if (ii > 0 && bctx > tail_cold_max) continue;
+                    behemoth::q_flash_impl(impl);
+                    m.seq_start(src);
+                    const double t0 = behemoth_now();
+                    double tl = t0;
+                    int pl = 0;
+                    for (int p = 0; p < bctx;) {
+                        const int n = std::min(m.chunk(), bctx - p);
+                        std::vector<behemoth::QwenModel::PrefillPart> parts{{src, toks.data() + p, size_t(n), p + n == bctx,
+                                                                              p + n == bctx ? -1 : toks[size_t(p + n)]}};
+                        if (!m.prefill_multi(parts, c0.data())) throw std::runtime_error("bench-tail: out of pages");
+                        p += n;
+                        if (p - pl >= 16384 || p == bctx) {
+                            const double tn = behemoth_now();
+                            std::printf("tail impl %d cold ctx %6d: rows %6d..%6d %.0f tok/s (cum %.2f s)\n", impl, bctx, pl, p,
+                                        (p - pl) / (tn - tl), tn - t0);
+                            tl = tn;
+                            pl = p;
+                        }
+                    }
+                    std::printf("tail impl %d cold ctx %6d: %.2f s, %.0f tok/s\n", impl, bctx, behemoth_now() - t0,
+                                bctx / (behemoth_now() - t0));
+                    std::fflush(stdout);
+                    if (ii > 0) m.seq_free(src);
+                }
+                for (int impl : flash_impls) {
+                    behemoth::q_flash_impl(impl);
+                    for (int R : tail_rows) {
+                        double best = 1e9;
+                        for (int rep = 0; rep < 3; ++rep) {
+                            m.seq_fork(src, 0);
+                            for (int d : devs) {  // the fork's copies are not part of the timing
+                                (void)hipSetDevice(d);
+                                (void)hipDeviceSynchronize();
+                            }
+                            usleep(20000);  // gap: separates the passes in a kernel trace
+                            std::vector<behemoth::QwenModel::PrefillPart> parts{{0, toks.data() + bctx, size_t(R), true, -1}};
+                            const double ts = behemoth_now();
+                            if (!m.prefill_multi(parts, c0.data())) throw std::runtime_error("bench-tail: out of pages");
+                            best = std::min(best, behemoth_now() - ts);
+                            m.seq_free(0);
+                        }
+                        std::printf("tail impl %d ctx %6d rows %5d: %.1f ms, %.0f tok/s\n", impl, bctx, R, best * 1e3, R / best);
+                        std::fflush(stdout);
+                    }
+                }
+                m.seq_free(src);
+            }
+            behemoth::q_flash_impl(0);
             // --bench-ks k,..: per context (--bench-ctxs) one prefill into the last slot, forked to slots
             // 0..B-1 per (B, k) run; k = 0 plain decode, k >= 1 MTP greedy with k drafts per verify
             for (int bctx : bench_ctxs.empty() || bench_ks.empty() ? std::vector<int>{} : bench_ctxs) {
@@ -525,10 +609,13 @@ int main(int argc, char **argv) {
                 std::printf("batch test: %d prompts x %d greedy tokens: %d identical alone vs batched (%.1f s batched)\n",
                             btest_n, G, same, behemoth_now() - t0);
             }
-            if (prefix_test > 0) {  // prefix cache: restored state + KV + tail prefill == cold prefill (bits)
+            int pt_maxp = 0;
+            for (const PTest &t : ptests) pt_maxp = std::max(pt_maxp, (t.p + m.page_tokens() - 1) / m.page_tokens());
+            if (!ptests.empty()) m.host_reserve(size_t(pt_maxp), 2);
+            for (const PTest &pt : ptests) {  // prefix cache: restored state + KV + tail prefill == cold prefill (bits)
                 // --prefix-test N P FILE: prompt = first N tokens of FILE, resume point P
-                const auto src = load_tokens(prefix_file);
-                const int N = prefix_test, P = prefix_split, G = btest_gen;
+                const auto src = load_tokens(pt.file);
+                const int N = pt.n, P = pt.p, G = btest_gen;
                 if (N > int(src.size()) || P < 1 || P >= N) throw std::runtime_error("--prefix-test: bad N / P");
                 std::vector<int> prompt(src.begin(), src.begin() + N);
                 std::vector<behemoth::QwenCand> cand(static_cast<size_t>(K));
@@ -595,10 +682,8 @@ int main(int argc, char **argv) {
                 // D: host tier: prefill [0, P), save pages + snapshot to host, free, restore into other
                 // pages of another slot
                 const int np = (P + m.page_tokens() - 1) / m.page_tokens();
-                double t0 = behemoth_now();
-                m.host_reserve(size_t(np), 2);
-                std::printf("host arena %d pages + 2 snapshots: %.2f s (page %zu B, snapshot %zu B per GPU)\n", np,
-                            behemoth_now() - t0, m.kv_page_bytes(), m.snap_bytes());
+                std::printf("host arena %d of %d pages + 2 snapshots (page %zu B, snapshot %zu B per GPU)\n", np, pt_maxp,
+                            m.kv_page_bytes(), m.snap_bytes());
                 std::vector<int> hostp(static_cast<size_t>(np));
                 for (int i = 0; i < np; ++i) hostp[size_t(i)] = i;
                 auto hog = m.pages_alloc(7);  // restore lands on different physical pages

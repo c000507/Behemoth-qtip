@@ -48,7 +48,9 @@ class Worker:
             cmd += ["--mtp", "--mtp-seqs", str(args.mtp_seqs), "--mtp-max", str(args.mtp_max), "--mtp-k", str(args.mtp_k)]
         cmd += ["--prefix-cache", str(args.prefix_cache), "--prefix-cache-host-gb", str(args.prefix_cache_host_gb),
                 "--prefix-cache-slots", str(args.prefix_cache_slots), "--prefix-cache-min-tokens", str(args.prefix_cache_min_tokens),
-                "--decode-prefill-cost", str(args.decode_prefill_cost)]
+                "--decode-prefill-cost", str(args.decode_prefill_cost),
+                "--step-target-ms", str(args.step_target_ms), "--prefill-min-ms", str(args.prefill_min_ms),
+                "--prefill-min-rows", str(args.prefill_min_rows)]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         ready = json.loads(self.p.stdout.readline())
         assert ready.get("ready"), ready
@@ -340,7 +342,14 @@ def main():
     ap.add_argument("--prefix-cache-slots", type=int, default=32, help="cached sequences")
     ap.add_argument("--prefix-cache-min-tokens", type=int, default=512, help="shortest prefix saved / restored")
     ap.add_argument("--decode-prefill-cost", type=int, default=1024,
-                    help="while sequences decode: prefill rows per step capped at N row equivalents (0: off)")
+                    help="--step-target-ms 0 only: while sequences decode, prefill rows per step capped at N row "
+                         "equivalents (0: off)")
+    ap.add_argument("--step-target-ms", type=float, default=100,
+                    help="while sequences decode: prefill pass per step sized to (target - decode time) ms by a "
+                         "fitted cost model (0: the --decode-prefill-cost cap)")
+    ap.add_argument("--prefill-min-ms", type=float, default=30, help="prefill time per step at least (time mode)")
+    ap.add_argument("--prefill-min-rows", type=int, default=256,
+                    help="time mode: a prefill pass waits for credit covering this many rows (amortises weight reads)")
     ap.add_argument("--name", default="qwen3.8-27b-fp8")
     args = ap.parse_args()
     tok = AutoTokenizer.from_pretrained(args.model)

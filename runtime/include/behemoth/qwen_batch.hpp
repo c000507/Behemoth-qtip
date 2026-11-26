@@ -133,6 +133,18 @@ void q_flash_prefill(const uint16_t *q, const uint16_t *kc, const uint16_t *vc, 
                      int rows, int pos0, int nq, int nkv, int hd, float scale, const int *pt, hipStream_t st);
 void q_flash_prefill(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, int rows, int pos0,
                      int nq, int nkv, int hd, float scale, const int *pt, hipStream_t st);
+// v2: split-K over absolute key ranges of q_flash_ksplit() keys (flash2_kernel; e4m3 K + V, GQA 4 / 6; else
+// the v1 kernel above): scratch f32 for the partials of rows past the first split (q_flash_scratch(rows, ...)
+// floats for one launch; a smaller scratch runs the rows in several launches, same bits).
+void q_flash_prefill(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, int rows, int pos0,
+                     int nq, int nkv, int hd, float scale, const int *pt, float *scratch, size_t scratch_n,
+                     hipStream_t st);
+bool q_flash_v2(const QKvCache &kv, int nq, int nkv, int hd);
+size_t q_flash_scratch(int rows, int nq, int max_len);
+void q_flash_impl(int v);     // 0 v2 (default), 1 v1 (QWEN_FLASH_V1)
+void q_flash_ksplit(int s);   // keys per split (QWEN_FLASH_SPLIT, default 4096; fixed per process in serving)
+int q_flash_ksplit();
+void q_flash_mt(int mt);      // 16-row tiles per block (QWEN_FLASH_MT, 1 | 2, default 2)
 }  // namespace behemoth
 
 namespace behemoth {

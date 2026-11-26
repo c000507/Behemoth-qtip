@@ -158,10 +158,93 @@ static void attn_bench(const std::vector<int> &ctxs, const std::vector<int> &seq
             }
 }
 
+// prefill attention: one layer's flash prefill of `rows` rows at positions ctx .. ctx + rows - 1 (TP2 shard,
+// e4m3 cache): v1 vs v2 (split-K) at several splits / tile sizes; flash <ctx,...> <rows,...>
+static void flash_bench(const std::vector<int> &ctxs, const std::vector<int> &rowsl) {
+    const int nq = 12, nkv = 2, hd = 256;
+    int maxlen = 0, maxrows = 0;
+    for (int c : ctxs)
+        for (int r : rowsl) maxlen = std::max(maxlen, c + r), maxrows = std::max(maxrows, r);
+    const int pages = (maxlen + 63) / 64 + 1;
+    const size_t prow = size_t(pages) * 64;
+    DeviceBuffer<uint8_t> k8(prow * nkv * hd), v8(prow * nkv * hd);
+    DeviceBuffer<float> ks(prow * nkv), vs(prow * nkv);
+    {
+        std::vector<uint8_t> b(prow * nkv * hd);
+        for (size_t i = 0; i < b.size(); ++i) b[i] = uint8_t(((i * 2654435761u) >> 13) & 0x77);  // finite e4m3
+        k8.upload(b);
+        v8.upload(b);
+        std::vector<float> one(prow * nkv, 0.01f);
+        ks.upload(one);
+        vs.upload(one);
+    }
+    std::vector<int> pt(static_cast<size_t>(pages));
+    for (int i = 0; i < pages; ++i) pt[size_t(i)] = int((size_t(i) * 37 + 11) % size_t(pages));
+    DeviceBuffer<int> dpt;
+    dpt.upload(pt);
+    DeviceBuffer<uint16_t> q(size_t(maxrows) * nq * 2 * hd), G(size_t(maxrows) * nq * hd), out(size_t(maxrows) * nq * hd);
+    {
+        std::vector<uint16_t> b(q.size());
+        for (size_t i = 0; i < b.size(); ++i) b[i] = uint16_t(0x3c00 + ((i * 40503u) >> 7) % 0x200);  // ~[0.0078, 0.03)
+        q.upload(b);
+    }
+    HIP_CHECK(hipMemset(G.data(), 0, G.bytes()));
+    QKvCache kv;
+    kv.k = k8.data();
+    kv.v = v8.data();
+    kv.ks = ks.data();
+    kv.vs = vs.data();
+    const size_t scn = size_t(2048) * nq * 8 * 258;  // the model's attn_part
+    DeviceBuffer<float> scr(scn);
+    hipEvent_t e0, e1;
+    HIP_CHECK(hipEventCreate(&e0));
+    HIP_CHECK(hipEventCreate(&e1));
+    struct Cfg {
+        const char *name;
+        int impl, split, mt;
+    };
+    const Cfg cfgs[] = {{"v1", 1, 8192, 2}, {"v2 s8k mt2", 0, 8192, 2}, {"v2 s4k mt2", 0, 4096, 2},
+                        {"v2 s16k mt2", 0, 16384, 2}, {"v2 s8k mt1", 0, 8192, 1}, {"v2 s2k mt2", 0, 2048, 2}};
+    for (int ctx : ctxs)
+        for (int rows : rowsl) {
+            // causal flops: QK + PV, 2 * 2 * hd per (row, head, key)
+            const double fl = 4.0 * hd * nq * (double(rows) * ctx + 0.5 * double(rows) * (rows + 1));
+            std::printf("flash ctx %6d rows %4d:", ctx, rows);
+            for (const Cfg &c : cfgs) {
+                q_flash_impl(c.impl);
+                q_flash_ksplit(c.split);
+                q_flash_mt(c.mt);
+                auto run = [&] {
+                    q_flash_prefill(q.data(), kv, G.data(), out.data(), rows, ctx, nq, nkv, hd, 0.0625f, dpt.data(),
+                                    scr.data(), scn, nullptr);
+                };
+                run();
+                const int it = std::max(2, std::min(50, int(4e11 / fl)));
+                HIP_CHECK(hipEventRecord(e0, nullptr));
+                for (int i = 0; i < it; ++i) run();
+                HIP_CHECK(hipEventRecord(e1, nullptr));
+                HIP_CHECK(hipEventSynchronize(e1));
+                float t;
+                HIP_CHECK(hipEventElapsedTime(&t, e0, e1));
+                const double ms = double(t) / it;
+                std::printf(" | %s %.3f ms %.1f TF", c.name, ms, fl / ms / 1e9);
+            }
+            std::printf("\n");
+            std::fflush(stdout);
+        }
+    q_flash_impl(0);
+    q_flash_ksplit(4096);
+    q_flash_mt(2);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !std::strcmp(argv[1], "attn")) {
         attn_bench(ilist(argc > 2 ? argv[2] : "8192,32768,100000"), ilist(argc > 3 ? argv[3] : "1,4,16"),
                    ilist(argc > 4 ? argv[4] : "1,2,3,4"));
+        return 0;
+    }
+    if (argc > 1 && !std::strcmp(argv[1], "flash")) {
+        flash_bench(ilist(argc > 2 ? argv[2] : "0,8192,32768,100000"), ilist(argc > 3 ? argv[3] : "64,512,2048"));
         return 0;
     }
     if (argc > 1 && !std::strcmp(argv[1], "add")) {  // q_ar_add_local at prefill size

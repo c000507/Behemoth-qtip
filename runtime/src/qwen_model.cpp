@@ -1280,7 +1280,8 @@ void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0)
                 if (c.hd == 256 && (sg.n >= 16 || prefill_big) && !split_attn)
                     q_flash_prefill(q.data() + size_t(sg.row0) * Wq, kvc(w),
                                     gate.data() + size_t(sg.row0) * A, attn_out.data() + size_t(sg.row0) * A, sg.n,
-                                    sg.pos0, c.nq, c.nkv, c.hd, 1.0f / std::sqrt(float(c.hd)), spt, stream);
+                                    sg.pos0, c.nq, c.nkv, c.hd, 1.0f / std::sqrt(float(c.hd)), spt,
+                                    attn_part.data(), attn_part.size(), stream);
                 else if (c.hd == 256)
                     q_attn_split(q.data() + size_t(sg.row0) * Wq, kvc(w),
                                  gate.data() + size_t(sg.row0) * A, attn_out.data() + size_t(sg.row0) * A, sg.n,
