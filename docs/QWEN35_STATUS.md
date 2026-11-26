@@ -395,8 +395,7 @@ chunked WY DeltaNet not needed for this.
   k2 wiki alone + batched 16/16; batch test 16/16; qwen_tool_test 13/13 on the live server.
 - Quality: serve-ppl wiki 6.4122 (previous build 6.4137); 24k sample 6.2807 (6.1358 / 6.0687 earlier
   builds, 1024 predictions: noise level of this sample); serving-path 24k prefill + 1024 decode x 8 seqs (8192 predictions): 3.6949, bit-identical across two
-  processes (the intended v1 comparison run did not take: --bench-tail reset the QWEN_FLASH_V1 choice,
-  fixed); per-kernel error vs the fp32 split-K reference equals v1's in every test.
+  processes; QWEN_FLASH_V1=1 (old kernel, same sample, 2026-11-26 rerun): 3.7591 -> v2 is not worse; per-kernel error vs the fp32 split-K reference equals v1's in every test.
 - Kernel (1 layer, TP shard, ms, v1 -> v2, `qwen_batch_bench flash`): 8k 64 rows 1.76 -> 0.39, 2048 rows
   11.2 -> 3.9; 32k 64 rows 6.88 -> 0.41, 512 rows 9.43 -> 3.50, 2048 rows 41.9 -> 13.4; 100k 64 rows 23.6
   -> 1.48, 256 rows 23.5 -> 5.4, 512 rows 28.5 -> 10.6, 2048 rows 125 -> 39.8 (20 -> 64 TFLOP/s; 3.3 -> 53
@@ -425,6 +424,66 @@ chunked WY DeltaNet not needed for this.
   77.2, p10 38.4 / 73.8 / 71.8; tail turns (p50 2.1k new) TTFT p50 1.17 s / p90 3.6 s (1.9k new tok/s).
 - Env: `QWEN_FLASH_V1=1` old kernel, `QWEN_FLASH_SPLIT` (4096; changes bits), `QWEN_FLASH_MT` (2).
   bf16 / k8v16 KV caches use v1.
+
+### Piggyback prefill: short prompts fed through the decode step (`--feed-max`, 2026-11-26)
+While sequences decode, a short uncached prompt rest (new short prompts, tool-result tails of agent turns) is
+appended as extra rows of the decode / verify pass instead of a separate prefill pass (which reads all
+weights again: ~50 ms fixed per pass on TP2, measured). Fed rows use decode-path numerics (not the prefill
+path's bits; accepted).
+- Model: `QwenModel::decode_mixed(seqs, cand)`: one pass (pass MIXED, HIP graph per row bucket, at most bmax =
+  64 rows) over entries of three kinds: decode (1 row, as decode_batch), verify (k+1 rows, as decode_verify,
+  committed by spec_accept), feed (n prompt rows; want: candidates of the last row; next: the prompt token
+  after the piece). Variable row groups come from tables in meta rows 8..10 (first row | rows << 16; NMETA
+  8 -> 16): `q_delta_bt(..., grp)` runs any number of consecutive rows of a sequence (state in registers;
+  snapshot entry < 0 = none, so fed rows write no snapshots), `q_attn_bt(..., grp1, grp2)` takes balanced
+  groups of <= 2 (MT 1) / <= 5 (MT 2) rows of one sequence (GQA 6 per rank). The pass also writes the MTP
+  K/V of the fed rows (h_p of the pass + prompt token p+1, meta2 rows 8..) and of position L-1 when missing;
+  hslot keeps the last 4 rows of a piece, so drafting after a fed prompt works as after a prefill.
+- Bit-identity: decode / verify rows of a mixed pass give the same bits as decode_batch / decode_verify
+  (row-invariant GEMMs, grouped attention == ungrouped, multi-row DeltaNet == single steps): qwen_batch_tests
+  `delta grp` (groups of 1..40 rows, with / without snapshots) and `attn grp` (MT 1 + MT 2 tables) ==
+  single steps / ungrouped; `qwen_eval --feed-test`: decoy decode rows next to the feeds == decoding alone,
+  every step (5 configs); MTP greedy == plain greedy on fed sequences (all). Prefill-path gates unchanged:
+  prefix-test 20000/13001, 3000/2048, 700/690, 30000/21000 all PASS, mtp-test k2 wiki 16/16 alone + batched.
+- Quality (fed vs prefilled prompt tail, then 64 teacher-forced predictions of the following text per
+  prompt, NLL from the merged top 64): wiki P0 2000 + 200 fed: 1.6387 vs 1.6405; code 700 + 60: 0.6269 vs
+  0.6129; pg19 5000 + 256: 1.9076 vs 1.9078; long_cat 16000 + 256: 4.0033 vs 4.0275; code 3000 + 100:
+  0.2371 vs 0.2522 (no systematic shift); teacher-forced top-1 agreement 96-98%. Free-running greedy
+  diverges early (near-ties, as for any rounding change). MTP acceptance after a fed prompt: 1.58-2.22
+  drafts/step vs 1.59-2.15 prefilled (one code sample 1.68 vs 2.11, noise of 4 x 64 tokens).
+- Cost (`qwen_eval --bench-feed`, one sequence's rows piggybacked vs a separate prefill pass + the decode
+  step; ms per step, before the w8a8 fix below): ctx 1k, B=1 decoder: plain 32.7; + 8 / 16 / 32 / 48 fed rows
+  41.0 / 47.3 / 63.2 / 70.0 vs separate 84.6 / 87.8 / 92.3 / 95.6. ctx 32k: 43.0 / 50.5 / 68.4 / 77.7 vs
+  89.3 / 92.2 / 96.6 / 101.1; ctx 100k: 49.7 / 61.4 / 86.6 (8/16/32) vs 97.5 / 100.4 / 105.6. B=8 at 1k:
+  44.7 / 50.3 / 67.3 / 75.3 vs 91.1 / 94.4 / 98.9 / 102.2; B=16 k1 (32 verify rows) + 8 / 16 / 32: 68.8 / 72.5 /
+  83.0 vs 109.0 / 112.2 / 116.8. Mixed pass without feeds: +0.5 ms vs plain / verify (extra MTP K/V GEMMs).
+- A fed row is NOT nearly free: ~0.6-1.0 ms per row at 1-32k, ~1.6 ms at 100k. Kernel trace (ctx 32k, B=1,
+  32 fed rows vs none, GPU0 per step): w8a8_small 27.2 -> 40.7 ms (33 rows = 3 tiles took the LDS-staged
+  variant: 1.4x the 2-tile cost), all-reduce push + pull +10 ms (fp32 zero-copy decode AR, linear in rows),
+  attn_bt +5.7 (one KV read per group of <= 5 rows), delta_rec_t +3.6 (rows sequential). Fixed: the 3-4 tile
+  W8A8 kernel reads B from global like 1-2 tiles (no spills; same bits; gateup 40 rows 0.318 -> 0.240 ms,
+  `QWEN_W8A8_LDS=1` old). A separate prefill pass costs ~50 ms + 0.27 ms/row -> feeding wins below a rest
+  of roughly 60-100 tokens (by context); above, one prefill pass is cheaper for the decoders.
+- Worker: a prompt whose uncached rest is <= `--feed-max` (256) is fed while sequences decode if rest x
+  (`--feed-row-ms` A + B ms per 1k context; default 0.95, 0.0064) <= the online prefill cost model's time
+  for the rest (one pass); no decoders: prefill path. Each step fills the decode / verify pass up to
+  `--feed-cap` (64) rows (at least `--feed-min` 8 fed rows), oldest prompt first, pieces end at the prompt's
+  snapshot points (prefix cache: snapshot from the decode path's state, insert at the prompt end as
+  before). Mixed steps are not used for the MTP step-time table. `/stats` -> `prefix_cache.sched.feed_*`;
+  start_server.sh env FEED / FCAP / FROW.
+- Live server A/B (`piggy_load.py`, real clients present: 4 streams at 25-81k tokens resuming from branch
+  snapshots, tails of 100..2000 new tokens on a 44k base every 4 s, fresh 50/150/250-word prompts every 3 s,
+  180 s; prod build -> piggyback build): stream decode p50 26.5 -> 25.6 tok/s (p10 23.6 -> 23.3); short
+  prompts (~95 / ~235 / ~380 tokens) TTFT p50 0.26 / 0.45 / 0.56 -> 0.25 / 0.36 / 0.60 s; tails ~100 / 200 /
+  400 / 1000 / 2000 new tokens TTFT p50 0.62 / 0.52 / 0.89 / 1.88 / 4.42 -> 0.33 / 0.53 / 0.85 / 1.91 / 3.80 s
+  (p90s dominated by single stalls behind cold prefills in both runs). 93 prompts fed in 90 mixed passes
+  (2123 rows, avg 80 ms per pass) during the run: with the live cost fit (c0 34 ms, 0.31 ms/row) the cost
+  check feeds rests up to ~50 tokens (agent turn suffixes, short tails); the 50-word prompts (~92 tokens)
+  stayed on the prefill path. Net effect within the noise of client traffic: piggybacking is cheap only for
+  very short rests until a decode row costs less (open below).
+- Open: per-row decode-pass cost (fp32 zero-copy AR rows, 3-4 tile W8A8 still ~1.4x the 2-tile time, one KV
+  read per <= 5 attention rows - an MT 4 / flash-style multi-row decode attention would read the KV once per
+  piece, DeltaNet rows sequential); with those the break-even would move toward the 256-token target.
 
 ## Pending / open issues
 
