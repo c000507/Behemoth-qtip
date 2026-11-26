@@ -157,6 +157,13 @@ int main(int argc, char **argv) {
     int bench_decode = 0;
     int serve_seqs = 0, bench_ctx = 1024, bench_steps = 32, btest_n = 0, btest_gen = 32;
     std::vector<int> bench_batch, bench_ks, bench_ctxs;
+    struct FTest {
+        int n, p0, f;
+        std::string file;
+    };
+    std::vector<FTest> ftests;
+    int feed_rows = 32;
+    std::vector<int> bfeed_ctxs, bfeed_rows;
     struct SPpl {
         int p = 0, n = 0, cnt = 0;
         std::string file;
@@ -216,6 +223,16 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--bench-flash")) flash_impls = int_list(next());
         else if (!std::strcmp(argv[i], "--bench-tail-cold-max")) tail_cold_max = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--bench-steps")) bench_steps = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--feed-test")) {  // repeatable: N P0 F FILE
+            FTest t;
+            t.n = std::atoi(next().c_str());
+            t.p0 = std::atoi(next().c_str());
+            t.f = std::atoi(next().c_str());
+            t.file = next();
+            ftests.push_back(t);
+        }
+        else if (!std::strcmp(argv[i], "--feed-rows")) feed_rows = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--bench-feed")) { bfeed_ctxs = int_list(next()); bfeed_rows = int_list(next()); }
         else if (!std::strcmp(argv[i], "--batch-test")) { btest_n = std::atoi(next().c_str()); btest_file = next(); }
         else if (!std::strcmp(argv[i], "--batch-test-gen")) btest_gen = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--window")) window = std::atoi(next().c_str());
@@ -520,6 +537,294 @@ int main(int argc, char **argv) {
                 std::printf("\n");
                 std::fflush(stdout);
                 m.seq_free(0);
+            }
+            // --feed-test N P0 F FILE: N prompts of P0 + F tokens (evenly spaced in FILE). Reference: prefill path
+            // (seq_prefill of the whole prompt) + plain greedy. Fed: prefill of P0 (the cached prefix), the F tail
+            // tokens fed through decode_mixed in pieces of <= --feed-rows rows per sequence, all N together with two
+            // decoy decode rows per pass (a forked sequence decoding next to the feeds must match its twin
+            // decoding alone, bit for bit) + plain greedy (decode_batch). Reports the first divergence per
+            // prompt and the reference's top1-top2 gap there (near-ties expected; not bit-identical by design).
+            // MTP: greedy speculative decoding (k = --mtp-k) of forks of the fed and reference sequences: == the
+            // plain greedy output, acceptance fed vs reference (MTP K/V of fed rows).
+            for (const FTest &ft : ftests) {
+                const auto src = load_tokens(ft.file);
+                const int N = ft.n, P0 = ft.p0, F = ft.f, G = btest_gen;
+                const bool spec = m.has_mtp();
+                const int need_slots = (spec ? 6 : 4) * N + 2;
+                if (need_slots > m.max_seqs()) throw std::runtime_error("--feed-test: needs " + std::to_string(need_slots) + " slots");
+                const size_t span = size_t(P0 + F), SC = size_t(G);  // + G teacher-forced scored tokens after the prompt
+                const size_t stride = N > 1 ? (src.size() - span - SC - 1) / size_t(N - 1) : 0;
+                std::vector<std::vector<int>> pr(static_cast<size_t>(N));
+                std::vector<std::vector<int>> cont(static_cast<size_t>(N));  // the text after each prompt
+                for (int i = 0; i < N; ++i) {
+                    pr[size_t(i)].assign(src.begin() + long(size_t(i) * stride), src.begin() + long(size_t(i) * stride + span));
+                    cont[size_t(i)].assign(src.begin() + long(size_t(i) * stride + span), src.begin() + long(size_t(i) * stride + span + SC + 1));
+                }
+                std::vector<behemoth::QwenCand> c1(static_cast<size_t>(K)), cand(size_t(64) * K);
+                const int REF = 0, FED = N, DEC = 2 * N, TFR = 2 * N + 2, TFF = 3 * N + 2, SPF = 4 * N + 2, SPR = 5 * N + 2;
+                std::vector<int> first_ref(static_cast<size_t>(N)), first_fed(static_cast<size_t>(N));
+                std::vector<std::vector<float>> rgap(static_cast<size_t>(N));
+                for (int i = 0; i < N; ++i) {
+                    m.seq_start(REF + i);
+                    m.seq_prefill(REF + i, pr[size_t(i)].data(), span, c1.data());
+                    first_ref[size_t(i)] = c1[0].id;
+                    rgap[size_t(i)].push_back(c1[0].logit - c1[1].logit);
+                    m.seq_start(FED + i);
+                    m.seq_prefill(FED + i, pr[size_t(i)].data(), size_t(P0), nullptr);
+                }
+                // decoys: one prefilled sequence forked twice; DEC decodes in the mixed passes, DEC+1 alone
+                m.seq_start(DEC);
+                m.seq_prefill(DEC, pr[0].data(), size_t(P0), c1.data());
+                m.seq_fork(DEC, DEC + 1);
+                int dtok = c1[0].id;
+                std::vector<int> dec_mixed{dtok}, dec_alone{dtok};
+                std::vector<std::vector<float>> dlog_mixed, dlog_alone;
+                std::vector<int> done(static_cast<size_t>(N), 0);
+                long passes = 0, rows_fed = 0;
+                const double tf0 = behemoth_now();
+                while (true) {
+                    std::vector<behemoth::QwenModel::MixedSeq> q;
+                    std::vector<int> who;
+                    int rows = 2;
+                    behemoth::QwenModel::MixedSeq d;
+                    d.slot = DEC;
+                    d.tokens = &dec_mixed.back();
+                    q.push_back(d);
+                    for (int i = 0; i < N; ++i) {
+                        if (done[size_t(i)] >= F) continue;
+                        const int n = std::min({feed_rows, F - done[size_t(i)], m.bmax() - rows});
+                        if (n < 1) break;
+                        behemoth::QwenModel::MixedSeq x;
+                        x.slot = FED + i;
+                        x.tokens = pr[size_t(i)].data() + P0 + done[size_t(i)];
+                        x.n = n;
+                        x.feed = true;
+                        x.want = done[size_t(i)] + n == F;
+                        x.next = x.want ? -1 : pr[size_t(i)][size_t(P0 + done[size_t(i)] + n)];
+                        q.push_back(x);
+                        who.push_back(i);
+                        rows += n;
+                        rows_fed += n;
+                    }
+                    if (who.empty()) break;
+                    if (!m.decode_mixed(q, cand.data())) throw std::runtime_error("feed-test: out of KV pages");
+                    ++passes;
+                    dlog_mixed.push_back({cand[0].logit, cand[1].logit, float(cand[0].id)});
+                    dec_mixed.push_back(cand[0].id);
+                    int ci = 1;
+                    for (size_t j = 0; j < who.size(); ++j) {
+                        const int i = who[j];
+                        done[size_t(i)] += q[j + 1].n;
+                        if (q[j + 1].want) first_fed[size_t(i)] = cand[size_t(ci++) * K].id;
+                    }
+                    int ds = DEC + 1;
+                    if (!m.decode_batch(&ds, &dec_alone.back(), 1, c1.data())) throw std::runtime_error("feed-test: out of KV pages");
+                    dlog_alone.push_back({c1[0].logit, c1[1].logit, float(c1[0].id)});
+                    dec_alone.push_back(c1[0].id);
+                }
+                const double tf1 = behemoth_now();
+                int dbad = 0;
+                for (size_t j = 0; j < dlog_mixed.size(); ++j) dbad += dlog_mixed[j] != dlog_alone[j];
+                std::printf("feed test N %d P0 %d F %d: %ld mixed passes (%ld fed rows, %.2f s); decoy decode rows %s (%zu steps)\n",
+                            N, P0, F, passes, rows_fed, tf1 - tf0, dbad ? "DIFFER" : "bit-identical to decode alone",
+                            dlog_mixed.size());
+                if (dbad) std::printf("FAIL feed test: decoy decode rows differ in %d of %zu steps\n", dbad, dlog_mixed.size());
+                if (spec)
+                    for (int i = 0; i < N; ++i) {
+                        m.seq_fork(FED + i, SPF + i);
+                        m.seq_fork(REF + i, SPR + i);
+                    }
+                // teacher-forced scoring of the text after the prompt (copies of both): NLL from the merged top-K
+                // (lse(top K) - logit(target); outside the top K: K-th logit) and top-1 agreement fed vs prefilled
+                {
+                    std::vector<int> sl, tk;
+                    for (int i = 0; i < N; ++i) {
+                        m.seq_fork(REF + i, TFR + i);
+                        m.seq_fork(FED + i, TFF + i);
+                        sl.push_back(TFR + i);
+                    }
+                    for (int i = 0; i < N; ++i) sl.push_back(TFF + i);
+                    double nll[2] = {0, 0};
+                    long agree = 0, cnt = 0, miss = 0;
+                    auto score = [&](const behemoth::QwenCand *c, int target) {
+                        double mx = c[0].logit, se = 0;
+                        for (int j = 0; j < K; ++j) se += std::exp(double(c[j].logit) - mx);
+                        double lt = c[K - 1].logit;
+                        bool hit = false;
+                        for (int j = 0; j < K; ++j)
+                            if (c[j].id == target) {
+                                lt = c[j].logit;
+                                hit = true;
+                                break;
+                            }
+                        miss += !hit;
+                        return mx + std::log(se) - lt;
+                    };
+                    // first prediction (the prompt's last row): from the prefill / fed want-row candidates
+                    for (size_t g = 0; g < SC; ++g) {
+                        tk.clear();
+                        for (int i = 0; i < N; ++i) tk.push_back(cont[size_t(i)][g]);
+                        for (int i = 0; i < N; ++i) tk.push_back(cont[size_t(i)][g]);
+                        if (!m.decode_batch(sl.data(), tk.data(), 2 * N, cand.data())) throw std::runtime_error("out of pages");
+                        for (int i = 0; i < N; ++i) {
+                            const behemoth::QwenCand *cr = cand.data() + size_t(i) * K, *cf = cand.data() + size_t(N + i) * K;
+                            nll[0] += score(cr, cont[size_t(i)][g + 1]);
+                            nll[1] += score(cf, cont[size_t(i)][g + 1]);
+                            agree += cr[0].id == cf[0].id;
+                            ++cnt;
+                        }
+                    }
+                    std::printf("feed test N %d P0 %d F %d: teacher-forced %ld predictions after the prompt: NLL prefilled %.4f fed %.4f "
+                                "(ppl %.3f / %.3f), top-1 agreement %.4f, %ld outside top-K\n",
+                                N, P0, F, cnt, nll[0] / double(cnt), nll[1] / double(cnt), std::exp(nll[0] / double(cnt)),
+                                std::exp(nll[1] / double(cnt)), double(agree) / double(cnt), miss);
+                }
+                // plain greedy of both, batched
+                std::vector<std::vector<int>> outr(static_cast<size_t>(N)), outf(static_cast<size_t>(N));
+                {
+                    std::vector<int> sl, tk;
+                    for (int i = 0; i < N; ++i) {
+                        sl.push_back(REF + i);
+                        tk.push_back(first_ref[size_t(i)]);
+                    }
+                    for (int i = 0; i < N; ++i) {
+                        sl.push_back(FED + i);
+                        tk.push_back(first_fed[size_t(i)]);
+                    }
+                    for (int g = 0; g < G; ++g) {
+                        for (int i = 0; i < N; ++i) {
+                            outr[size_t(i)].push_back(tk[size_t(i)]);
+                            outf[size_t(i)].push_back(tk[size_t(N + i)]);
+                        }
+                        if (g + 1 == G) break;
+                        if (!m.decode_batch(sl.data(), tk.data(), 2 * N, cand.data())) throw std::runtime_error("out of pages");
+                        for (int j = 0; j < 2 * N; ++j) tk[size_t(j)] = cand[size_t(j) * K].id;
+                        for (int i = 0; i < N; ++i) rgap[size_t(i)].push_back(cand[size_t(i) * K].logit - cand[size_t(i) * K + 1].logit);
+                    }
+                }
+                int same = 0;
+                for (int i = 0; i < N; ++i) {
+                    int dv = -1;
+                    for (int g = 0; g < G; ++g)
+                        if (outr[size_t(i)][size_t(g)] != outf[size_t(i)][size_t(g)]) {
+                            dv = g;
+                            break;
+                        }
+                    if (dv < 0) ++same;
+                    else std::printf("  feed prompt %d: fed vs prefilled greedy diverge at %d (prefilled top1-top2 gap %.4f)\n", i,
+                                     dv, rgap[size_t(i)][size_t(dv)]);
+                }
+                std::printf("feed test N %d P0 %d F %d: %d/%d greedy identical fed vs prefilled (%d tokens)\n", N, P0, F, same, N, G);
+                if (spec) {
+                    std::vector<int> sf, sr, lf, lr;
+                    for (int i = 0; i < N; ++i) {
+                        sf.push_back(SPF + i);
+                        lf.push_back(first_fed[size_t(i)]);
+                        sr.push_back(SPR + i);
+                        lr.push_back(first_ref[size_t(i)]);
+                    }
+                    std::vector<std::vector<int>> of, orr;
+                    SpecStats ssf, ssr;
+                    spec_greedy(m, sf, lf, G, of, ssf);
+                    spec_greedy(m, sr, lr, G, orr, ssr);
+                    int sid = 0;
+                    for (int i = 0; i < N; ++i) {
+                        of[size_t(i)].resize(size_t(G));
+                        sid += of[size_t(i)] == outf[size_t(i)];
+                    }
+                    std::printf("feed test N %d P0 %d F %d MTP k %d: %d/%d spec == plain (fed); acceptance fed %.3f vs prefilled %.3f\n",
+                                N, P0, F, g_mtp_k, sid, N, double(ssf.accepted) / double(std::max(1L, ssf.verified)),
+                                double(ssr.accepted) / double(std::max(1L, ssr.verified)));
+                    if (sid != N) std::printf("FAIL feed test: MTP greedy != plain greedy on fed sequences\n");
+                }
+                std::fflush(stdout);
+                for (int s2 = 0; s2 < need_slots; ++s2) m.seq_free(s2);
+            }
+            // --bench-feed ctxs rows: decode step with F prompt rows of one sequence piggybacked (decode_mixed) vs the
+            // same rows as a separate prefill pass + the decode step; B decoders (--bench-batch) at context ctx, k
+            // drafts per decoder (--bench-ks, verify groups with dummy drafts, none accepted)
+            for (int bctx : bfeed_ctxs) {
+                const int src = m.max_seqs() - 1;
+                std::vector<int> ctx(static_cast<size_t>(bctx) + 8192);
+                auto bt = bench_file.empty() ? std::vector<int>{} : load_tokens(bench_file);
+                for (size_t i = 0; i < ctx.size(); ++i) ctx[i] = bt.empty() ? 1000 + int(i * 7919 % 100000) : bt[i % bt.size()];
+                std::vector<behemoth::QwenCand> c0(static_cast<size_t>(K)), cand(size_t(64) * K);
+                m.seq_start(src);
+                m.seq_prefill(src, ctx.data(), size_t(bctx), c0.data());
+                for (int B : bench_batch) {
+                    if (B + 1 >= src) continue;
+                    const long need = long(B + 1) * ((bctx + 8192 + 63) / 64);
+                    if (need > m.kv_pages_free()) {
+                        std::printf("feedbench ctx %d B %d: skipped (pages)\n", bctx, B);
+                        continue;
+                    }
+                    for (int b = 0; b <= B; ++b) m.seq_fork(src, b);  // decoders 0..B-1, feeder B (forked once)
+                    int fpos = bctx;
+                    for (int k : bench_ks.empty() ? std::vector<int>{0} : bench_ks) {
+                        if (k > 0 && (!m.has_mtp() || B * k > m.spare_entries() || B > m.verify_max(k))) continue;
+                        for (int F : bfeed_rows) {
+                            if (B * (k + 1) + F > m.bmax() || (B == 0 && F == 0)) continue;
+                            double tm[2] = {0, 0};
+                            for (int mode = 0; mode < 2; ++mode) {  // 0 piggybacked, 1 separate prefill pass + decode pass
+                                std::vector<int> toks(static_cast<size_t>(B) * (k + 1), c0[0].id);
+                                const int steps = 8;
+                                double t0 = 0;
+                                for (int it = -1; it < steps; ++it) {
+                                    if (it == 0) t0 = behemoth_now();
+                                    if (fpos + F + 1 >= int(ctx.size())) throw std::runtime_error("feedbench: context buffer");
+                                    std::vector<behemoth::QwenModel::MixedSeq> q;
+                                    for (int b = 0; b < B; ++b) {
+                                        behemoth::QwenModel::MixedSeq x;
+                                        x.slot = b;
+                                        x.tokens = toks.data() + size_t(b) * (k + 1);
+                                        x.n = k + 1;
+                                        x.k = k;
+                                        q.push_back(x);
+                                    }
+                                    if (F > 0 && mode == 1) {
+                                        std::vector<behemoth::QwenModel::PrefillPart> parts{
+                                            {B, ctx.data() + fpos, size_t(F), false, ctx[size_t(fpos + F)]}};
+                                        if (!m.prefill_multi(parts, c0.data())) throw std::runtime_error("out of pages");
+                                    } else if (F > 0) {
+                                        behemoth::QwenModel::MixedSeq x;
+                                        x.slot = B;
+                                        x.tokens = ctx.data() + fpos;
+                                        x.n = F;
+                                        x.feed = true;
+                                        x.next = ctx[size_t(fpos + F)];
+                                        q.push_back(x);
+                                    }
+                                    fpos += F;
+                                    bool ok = true;
+                                    if (mode == 1 && B > 0) {  // production paths: decode_batch / decode_verify
+                                        std::vector<int> sl, lt, dr;
+                                        for (int b = 0; b < B; ++b) {
+                                            sl.push_back(b);
+                                            lt.push_back(toks[size_t(b) * (k + 1)]);
+                                            for (int j = 0; j < k; ++j) dr.push_back(toks[size_t(b) * (k + 1) + 1 + j]);
+                                        }
+                                        ok = k == 0 ? m.decode_batch(sl.data(), lt.data(), B, cand.data())
+                                                    : m.decode_verify(sl.data(), lt.data(), dr.data(), B, k, cand.data());
+                                    } else if (mode == 0) {
+                                        ok = m.decode_mixed(q, cand.data());
+                                    }
+                                    if (!ok) throw std::runtime_error("feedbench: out of pages");
+                                    if (k > 0 && B > 0) {
+                                        std::vector<int> acc(static_cast<size_t>(B), 0);
+                                        m.spec_accept(acc.data());
+                                    }
+                                }
+                                tm[mode] = (behemoth_now() - t0) / steps;
+                                usleep(150000);  // gap: separates the configurations in a kernel trace
+                            }
+                            std::printf("feedbench ctx %6d B %2d k %d F %3d: mixed %.2f ms, separate %.2f ms (%.2fx)\n", bctx, B,
+                                        k, F, tm[0] * 1e3, tm[1] * 1e3, tm[1] / std::max(1e-9, tm[0]));
+                            std::fflush(stdout);
+                        }
+                    }
+                    for (int b = 0; b <= B; ++b) m.seq_free(b);
+                }
+                m.seq_free(src);
             }
             if (btest_n > 0) {  // batch invariance: greedy alone vs together
                 auto src = load_tokens(btest_file);

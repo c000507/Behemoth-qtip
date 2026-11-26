@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
+#include <cstdint>
 #include <vector>
 
 #include "behemoth/gpu.hpp"
@@ -377,6 +379,63 @@ static void test_attn_bt(int nseq, int T, std::mt19937 &rng) {
     CHECK(d < 8e-3 * mm + 2e-4, "attn_bt nseq %d T %d vs v1: %.4g (max |o| %.3g)", nseq, T, d, mm);
     std::printf("attn_bt nseq %d T %d: grouped == ungrouped == one-row; vs v1 %.3g (max |o| %.3g)\n", nseq, T, d, mm);
 }
+// variable groups (mixed passes): groups of 1..5 consecutive rows of one sequence through grp1 (MT 1, <= 2
+// rows at GQ 6) / grp2 (MT 2, <= 5 rows), unused table entries 0 == the ungrouped launch, bit for bit
+static void test_attn_grp(const std::vector<int> &sizes, std::mt19937 &rng) {
+    const int nq = 12, nkv = 2, hd = 256, maxctx = 4096, maxpages = maxctx / 64, GQ = nq / nkv;
+    const int nseq = int(sizes.size()), slots = nseq, pages = slots * maxpages;
+    int B = 0;
+    for (int n : sizes) B += n;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_int_distribution<int> posu(0, maxctx - 8);
+    KvPair kv = make_kv(size_t(pages) * 64, nkv, hd, rng);
+    std::vector<int> ptab(size_t(slots) * maxpages);
+    for (int i = 0; i < slots * maxpages; ++i) ptab[size_t(i)] = (i * 37 + 11) % pages;
+    const int ng = B + 3;  // spare entries
+    std::vector<int> meta(size_t(3) * B), g1(size_t(ng), 0), g2(size_t(ng), 0);
+    int b = 0, n1 = 0, n2 = 0;
+    for (int s = 0; s < nseq; ++s) {
+        const int p0 = s == 0 ? 0 : s == 1 ? 1020 : posu(rng);
+        for (int j = 0; j < sizes[size_t(s)]; ++j) {
+            meta[size_t(B + b + j)] = (s * 3 + 1) % slots;
+            meta[size_t(2 * B + b + j)] = p0 + j;
+        }
+        const int d = b | (sizes[size_t(s)] << 16);
+        if (sizes[size_t(s)] * GQ <= 16) g1[size_t(n1++)] = d;
+        else g2[size_t(n2++)] = d;
+        b += sizes[size_t(s)];
+    }
+    std::vector<uint16_t> q(size_t(B) * nq * hd), g(size_t(B) * nq * hd);
+    for (auto &x : q) x = f2bf(nd(rng) * 0.25f);
+    for (auto &x : g) x = f2bf(nd(rng));
+    DeviceBuffer<uint16_t> dq, dg, oa(q.size()), ob(q.size());
+    DeviceBuffer<uint8_t> dk8, dv8;
+    DeviceBuffer<float> dks, dvs, scr(q_attn_b_scratch(B, nq, maxctx));
+    DeviceBuffer<int> dptab, dmeta, dg1, dg2;
+    dq.upload(q);
+    dg.upload(g);
+    dk8.upload(kv.k8);
+    dv8.upload(kv.v8);
+    dks.upload(kv.ks);
+    dvs.upload(kv.vs);
+    dptab.upload(ptab);
+    dmeta.upload(meta);
+    dg1.upload(g1);
+    dg2.upload(g2);
+    QKvCache c8;
+    c8.k = dk8.data();
+    c8.ks = dks.data();
+    c8.v = dv8.data();
+    c8.vs = dvs.data();
+    const float sc = 1.0f / 16.0f;
+    q_attn_bt(dq.data(), c8, dg.data(), oa.data(), dmeta.data(), B, B, 1, dptab.data(), maxpages, nq, nkv, maxctx, sc,
+              scr.data(), nullptr, n1 ? dg1.data() : nullptr, n2 ? dg2.data() : nullptr, ng);
+    q_attn_bt(dq.data(), c8, dg.data(), ob.data(), dmeta.data(), B, B, 1, dptab.data(), maxpages, nq, nkv, maxctx, sc, scr.data(), nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const auto a = oa.download(), bb = ob.download();
+    CHECK(std::memcmp(a.data(), bb.data(), a.size() * 2) == 0, "attn grp (%d groups, %d rows): grouped != ungrouped", nseq, B);
+    std::printf("attn grp %d groups (%d MT1, %d MT2), %d rows: == ungrouped\n", nseq, n1, n2, B);
+}
 // write paths: q_rope_b / q_qk_norm_rope into e4m3 caches == e4m3 quantisation of the bf16 cache rows
 // (scale = amax / 448, |deq - x| <= |x| / 16 + scale / 64), same rows in both kernels
 static void check_quant_rows(const std::vector<uint16_t> &ref, const std::vector<uint8_t> &q8, const std::vector<float> &qs,
@@ -547,6 +606,103 @@ static void test_delta_bt(int nseq, int T, std::mt19937 &rng) {
     CHECK(std::memcmp(r_bt.data(), r_ref.data(), r_ref.size() * 4) == 0, "delta_bt T %d ring != q_delta_b steps", T);
     CHECK(std::memcmp(s_bt.data(), s_ref.data(), s_ref.size() * 4) == 0, "delta_bt T %d states != q_delta_b steps", T);
     std::printf("delta_bt nseq %d T %d: bit-identical to %d q_delta_b steps\n", nseq, T, T);
+}
+// variable groups (mixed passes): sizes[g] consecutive rows per sequence (any length), snapshots only for
+// groups with snap[g] (entry < 0 otherwise: skipped) == q_delta_b steps, bit for bit
+static void test_delta_grp(const std::vector<int> &sizes, const std::vector<int> &snap, std::mt19937 &rng) {
+    const int nk = 8, nv = 24, conv_dim = 2 * nk * 128 + nv * 128, value_dim = nv * 128, K = 4;
+    const long W = long(conv_dim) + value_dim + 2 * nv;
+    const int nseq = int(sizes.size());
+    int B = 0, nsn = 0, Tm = 0;
+    for (int g = 0; g < nseq; ++g) {
+        B += sizes[size_t(g)];
+        Tm = std::max(Tm, sizes[size_t(g)]);
+        if (snap[size_t(g)]) nsn += sizes[size_t(g)] - 1;
+    }
+    const int slots = nseq + 2, entries = slots + nsn + 1, bmax = 64;
+    if (B > bmax) throw std::runtime_error("test_delta_grp: rows > bmax");
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> qkvz(size_t(B) * W), ring(size_t(entries) * conv_dim * K), S(size_t(entries) * nv * 128 * 128),
+        adt(size_t(2 * nv));
+    for (auto &x : qkvz) x = nd(rng);
+    for (auto &x : ring) x = nd(rng);
+    for (auto &x : S) x = nd(rng) * 0.05f;
+    for (auto &x : adt) x = nd(rng) * 0.5f;
+    std::vector<uint16_t> cw(size_t(conv_dim) * K), dn(128);
+    for (auto &x : cw) x = f2bf(nd(rng) * 0.5f);
+    for (auto &x : dn) x = f2bf(1.f + nd(rng) * 0.1f);
+    const int ngrp = nseq + 5;  // spare (empty) table entries
+    std::vector<int> meta(size_t(8) * bmax, 0), grp(size_t(ngrp), 0), row0(static_cast<size_t>(nseq));
+    int b = 0, e = slots;
+    for (int g = 0; g < nseq; ++g) {
+        row0[size_t(g)] = b;
+        grp[size_t(g)] = b | (sizes[size_t(g)] << 16);
+        for (int t = 0; t < sizes[size_t(g)]; ++t, ++b) {
+            meta[size_t(bmax + b)] = g + 1;
+            meta[size_t(2 * bmax + b)] = (g == 0 ? 0 : 29 * g + 1) + t;
+            meta[size_t(3 * bmax + b)] = g + 1;
+            meta[size_t(4 * bmax + b)] = snap[size_t(g)] && t + 1 < sizes[size_t(g)] ? e++ : -1;
+        }
+    }
+    DeviceBuffer<float> dq, dring, dS, dadt, cv(size_t(B) * conv_dim);
+    DeviceBuffer<uint16_t> dcw, ddn, out(size_t(B) * value_dim);
+    DeviceBuffer<int> dmeta, dgrp;
+    dq.upload(qkvz);
+    dcw.upload(cw);
+    ddn.upload(dn);
+    dadt.upload(adt);
+    dring.upload(ring);
+    dS.upload(S);
+    dmeta.upload(meta);
+    dgrp.upload(grp);
+    q_delta_bt(dq.data(), dcw.data(), ddn.data(), dadt.data(), dring.data(), dS.data(), out.data(), cv.data(), dmeta.data(),
+               bmax, ngrp, 1, conv_dim, value_dim, nk, nv, K, 1e-6f, nullptr, dgrp.data());
+    HIP_CHECK(hipDeviceSynchronize());
+    const auto o_bt = out.download();
+    const auto r_bt = dring.download();
+    const auto s_bt = dS.download();
+    dring.upload(ring);
+    dS.upload(S);
+    std::vector<uint16_t> o_ref(size_t(B) * value_dim);
+    std::vector<float> s_ref = S, r_ref = ring;
+    DeviceBuffer<float> dqt(size_t(nseq) * W);
+    DeviceBuffer<uint16_t> ot(size_t(nseq) * value_dim);
+    const size_t E = size_t(nv) * 128 * 128, RE = size_t(conv_dim) * K;
+    for (int t = 0; t < Tm; ++t) {
+        std::vector<int> m1(size_t(8) * bmax, 0), gi;
+        std::vector<float> qt;
+        for (int g = 0; g < nseq; ++g) {
+            if (t >= sizes[size_t(g)]) continue;
+            const int r = row0[size_t(g)] + t, i = int(gi.size());
+            for (int c = 0; c < 3; ++c) m1[size_t(c * bmax + i)] = meta[size_t(c * bmax + r)];
+            m1[size_t(3 * bmax + i)] = g + 1;
+            qt.insert(qt.end(), qkvz.begin() + long(r) * W, qkvz.begin() + long(r + 1) * W);
+            gi.push_back(g);
+        }
+        const int n = int(gi.size());
+        dmeta.upload(m1);
+        dqt.upload(qt);
+        q_delta_b(dqt.data(), dcw.data(), ddn.data(), dadt.data(), dring.data(), dS.data(), ot.data(), dmeta.data(), bmax, n,
+                  conv_dim, value_dim, nk, nv, K, 1e-6f, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto o = ot.download();
+        const auto sn = dS.download();
+        const auto rn = dring.download();
+        for (int i = 0; i < n; ++i) {
+            const int g = gi[size_t(i)], r = row0[size_t(g)] + t;
+            std::copy(o.begin() + long(i) * value_dim, o.begin() + long(i + 1) * value_dim, o_ref.begin() + long(r) * value_dim);
+            const int sn_e = meta[size_t(4 * bmax + r)];
+            const size_t dst = t + 1 < sizes[size_t(g)] ? (sn_e >= 0 ? size_t(sn_e) : SIZE_MAX) : size_t(g + 1);
+            if (dst == SIZE_MAX) continue;
+            std::copy(sn.begin() + long(size_t(g + 1) * E), sn.begin() + long(size_t(g + 2) * E), s_ref.begin() + long(dst * E));
+            std::copy(rn.begin() + long(size_t(g + 1) * RE), rn.begin() + long(size_t(g + 2) * RE), r_ref.begin() + long(dst * RE));
+        }
+    }
+    CHECK(std::memcmp(o_bt.data(), o_ref.data(), o_ref.size() * 2) == 0, "delta grp out != q_delta_b steps");
+    CHECK(std::memcmp(r_bt.data(), r_ref.data(), r_ref.size() * 4) == 0, "delta grp ring != q_delta_b steps");
+    CHECK(std::memcmp(s_bt.data(), s_ref.data(), s_ref.size() * 4) == 0, "delta grp states != q_delta_b steps");
+    std::printf("delta grp %d groups, %d rows (max %d per group, %d snapshots): bit-identical to q_delta_b steps\n", nseq, B, Tm,
+                nsn);
 }
 // split top-K (few rows: segments + merge) returns the same candidate set as one block per row
 static void test_topk_split(int rows, std::mt19937 &rng) {
@@ -833,6 +989,12 @@ int main() {
     test_delta_bt(3, 2, rng);
     test_delta_bt(5, 3, rng);
     test_delta_bt(4, 4, rng);
+    test_delta_grp({1, 3, 1, 17, 2, 1}, {0, 1, 0, 0, 1, 0}, rng);
+    test_delta_grp({40, 4, 1}, {0, 1, 0}, rng);
+    test_delta_grp({1}, {0}, rng);
+    test_attn_grp({1, 2, 5, 3, 1, 4, 4, 2}, rng);
+    test_attn_grp({5, 5, 5, 5, 5, 2}, rng);
+    test_attn_grp({1, 1, 1}, rng);
     for (int r : {1, 3, 8, 16, 31, 40}) test_topk_split(r, rng);
     for (int k = 1; k <= 3; ++k) test_spec_sampling(k);
     test_flash_split(200, 0, rng);

@@ -93,9 +93,11 @@ void q_attn_b(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t
 // B = groups of T rows of one sequence (consecutive positions, one slot; rows s*T + j): e4m3 K + V caches
 // read each K/V tile once per sequence (bf16 WMMA; per-row result independent of T). Other caches /
 // q_attn_b_impl(1) / QWEN_ATTN_V1: per-row fp32 kernel (q_attn_b_v1).
+// Variable groups (mixed passes, T ignored): grp1 / grp2 [ngrp] = first row | rows << 16 (0: unused entry), one
+// slot per group; grp1 groups have rows * (nq / nkv) <= 16, grp2 <= 32; either may be null.
 void q_attn_bt(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, const int *meta, int bmax, int B,
                int T, const int *ptab, int maxpages, int nq, int nkv, int max_context, float scale, float *scratch,
-               hipStream_t st);
+               hipStream_t st, const int *grp1 = nullptr, const int *grp2 = nullptr, int ngrp = 0);
 void q_attn_b_v1(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, const int *meta, int bmax,
                  int B, const int *ptab, int maxpages, int nq, int nkv, int max_context, float scale, float *scratch,
                  hipStream_t st);
@@ -111,10 +113,11 @@ void q_delta_b(const float *qkvz, const uint16_t *conv_w, const uint16_t *dn_nor
 // T consecutive DeltaNet steps per sequence (rows g*T + t, t < T, one slot, consecutive positions):
 // bit-identical to T q_delta_b steps. The state + conv ring after step t < T-1 go to entry
 // meta[4*bmax + g*T + t] (speculative verify snapshots), the final ones back to meta[3*bmax + g*T].
-// cv: f32 [nseq*T][conv_dim].
+// cv: f32 [nseq*T][conv_dim]. A snapshot entry < 0 is skipped (prompt rows of a mixed pass). grp (mixed
+// passes, T ignored): [nseq] = first row | rows << 16 (0: unused entry), any number of rows per group.
 void q_delta_bt(const float *qkvz, const uint16_t *conv_w, const uint16_t *dn_norm, const float *a_dt, float *ring, float *S,
                 uint16_t *out, float *cv, const int *meta, int bmax, int nseq, int T, int conv_dim, int value_dim, int nk,
-                int nv, int K, float eps, hipStream_t st);
+                int nv, int K, float eps, hipStream_t st, const int *grp = nullptr);
 // dst[idx[r]][:] = src[r][:] (bf16 rows of n)
 void q_rows_scatter(const uint16_t *src, int n, const int *idx, uint16_t *dst, int rows, hipStream_t st);
 // Top-K (unsorted, K <= 64) of each row of logits [rows][V]; ids offset by voff.

@@ -309,7 +309,7 @@ int main(int argc, char **argv) {
         double g8 = timeit([&] { q_fp8_gemv(w.data(), ws.data(), sh.m, sh.n, xb.data(), sh.n, 8, y.data(), sh.m, s); }, 20);
         std::printf("%-8s %6dx%-5d gemv r1 %.3f ms (%.0f GB/s)  r8 %.3f ms | splits %d\n", sh.name, sh.m, sh.n, g1,
                     wbytes / g1 / 1e6, g8, q_w8a8_splits(sh.m, sh.n));
-        for (int r : {1, 8, 16, 32, 48, 64}) {
+        for (int r : {1, 8, 16, 24, 32, 40, 48, 56, 64}) {
             double t = timeit([&] { q_w8a8_small(w.data(), ws.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, part.data(), s); }, 20);
             std::printf("   small rows %3d: %.3f ms (%.0f GB/s, %.1f TFLOPS)\n", r, t, wbytes / t / 1e6,
                         2.0 * wbytes * r / t / 1e9);

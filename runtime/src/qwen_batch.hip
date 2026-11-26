@@ -418,13 +418,15 @@ void q_w8a8_small(const uint8_t *w, const float *ws, int m, int n, const uint8_t
     const long ss = long(rows) * m;
     if (splits > 1 && !partial) throw std::runtime_error("q_w8a8_small: partial scratch required");
     const int mt = (rows + 15) / 16;
-    // B operand straight from global (L1/L2) for <= 32 tokens, LDS-staged beyond (register pressure)
 #define QW8(MT, G) w8a8_small_kernel<MT, G><<<grid, 256, 0, st>>>(w, ws, m, n, x8, xs, rows, out, ldo, ss, kbps)
+    // B straight from global for 3-4 tiles too (the LDS-staged variant, QWEN_W8A8_LDS=1, was ~1.5x slower at 33-64
+    // rows: two barriers per K block stall the weight stream); same bits, only the operand source differs
+    static const int g_all = std::getenv("QWEN_W8A8_LDS") ? 0 : 1;
     switch (mt) {
     case 1: QW8(1, true); break;
     case 2: QW8(2, true); break;
-    case 3: QW8(3, false); break;
-    default: QW8(4, false); break;
+    case 3: if (g_all) QW8(3, true); else QW8(3, false); break;
+    default: if (g_all) QW8(4, true); else QW8(4, false); break;
     }
 #undef QW8
     HIP_CHECK(hipGetLastError());
@@ -1100,12 +1102,19 @@ __global__ __launch_bounds__(256) void delta_b_kernel(const float *__restrict__ 
 __global__ __launch_bounds__(256) void delta_conv_t_kernel(const float *__restrict__ qkvz, long W,
                                                            const uint16_t *__restrict__ conv_w, float *__restrict__ ring,
                                                            float *__restrict__ cv, const int *__restrict__ meta, int bmax,
-                                                           int T, int conv_dim, int K) {
+                                                           int T, const int *__restrict__ grp, int conv_dim, int K) {
     const int c = blockIdx.x * 256 + threadIdx.x, g = blockIdx.y;
+    int b0 = g * T;
+    if (grp) {  // variable groups: grp[g] = first row | rows << 16 (0: no group)
+        const int d = grp[g];
+        T = d >> 16;
+        b0 = d & 0xffff;
+        if (T == 0) return;
+    }
     if (c >= conv_dim) return;
-    float *rg = ring + long(meta[3 * bmax + g * T]) * conv_dim * K;
+    float *rg = ring + long(meta[3 * bmax + b0]) * conv_dim * K;
     for (int t = 0; t < T; ++t) {
-        const int b = g * T + t, pos = meta[2 * bmax + b];
+        const int b = b0 + t, pos = meta[2 * bmax + b];
         const float x = qkvz[long(b) * W + c];
         float a = 0.f;
         for (int k = 0; k < K - 1; ++k) {
@@ -1115,7 +1124,7 @@ __global__ __launch_bounds__(256) void delta_conv_t_kernel(const float *__restri
         a += x * bf2f(conv_w[long(c) * K + K - 1]);
         cv[long(b) * conv_dim + c] = silu_d(a);
         rg[long(c) * K + (pos % K)] = x;
-        if (t + 1 < T) {
+        if (t + 1 < T && meta[4 * bmax + b] >= 0) {  // snapshot entry < 0: none (prompt rows)
             float *sn = ring + long(meta[4 * bmax + b]) * conv_dim * K;
             for (int k = 0; k < K; ++k) sn[long(c) * K + k] = rg[long(c) * K + k];
         }
@@ -1129,16 +1138,23 @@ __global__ __launch_bounds__(256) void delta_rec_t_kernel(const float *__restric
                                                           const uint16_t *__restrict__ dn_norm,
                                                           const float *__restrict__ a_dt, float *__restrict__ S,
                                                           uint16_t *__restrict__ out, const int *__restrict__ meta,
-                                                          int bmax, int T, int conv_dim, int value_dim, int nk, int nv,
-                                                          float eps) {
+                                                          int bmax, int T, const int *__restrict__ grp, int conv_dim,
+                                                          int value_dim, int nk, int nv, float eps) {
     const int hv = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
+    int b0 = g * T;
+    if (grp) {
+        const int d = grp[g];
+        T = d >> 16;
+        b0 = d & 0xffff;
+        if (T == 0) return;
+    }
     const int kh = hv / (nv / nk), key_dim = nk * 128;
     __shared__ float sq[128], sk[128], sv[128], red[8];
     const int col = tid >> 1, half = tid & 1;
     const long soff = long(half) * 64 * 128 + col;
     float s[64];
     for (int t = 0; t < T; ++t) {
-        const int b = g * T + t;
+        const int b = b0 + t;
         const float *row = qkvz + long(b) * W;
         const float *cr = cv + long(b) * conv_dim;
         float cq, ck = 0.f;
@@ -1159,7 +1175,7 @@ __global__ __launch_bounds__(256) void delta_rec_t_kernel(const float *__restric
         const float beta = 1.0f / (1.0f + __expf(-row[conv_dim + value_dim + hv]));
         const float decay = __expf(-__expf(a_dt[hv]) * softplus_d(row[conv_dim + value_dim + nv + hv] + a_dt[nv + hv]));
         if (t == 0) {
-            const float *Sh = S + (long(meta[3 * bmax + g * T]) * nv + hv) * 128 * 128 + soff;
+            const float *Sh = S + (long(meta[3 * bmax + b0]) * nv + hv) * 128 * 128 + soff;
 #pragma unroll
             for (int i = 0; i < 64; ++i) s[i] = Sh[long(i) * 128] * decay;
         } else {
@@ -1191,10 +1207,12 @@ __global__ __launch_bounds__(256) void delta_rec_t_kernel(const float *__restric
             o3 = fmaf(s[4 * i + 3], sq[half * 64 + 4 * i + 3], o3);
         }
         {
-            const int dst = t + 1 < T ? meta[4 * bmax + g * T + t] : meta[3 * bmax + g * T];
-            float *Sh = S + (long(dst) * nv + hv) * 128 * 128 + soff;
+            const int dst = t + 1 < T ? meta[4 * bmax + b] : meta[3 * bmax + b0];
+            if (dst >= 0) {  // snapshot entry < 0: none (prompt rows keep the state in registers)
+                float *Sh = S + (long(dst) * nv + hv) * 128 * 128 + soff;
 #pragma unroll
-            for (int i = 0; i < 64; ++i) Sh[long(i) * 128] = s[i];
+                for (int i = 0; i < 64; ++i) Sh[long(i) * 128] = s[i];
+            }
         }
         float o = (o0 + o1) + (o2 + o3);
         const float oo = __shfl_xor(o, 1, 32);
@@ -1370,14 +1388,14 @@ void q_delta_b(const float *qkvz, const uint16_t *conv_w, const uint16_t *dn_nor
 }
 void q_delta_bt(const float *qkvz, const uint16_t *conv_w, const uint16_t *dn_norm, const float *a_dt, float *ring, float *S,
                 uint16_t *out, float *cv, const int *meta, int bmax, int nseq, int T, int conv_dim, int value_dim, int nk,
-                int nv, int K, float eps, hipStream_t st) {
+                int nv, int K, float eps, hipStream_t st, const int *grp) {
     if (std::getenv("QWEN_DSTATE_BF16")) throw std::runtime_error("q_delta_bt: fp32 DeltaNet state only");
     const long W = long(conv_dim) + value_dim + 2 * nv;
     delta_conv_t_kernel<<<dim3(unsigned((conv_dim + 255) / 256), unsigned(nseq)), 256, 0, st>>>(qkvz, W, conv_w, ring, cv,
-                                                                                               meta, bmax, T, conv_dim, K);
+                                                                                               meta, bmax, T, grp, conv_dim, K);
     HIP_CHECK(hipGetLastError());
     delta_rec_t_kernel<<<dim3(unsigned(nv), unsigned(nseq)), 256, 0, st>>>(qkvz, W, cv, dn_norm, a_dt, S, out, meta, bmax, T,
-                                                                          conv_dim, value_dim, nk, nv, eps);
+                                                                          grp, conv_dim, value_dim, nk, nv, eps);
     HIP_CHECK(hipGetLastError());
 }
 void q_rows_scatter(const uint16_t *src, int n, const int *idx, uint16_t *dst, int rows, hipStream_t st) {
@@ -1841,9 +1859,16 @@ __global__ __launch_bounds__(256) void attn_bt_kernel(const uint16_t *__restrict
                                                       const int *__restrict__ meta, int bmax, int T, int GQ,
                                                       const int *__restrict__ ptab, int maxpages, int nq, int nkv,
                                                       int maxsplit, int asplit, float scale, float *__restrict__ pml,
-                                                      float *__restrict__ pacc) {
+                                                      float *__restrict__ pacc, const int *__restrict__ grp) {
     constexpr int HD = 256, NT = MT == 1 ? 2 : 4;  // NT: d tiles per wave in the PV phase
-    const int split = blockIdx.x, kh = blockIdx.y, b0 = int(blockIdx.z) * T;
+    const int split = blockIdx.x, kh = blockIdx.y;
+    int b0 = int(blockIdx.z) * T;
+    if (grp) {  // variable groups: grp[z] = first row | rows << 16 (0: none); rows * GQ <= 16 * MT
+        const int d = grp[blockIdx.z];
+        T = d >> 16;
+        b0 = d & 0xffff;
+        if (T == 0) return;
+    }
     const int NR = T * GQ;
     int lenmax = 0;
     for (int j = 0; j < T; ++j) lenmax = max(lenmax, meta[2 * bmax + b0 + j] + 1);
@@ -2036,22 +2061,34 @@ void q_attn_b_impl(int v) { g_attn_impl = v; }
 void q_attn_b_split(int s) { g_attn_split = s; }
 void q_attn_bt(const uint16_t *q, const QKvCache &kv, const uint16_t *G, uint16_t *out, const int *meta, int bmax, int B,
                int T, const int *ptab, int maxpages, int nq, int nkv, int max_context, float scale, float *scratch,
-               hipStream_t st) {
+               hipStream_t st, const int *grp1, const int *grp2, int ngrp) {
     const int g = nq / nkv;
     if (g_attn_impl == 1 || !kv.k8() || !kv.v8() || g > 32 || g * nkv != nq) {
         q_attn_b_v1(q, kv, G, out, meta, bmax, B, ptab, maxpages, nq, nkv, max_context, scale, scratch, st);
         return;
     }
-    if (T < 1 || T * g > 32 || B % T) T = 1;
     const int asplit = g_attn_split;  // fixed per process: a row's bits must not depend on the launch
     if (asplit < ASPLIT_MIN || asplit % DK) throw std::runtime_error("q_attn_bt: split must be a multiple of 64, >= 128");
     const int maxsplit = (max_context + asplit - 1) / asplit;
     float *pml = scratch, *pacc = scratch + size_t(bmax) * nq * maxsplit * 2;
-    const dim3 grid{unsigned(maxsplit), unsigned(nkv), unsigned(B / T)};
-    if (T * g <= 16)
-        attn_bt_kernel<1><<<grid, 256, 0, st>>>(q, kv, meta, bmax, T, g, ptab, maxpages, nq, nkv, maxsplit, asplit, scale, pml, pacc);
-    else
-        attn_bt_kernel<2><<<grid, 256, 0, st>>>(q, kv, meta, bmax, T, g, ptab, maxpages, nq, nkv, maxsplit, asplit, scale, pml, pacc);
+    if (grp1 || grp2) {  // variable groups (mixed passes): grp1 groups of <= 16 / g rows (MT 1), grp2 <= 32 / g (MT 2)
+        const dim3 grid{unsigned(maxsplit), unsigned(nkv), unsigned(ngrp)};
+        if (grp1)
+            attn_bt_kernel<1><<<grid, 256, 0, st>>>(q, kv, meta, bmax, 1, g, ptab, maxpages, nq, nkv, maxsplit, asplit, scale,
+                                                    pml, pacc, grp1);
+        if (grp2)
+            attn_bt_kernel<2><<<grid, 256, 0, st>>>(q, kv, meta, bmax, 1, g, ptab, maxpages, nq, nkv, maxsplit, asplit, scale,
+                                                    pml, pacc, grp2);
+    } else {
+        if (T < 1 || T * g > 32 || B % T) T = 1;
+        const dim3 grid{unsigned(maxsplit), unsigned(nkv), unsigned(B / T)};
+        if (T * g <= 16)
+            attn_bt_kernel<1><<<grid, 256, 0, st>>>(q, kv, meta, bmax, T, g, ptab, maxpages, nq, nkv, maxsplit, asplit, scale,
+                                                    pml, pacc, nullptr);
+        else
+            attn_bt_kernel<2><<<grid, 256, 0, st>>>(q, kv, meta, bmax, T, g, ptab, maxpages, nq, nkv, maxsplit, asplit, scale,
+                                                    pml, pacc, nullptr);
+    }
     HIP_CHECK(hipGetLastError());
     attn_b_combine_kernel<<<dim3(unsigned(nq), unsigned(B)), 256, 0, st>>>(pml, pacc, maxsplit, meta, bmax, G, out, nq, asplit);
     HIP_CHECK(hipGetLastError());

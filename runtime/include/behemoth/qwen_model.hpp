@@ -129,6 +129,27 @@ class QwenModel {
     // slots[i]); the MTP layer is applied again to its own output hidden (as vLLM for k > MTP layers).
     bool mtp_draft_more(const int *slots, const int *prev, int n, QwenCand *cand);
 
+    // ---- mixed decode pass (prompt rows piggybacked on the decode step): one forward pass over the rows of
+    // several sequences through the decode kernels (decode GEMMs, grouped decode attention, multi-row DeltaNet):
+    //   decode: n = 1, k = 0, tokens[0] = newest token (as decode_batch; committed at once)
+    //   verify: n = k + 1, tokens = [last, d1..dk] (as decode_verify; committed by spec_accept, in order)
+    //   feed  : n prompt tokens appended (committed at once); want: candidates of the last row; next: the prompt
+    //           token after the piece (-1: none / final piece) for the MTP K/V of the last row
+    // Decode / verify rows give the same bits as decode_batch / decode_verify (row-invariant kernels); fed prompt
+    // rows differ in rounding from the prefill path (decode GEMMs, decode attention). cand: per entry in
+    // order, decode 1 row, verify k + 1 rows, feed with want 1 row. Total rows <= bmax(); false: out of KV
+    // pages / context (nothing run).
+    struct MixedSeq {
+        int slot = 0;
+        const int *tokens = nullptr;
+        int n = 1, k = 0;
+        bool feed = false, want = false;
+        int next = -1;
+    };
+    bool decode_mixed(const std::vector<MixedSeq> &seqs, QwenCand *cand);
+    int spare_entries() const;  // free spare DeltaNet state entries (verify snapshots)
+    int bmax() const;           // max rows of one decode pass
+
     // ---- prefix cache support (QwenServeOptions::snap_entries > 0; docs/QWEN35_STATUS.md "Prefix cache"). The
     // serving prefill is split invariant (a row's result does not depend on where the prompt was cut),
     // so a sequence resumed from (KV pages of [0, p), DeltaNet state after p tokens) and prefilled from

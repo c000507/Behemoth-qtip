@@ -50,7 +50,9 @@ class Worker:
                 "--prefix-cache-slots", str(args.prefix_cache_slots), "--prefix-cache-min-tokens", str(args.prefix_cache_min_tokens),
                 "--decode-prefill-cost", str(args.decode_prefill_cost),
                 "--step-target-ms", str(args.step_target_ms), "--prefill-min-ms", str(args.prefill_min_ms),
-                "--prefill-min-rows", str(args.prefill_min_rows)]
+                "--prefill-min-rows", str(args.prefill_min_rows), "--feed-max", str(args.feed_max),
+                "--feed-cap", str(args.feed_cap), "--feed-min", str(args.feed_min),
+                "--feed-row-ms", args.feed_row_ms]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         ready = json.loads(self.p.stdout.readline())
         assert ready.get("ready"), ready
@@ -350,6 +352,13 @@ def main():
     ap.add_argument("--prefill-min-ms", type=float, default=30, help="prefill time per step at least (time mode)")
     ap.add_argument("--prefill-min-rows", type=int, default=256,
                     help="time mode: a prefill pass waits for credit covering this many rows (amortises weight reads)")
+    ap.add_argument("--feed-max", type=int, default=256,
+                    help="while sequences decode, prompts with <= N uncached tokens are fed through the decode step "
+                         "(piggybacked rows, no separate prefill pass); 0: off")
+    ap.add_argument("--feed-cap", type=int, default=64, help="rows of a decode pass carrying fed prompt rows")
+    ap.add_argument("--feed-row-ms", default="0.95,0.0064",
+                    help="fed row cost A,B (A + B ms per 1k context): feed only while cheaper than a prefill pass (A 0: off)")
+    ap.add_argument("--feed-min", type=int, default=8, help="fed rows per pass at least")
     ap.add_argument("--name", default="qwen3.8-27b-fp8")
     args = ap.parse_args()
     tok = AutoTokenizer.from_pretrained(args.model)

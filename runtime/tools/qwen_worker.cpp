@@ -22,6 +22,13 @@
 //          [--decode-prefill-cost N (--step-target-ms 0 only: while sequences decode, prefill rows per step
 //           are capped at N row equivalents, a row at context c costing 1 + c/16384; 0: --prefill-tokens
 //           rows; default 1024)]
+//          [--feed-max N (while sequences decode, a prompt whose uncached rest is <= N tokens is fed through the
+//           decode step (piggybacked rows of the decode / verify pass) instead of prefill passes; 0: off; 256)]
+//          [--feed-cap N (rows of a decode pass carrying fed prompt rows, decode + verify rows included, 64)]
+//          [--feed-min N (fed rows per pass at least, even when the decode rows fill the cap, 8)]
+//          [--feed-row-ms A,B (cost of a fed row in a decode pass, A + B ms per 1k tokens of context: a prompt is fed
+//           only while rest x row cost <= the prefill cost model's time for the rest (one pass); default
+//           0.95,0.0064 = TP2 R9700, qwen_eval --bench-feed; A 0: no cost check, --feed-max only)]
 //          [--mtp (MTP speculative decoding)] [--mtp-seqs N (spare DeltaNet state entries = max sequences
 //           per verify pass at k = 1, default 32)] [--mtp-max N (use MTP only while <= N sequences decode;
 //           0 = adaptive, default)] [--mtp-k N (max chained drafts per step, 1..3, default 3)]
@@ -233,6 +240,8 @@ int main(int argc, char **argv) {
     long decode_prefill_cost = 1024;
     double step_target_ms = 100, prefill_min_ms = 30;
     int prefill_min_rows = 256;
+    int feed_max = 256, feed_cap = 64, feed_min = 8;
+    double feed_a = 0.95, feed_b = 0.0064;
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> std::string { return argv[++i]; };
         if (!std::strcmp(argv[i], "--model")) model = next();
@@ -260,6 +269,14 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--step-target-ms")) step_target_ms = std::atof(next().c_str());
         else if (!std::strcmp(argv[i], "--prefill-min-ms")) prefill_min_ms = std::max(1.0, std::atof(next().c_str()));
         else if (!std::strcmp(argv[i], "--prefill-min-rows")) prefill_min_rows = std::max(16, std::atoi(next().c_str()));
+        else if (!std::strcmp(argv[i], "--feed-max")) feed_max = std::max(0, std::atoi(next().c_str()));
+        else if (!std::strcmp(argv[i], "--feed-cap")) feed_cap = std::max(1, std::atoi(next().c_str()));
+        else if (!std::strcmp(argv[i], "--feed-min")) feed_min = std::max(1, std::atoi(next().c_str()));
+        else if (!std::strcmp(argv[i], "--feed-row-ms")) {
+            const std::string v = next();
+            feed_a = std::atof(v.c_str());
+            feed_b = v.find(',') != std::string::npos ? std::atof(v.c_str() + v.find(',') + 1) : 0.0;
+        }
         else {
             std::fprintf(stderr, "unknown arg %s\n", argv[i]);
             return 1;
@@ -364,6 +381,8 @@ int main(int argc, char **argv) {
         struct {
             long passes = 0, rows = 0, shared = 0, steps = 0;
             double ms = 0, shared_ms = 0, dec_ms = 0;
+            long feed_passes = 0, feed_rows = 0, feed_prompts = 0;
+            double feed_ms = 0;
         } sch;
 
         // ---- prefix cache bookkeeping
@@ -616,7 +635,9 @@ int main(int argc, char **argv) {
                               {"decode_ms_ema", dec_ema}, {"prefill_cost_ms", {pfc.c[0], pfc.c[1], pfc.c[2]}},
                               {"prefill_passes", sch.passes}, {"prefill_rows", sch.rows}, {"prefill_ms", sch.ms},
                               {"prefill_passes_shared", sch.shared}, {"prefill_ms_shared", sch.shared_ms},
-                              {"decode_steps", sch.steps}, {"decode_ms", sch.dec_ms}};
+                              {"decode_steps", sch.steps}, {"decode_ms", sch.dec_ms}, {"feed_max", feed_max},
+                              {"feed_cap", feed_cap}, {"feed_row_ms", {feed_a, feed_b}}, {"feed_passes", sch.feed_passes}, {"feed_rows", sch.feed_rows},
+                              {"feed_prompts", sch.feed_prompts}, {"feed_pass_ms", sch.feed_ms}};
             if (!cache) return j;
             const auto &cs = cache->stats();
             j.update({{"hits", pcs.hits}, {"misses", pcs.misses}, {"gpu_tier_hits", pcs.gpu_hits},
@@ -816,9 +837,19 @@ int main(int argc, char **argv) {
                                      pfc.pred(double(chunk), 0.0) + pfc.c[2] * double(chunk) * double(max_context) * 1e-6);
                 tbudget = pf_credit;
             }
+            // piggybacked prompts (--feed-max): while sequences decode, a prompt with a short uncached rest is fed
+            // through the decode step (no separate prefill pass, whose weight reads cost ~25 ms per pass)
+            // (cost check: the rest fed in decode passes vs one prefill pass for it, both predicted)
+            auto feedable = [&](const Req &r) {
+                if (feed_max <= 0 || !any_decoding || r.decoding || r.rphase != 0) return false;
+                const double rest = double(r.toks.size() - r.prefilled), ctx = double(r.prefilled);
+                if (rest > double(feed_max)) return false;
+                if (feed_a <= 0) return true;
+                return rest * (feed_a + feed_b * ctx * 1e-3) <= pfc.pred(rest, rest * (ctx + 0.5 * rest) * 1e-6);
+            };
             std::vector<int> pre;
             for (auto &kv : running)
-                if (!kv.second->decoding && kv.second->rphase == 0) pre.push_back(kv.first);
+                if (!kv.second->decoding && kv.second->rphase == 0 && !feedable(*kv.second)) pre.push_back(kv.first);
             // alternate shortest-remaining-first (short prompts are not stuck behind a long one) and
             // oldest-first (a long prompt still progresses under a stream of short ones)
             static unsigned iter = 0;
@@ -911,6 +942,59 @@ int main(int argc, char **argv) {
                     flush_out();
                 }
             }
+            // fed prompt pieces for a decode pass with `budget` spare rows (oldest first; each piece ends at the
+            // prompt's next snapshot point)
+            std::vector<int> feed_slot;
+            auto pick_feeds = [&](int budget, std::vector<behemoth::QwenModel::MixedSeq> &q) {
+                feed_slot.clear();
+                std::vector<int> fs;
+                for (auto &kv : running)
+                    if (feedable(*kv.second)) fs.push_back(kv.first);
+                std::sort(fs.begin(), fs.end(), [&](int a, int b) { return running[a]->t_arrive < running[b]->t_arrive; });
+                for (int slot : fs) {
+                    if (budget < 1) break;
+                    Req &r = *running[slot];
+                    while (!r.points.empty() && r.points.front() <= r.prefilled) r.points.erase(r.points.begin());
+                    size_t n = std::min<size_t>(size_t(budget), r.toks.size() - r.prefilled);
+                    if (!r.points.empty()) n = std::min(n, r.points.front() - r.prefilled);
+                    if (n < 1) continue;
+                    behemoth::QwenModel::MixedSeq x;
+                    x.slot = slot;
+                    x.tokens = r.toks.data() + r.prefilled;
+                    x.n = int(n);
+                    x.feed = true;
+                    x.want = r.prefilled + n == r.toks.size();
+                    x.next = x.want ? -1 : r.toks[r.prefilled + n];
+                    q.push_back(x);
+                    feed_slot.push_back(slot);
+                    budget -= int(n);
+                }
+            };
+            auto feed_budget = [&](int drows) { return std::min(m.bmax() - drows, std::max(feed_min, feed_cap - drows)); };
+            // after a mixed pass: fed pieces advance; a finished prompt is indexed and samples its first token from
+            // fc (the want rows' candidates, in order)
+            auto after_feeds = [&](const std::vector<behemoth::QwenModel::MixedSeq> &q, size_t q0, const QwenCand *fc, double ms) {
+                ++sch.feed_passes;
+                sch.feed_ms += ms;
+                int ci = 0;
+                for (size_t i = q0; i < q.size(); ++i) {
+                    const int slot = q[i].slot;
+                    Req &r = *running[slot];
+                    r.prefilled += size_t(q[i].n);
+                    sch.feed_rows += q[i].n;
+                    if (cache && !r.points.empty() && r.points.front() == r.prefilled) {
+                        take_snapshot(r, slot);
+                        r.points.erase(r.points.begin());
+                    }
+                    if (!q[i].want) continue;
+                    ++sch.feed_prompts;
+                    if (cache && !r.taken.empty()) do_insert(r, slot, r.toks.size());
+                    r.decoding = true;
+                    const int t = sample(fc + size_t(ci++) * K, K, r.temperature, r.top_p, r.top_k, r.rng);
+                    const std::string why = accept(r, t);
+                    if (!why.empty()) retire(slot, why);
+                }
+            };
             // batched decode of every decoding sequence
             std::vector<int> slots, toks;
             for (auto &kv : running)
@@ -947,10 +1031,41 @@ int main(int argc, char **argv) {
                     for (int j = 0; j < kv; ++j) vd.push_back(r.drafts[size_t(j)]);
                 }
                 std::vector<std::pair<int, std::string>> done_now;
+                std::vector<behemoth::QwenModel::MixedSeq> mq;
+                if (feed_max > 0) {
+                    const int T = vs.empty() ? 0 : kv + 1;
+                    for (size_t i = 0; i < vs.size(); ++i) {
+                        behemoth::QwenModel::MixedSeq x;
+                        x.slot = vs[i];
+                        x.n = T;
+                        x.k = kv;
+                        mq.push_back(x);
+                    }
+                    pick_feeds(feed_budget(int(vs.size()) * T), mq);
+                    if (feed_slot.empty()) mq.clear();
+                }
+                std::vector<int> vtok;  // [last, drafts] per verified sequence (mixed pass rows)
+                for (size_t i = 0; i < vs.size(); ++i) {
+                    vtok.push_back(vt[i]);
+                    for (int j = 0; j < kv; ++j) vtok.push_back(vd[i * size_t(kv) + size_t(j)]);
+                }
+                for (size_t i = 0; i < vs.size() && !mq.empty(); ++i) mq[i].tokens = vtok.data() + i * size_t(kv + 1);
+                const bool mixed = !mq.empty();
+                if (mixed && vs.empty()) {  // no drafts to verify this step: the fed rows alone
+                    vcand.resize(mq.size() * size_t(K));
+                    const double tf = now_s();
+                    if (m.decode_mixed(mq, vcand.data())) after_feeds(mq, 0, vcand.data(), (now_s() - tf) * 1e3);
+                    flush_out();
+                }
                 if (!vs.empty()) {
                     const int nv = int(vs.size()), T = kv + 1;
-                    vcand.resize(size_t(T * nv) * K);
-                    if (!m.decode_verify(vs.data(), vt.data(), vd.data(), nv, kv, vcand.data())) {
+                    vcand.resize(size_t(T * nv + int(mq.size())) * K);
+                    const double tf = now_s();
+                    bool vok = mixed ? m.decode_mixed(mq, vcand.data())
+                                     : m.decode_verify(vs.data(), vt.data(), vd.data(), nv, kv, vcand.data());
+                    if (!vok && mixed) vok = m.decode_verify(vs.data(), vt.data(), vd.data(), nv, kv, vcand.data());
+                    else if (vok && mixed) after_feeds(mq, vs.size(), vcand.data() + size_t(T * nv) * K, (now_s() - tf) * 1e3);
+                    if (!vok) {
                         spec = false;  // out of KV pages: plain step below retires a victim
                     } else {
                         std::vector<int> acc(static_cast<size_t>(nv));
@@ -1015,7 +1130,7 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
-                    if (!vs.empty() && kv == kd) note_step(int(vs.size()), kd, now_s() - ts0);
+                    if (!vs.empty() && kv == kd && !mixed) note_step(int(vs.size()), kd, now_s() - ts0);
                     {
                         const double dms = (now_s() - ts0) * 1e3;
                         dec_ema = dec_ema > 0 ? 0.8 * dec_ema + 0.2 * dms : dms;
@@ -1041,15 +1156,32 @@ int main(int argc, char **argv) {
                 }
             const double tp0 = now_s();
             if (slots.empty() && parts.empty()) std::this_thread::sleep_for(std::chrono::microseconds(200));  // restores in flight
+            std::vector<behemoth::QwenModel::MixedSeq> pq;
+            if (!slots.empty() && feed_max > 0) {
+                for (size_t i = 0; i < slots.size(); ++i) {
+                    behemoth::QwenModel::MixedSeq x;
+                    x.slot = slots[i];
+                    x.tokens = toks.data() + i;
+                    pq.push_back(x);
+                }
+                pick_feeds(feed_budget(int(slots.size())), pq);
+                if (feed_slot.empty()) pq.clear();
+            }
+            bool pmixed = false;
+            if (!pq.empty()) {
+                if (cand.size() < (pq.size()) * size_t(K)) cand.resize(pq.size() * size_t(K));
+                pmixed = m.decode_mixed(pq, cand.data());
+            }
             if (!slots.empty()) {
-                if (!m.decode_batch(slots.data(), toks.data(), int(slots.size()), cand.data())) {
+                if (!pmixed && !m.decode_batch(slots.data(), toks.data(), int(slots.size()), cand.data())) {
                     // out of KV pages: finish the longest sequence and retry next iteration
                     int victim = slots[0];
                     for (int s : slots)
                         if (m.seq_len(s) > m.seq_len(victim)) victim = s;
                     retire(victim, "length");
                 } else {
-                    note_step(nd, 0, now_s() - tp0);
+                    if (pmixed) after_feeds(pq, slots.size(), cand.data() + slots.size() * size_t(K), (now_s() - tp0) * 1e3);
+                    else note_step(nd, 0, now_s() - tp0);
                     const double dms = (now_s() - tp0) * 1e3;
                     dec_ema = dec_ema > 0 ? 0.8 * dec_ema + 0.2 * dms : dms;
                     ++sch.steps;

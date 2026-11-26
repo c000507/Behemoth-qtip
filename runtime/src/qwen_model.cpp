@@ -474,7 +474,10 @@ struct QwenStage {
     }
     // ---- batched decode (serving): one token per row, rows padded to a graph bucket
     int bmax = 0;
-    static constexpr int NMETA = 8;  // meta rows (qwen_batch.hpp): tokens | slots | pos | state | snapshot | hsrc | hdst | -
+    // meta rows (qwen_batch.hpp): tokens | slots | pos | state | snapshot | hsrc | hdst | - | MIXED pass: DeltaNet
+    // groups | attention groups MT 1 | attention groups MT 2 | -; meta2 rows 8.. (MIXED): MTP K/V rows of prompt
+    // rows (next token | slot | pos)
+    static constexpr int NMETA = 16;
     DeviceBuffer<int> meta_d, meta2_d;  // [NMETA][bmax]: main rows / MTP rows
     int *meta_h = nullptr, *meta2_h = nullptr;  // pinned
     DeviceBuffer<float> dconv;   // verify: DeltaNet conv outputs [bmax][conv_dim]
@@ -494,8 +497,10 @@ struct QwenStage {
     // decode passes: PLAIN one token per row (+ MTP KV of the previous position when has_mtp), VERIFY
     // T rows per sequence (last token, T-1 drafts) with DeltaNet snapshots, MTP draft rows (meta2;
     // hidden from hslot), MTPC chained draft rows (meta2; hidden = the slot's previous MTP output)
-    enum Pass { PLAIN = 0, VERIFY = 1, MTP = 2, MTPC = 3 };
-    void decode_layer(LayerW &w, int B, const int *meta, int T);
+    // MIXED: variable row groups (decode rows, verify groups, prompt rows fed through the decode pass) from the
+    // group tables in meta rows 8..10, MTP K/V of the prompt rows from meta2 rows 8..
+    enum Pass { PLAIN = 0, VERIFY = 1, MTP = 2, MTPC = 3, MIXED = 4 };
+    void decode_layer(LayerW &w, int B, const int *meta, int T, bool grp = false);
     void decode_enqueue(int B, int pass, int T);
     void decode_launch(int B, int pass = PLAIN, int T = 1);  // graph per (pass, T, bucket) unless QWEN_NO_GRAPH
     void topk_rows(int nrows);  // logits_d rows -> cand (device) -> host
@@ -1538,7 +1543,7 @@ void QwenStage::alloc_batch(int bm) {
     HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&meta2_h), size_t(NMETA) * bm * 4, hipHostMallocDefault));
     std::memset(meta_h, 0, size_t(NMETA) * bm * 4);
     std::memset(meta2_h, 0, size_t(NMETA) * bm * 4);
-    if (has_mtp) dconv.resize(size_t(bm) * cfg.conv_dim());
+    dconv.resize(size_t(bm) * cfg.conv_dim());  // multi-row DeltaNet conv outputs (verify, mixed passes)
     bq.resize(size_t(bm) * cfg.nq * cfg.hd);
     bG.resize(size_t(bm) * cfg.nq * cfg.hd);
     battn.resize(size_t(bm) * cfg.nq * cfg.hd);
@@ -1561,7 +1566,7 @@ void QwenStage::topk_rows(int nrows) {
 
 // One decode layer on rows [0, B) of meta (row stride bmax). T > 1: the rows are groups of T
 // consecutive positions of one sequence (speculative verify; DeltaNet through q_delta_bt).
-void QwenStage::decode_layer(LayerW &w, int B, const int *meta, int T) {
+void QwenStage::decode_layer(LayerW &w, int B, const int *meta, int T, bool grp) {
     const QwenRuntimeConfig &c = cfg;
     const int H = c.hidden, A = c.nq * c.hd, V = c.value_dim(), F = c.inter;
     float *zr = zsend[0].data();
@@ -1573,13 +1578,18 @@ void QwenStage::decode_layer(LayerW &w, int B, const int *meta, int T) {
         q_rope_b(z.data(), Wf, bq.data(), bG.data(), kvc(w), meta, bmax, B, ptab_d.data(), maxpages, c.nq, c.nkv, c.hd,
                  c.rot_dim, c.theta, w.q_norm.data(), w.k_norm.data(), c.eps, stream);
         q_attn_bt(bq.data(), kvc(w), bG.data(), battn.data(), meta, bmax, B, T, ptab_d.data(), maxpages, c.nq, c.nkv,
-                  c.max_context, 1.0f / std::sqrt(float(c.hd)), battn_scr.data(), stream);
+                  c.max_context, 1.0f / std::sqrt(float(c.hd)), battn_scr.data(), stream, grp ? meta + 9 * bmax : nullptr,
+                  grp ? meta + 10 * bmax : nullptr, B);
         run_linear(w.lo, battn.data(), A, B, zr);
     } else {
         const int Wq = c.conv_dim(), nv = c.lin_nv, Wz = Wq + V + 2 * nv;
         run_linear_q(w.f_qkvz, B, z.data(), Wz);
         q_bf16_gemv_any(w.w_ba.data(), 2 * nv, H, h_norm.data(), H, B, z.data() + Wq + V, Wz, stream);
-        if (T == 1)
+        if (grp)
+            q_delta_bt(z.data(), w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(), w.ring.data(), w.dstate.data(),
+                       o_in.data(), dconv.data(), meta, bmax, B, 1, Wq, V, c.lin_nk, nv, c.conv_k, c.eps, stream,
+                       meta + 8 * bmax);
+        else if (T == 1)
             q_delta_b(z.data(), w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(), w.ring.data(), w.dstate.data(),
                       o_in.data(), meta, bmax, B, Wq, V, c.lin_nk, nv, c.conv_k, c.eps, stream);
         else
@@ -1632,7 +1642,7 @@ void QwenStage::decode_enqueue(int B, int pass, int T) {
         q_zc_norm(state.data(), B, H, mtp_norm.data(), c.eps, stream);
         q_rows_scatter(state.data(), H, meta2_d.data() + 6 * bmax, mchain.data(), B, stream);  // chain input
     } else {
-        if (has_mtp && pass == PLAIN) {  // MTP KV of position pos-1 (h_{pos-1}, this row's token): K/V only
+        if (has_mtp && (pass == PLAIN || pass == MIXED)) {  // MTP KV of position pos-1 (h_{pos-1}, this row's token): K/V only
             const int Wf = c.nq * 2 * c.hd + 2 * c.nkv * c.hd;
             q_moe_gather(hslot.data(), H, meta2_d.data() + 5 * bmax, mh.data(), B, stream);
             mtp_input(B, meta2_d.data(), mh.data(), mstate.data());
@@ -1642,9 +1652,19 @@ void QwenStage::decode_enqueue(int B, int pass, int T) {
                      c.nkv, c.hd, c.rot_dim, c.theta, mtpw.q_norm.data(), mtpw.k_norm.data(), c.eps, stream);
         }
         q_embed_gather(embed.data(), meta_d.data(), state.data(), B, H, stream);
-        for (int L = l_begin; L < l_end; ++L) decode_layer(layers[size_t(L)], B, meta_d.data(), pass == VERIFY ? T : 1);
+        for (int L = l_begin; L < l_end; ++L)
+            decode_layer(layers[size_t(L)], B, meta_d.data(), pass == VERIFY ? T : 1, pass == MIXED);
         q_zc_norm(state.data(), B, H, final_norm.data(), c.eps, stream);
         if (has_mtp) q_rows_scatter(state.data(), H, meta_d.data() + 6 * bmax, hslot.data(), B, stream);
+        if (has_mtp && pass == MIXED) {  // MTP K/V of prompt rows p (h_p of this pass, prompt token p+1): K/V only
+            const int Wf = c.nq * 2 * c.hd + 2 * c.nkv * c.hd;
+            const int *m3 = meta2_d.data() + 8 * bmax;
+            mtp_input(B, m3, state.data(), mstate.data());
+            q_norm_quant(mstate.data(), B, H, mtpw.ln_in.data(), c.eps, h_norm.data(), xq8.data(), xqs.data(), stream);
+            run_linear_q(mtpw.f_qkv, B, z.data());
+            q_rope_b(z.data(), Wf, bq.data(), bG.data(), kvc(mtpw), m3, bmax, B, ptab_d.data(), maxpages, c.nq, c.nkv, c.hd,
+                     c.rot_dim, c.theta, mtpw.q_norm.data(), mtpw.k_norm.data(), c.eps, stream);
+        }
     }
     if (lm8.fp8)
         run_linear(lm8, state.data(), H, B, logits_d.data());
@@ -2165,6 +2185,102 @@ struct QwenModel::Impl {
         if (cand) merge_cands(T * n, cand);
         return true;
     }
+    // candidates of the given pass rows (merged over the TP ranks), in order
+    void merge_rows(const std::vector<int> &rows, QwenCand *out) {
+        const int K = QwenStage::TOPK;
+        std::vector<QwenCand> tmp;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const size_t r = size_t(rows[i]);
+            tmp.clear();
+            for (auto &s : st)
+                for (int k = 0; k < K; ++k) tmp.push_back({s->cand_vh[r * K + k], s->cand_ih[r * K + k]});
+            std::partial_sort(tmp.begin(), tmp.begin() + K, tmp.end(), [](const QwenCand &a, const QwenCand &b) {
+                return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+            });
+            std::copy(tmp.begin(), tmp.begin() + K, out + i * K);
+        }
+    }
+    // mixed decode pass (QwenModel::MixedSeq): plain decode rows, verify groups and prompt rows fed through the
+    // decode kernels in one pass of <= bmax rows. false: out of KV pages / context (nothing run).
+    bool decode_mixed(const std::vector<QwenModel::MixedSeq> &q, QwenCand *cand) {
+        const int bm = st[0]->bmax, HS = QwenStage::HS, dummy = n_slots - 1;
+        const int GQ = st[0]->cfg.nq / st[0]->cfg.nkv;  // q heads per kv head of a rank
+        const int a1 = std::max(1, 16 / GQ), a2 = std::max(1, 32 / GQ);  // rows per attention group (MT 1 / 2)
+        if (!pend.empty()) throw std::runtime_error("decode_mixed: previous verify not accepted");
+        int R = 0, ns = 0;
+        for (auto &x : q) {
+            if (x.n < 1 || (x.k > 0 && (x.feed || x.n != x.k + 1 || x.k + 1 > HS)) || (!x.feed && x.k == 0 && x.n != 1))
+                throw std::runtime_error("decode_mixed: bad sequence entry");
+            if (x.k > 0 && !mtp) throw std::runtime_error("decode_mixed: verify rows without an MTP head");
+            R += x.n;
+            ns += x.k;
+        }
+        if (q.empty() || R > bm) throw std::runtime_error("decode_mixed: 1..bmax rows");
+        if (ns > int(sfree.size())) throw std::runtime_error("decode_mixed: not enough spare state entries");
+        for (auto &x : q) {
+            const int L = seq_len[size_t(x.slot)];
+            if (L + x.n > cfg.max_context || !ensure_pages(x.slot, L + x.n)) return false;
+        }
+        const int B = bucket(R);
+        int *m = st[0]->meta_h, *m2 = st[0]->meta2_h, *m3 = m2 + 8 * bm;
+        for (int r = 0; r < B; ++r) m[8 * bm + r] = m[9 * bm + r] = m[10 * bm + r] = 0;
+        int r = 0, ng = 0, n1 = 0, n2 = 0, npre = 0;
+        std::vector<int> want;
+        for (auto &x : q) {
+            const int s = x.slot, L = seq_len[size_t(s)], e = phys[size_t(s)];
+            Pend pd{s, L, x.k, {0, 0, 0}};
+            for (int t = 0; t < x.k; ++t) {
+                pd.snap[size_t(t)] = sfree.back();
+                sfree.pop_back();
+            }
+            for (int t = 0; t < x.n; ++t) {
+                const int tok = x.tokens[t], p = L + t;
+                const bool hs = !x.feed || t >= x.n - HS;  // hslot keeps the last HS rows of a prompt piece
+                put_meta(m, bm, r + t, tok, s, p, e, t < x.k ? pd.snap[size_t(t)] : -1, 0,
+                         hs ? HS * s + p % HS : HS * dummy + p % HS);
+                if (mtp) tok_at[size_t(s)][size_t(p % HS)] = tok;
+                const int nt = !x.feed ? -1 : t + 1 < x.n ? x.tokens[t + 1] : x.next;
+                if (nt >= 0) put_meta(m3, bm, r + t, nt, s, p, 0, 0, 0, 0);
+                else put_meta(m3, bm, r + t, 0, dummy, 0, 0, 0, 0, 0);
+            }
+            if (mtp && L > 0 && mtp_len[size_t(s)] == L - 1)  // MTP K/V of position L-1 (h_{L-1}, first row's token)
+                put_meta(m2, bm, npre++, x.tokens[0], s, L - 1, 0, 0, HS * s + (L - 1) % HS, 0);
+            m[8 * bm + ng++] = r | (x.n << 16);
+            const int na = (x.n + a2 - 1) / a2;  // attention groups: balanced pieces of <= a2 rows
+            for (int i = 0, o = 0; i < na; ++i) {
+                const int c = (x.n - o) / (na - i);
+                (c <= a1 ? m[9 * bm + n1++] : m[10 * bm + n2++]) = (r + o) | (c << 16);
+                o += c;
+            }
+            if (x.feed) {
+                if (x.want) want.push_back(r + x.n - 1);
+            } else {
+                for (int t = 0; t < x.n; ++t) want.push_back(r + t);
+            }
+            if (x.k > 0) pend.push_back(pd);
+            r += x.n;
+        }
+        for (; r < B; ++r) {  // padding rows: one-row groups of the dummy slot (as in the plain pass)
+            put_meta(m, bm, r, 0, dummy, 0, phys[size_t(dummy)], -1, 0, HS * dummy);
+            put_meta(m3, bm, r, 0, dummy, 0, 0, 0, 0, 0);
+            m[8 * bm + ng++] = r | (1 << 16);
+            m[9 * bm + n1++] = r | (1 << 16);
+        }
+        for (int i = npre; i < B; ++i) put_meta(m2, bm, i, 0, dummy, 0, 0, 0, HS * dummy, 0);
+        sync_meta();
+        launch_all(B, QwenStage::MIXED);
+        for (auto &x : q) {
+            const int s = x.slot, L = seq_len[size_t(s)];
+            int &ml = mtp_len[size_t(s)];
+            if (ml == L - 1) ml = L;  // pre row written
+            if (x.k > 0) continue;    // verify: spec_accept commits
+            seq_len[size_t(s)] = L + x.n;
+            if (x.feed && x.next >= 0) ml = L + x.n;  // every row's MTP K/V written
+            else ml = std::max(ml, L + x.n - 1);       // the last row's MTP K/V waits for the next token
+        }
+        if (cand && !want.empty()) merge_rows(want, cand);
+        return true;
+    }
     // acc[i] (sequences of the last decode_verify, in order): number of accepted drafts j (0..k); the
     // sequence commits last + j drafts (j + 1 tokens). The DeltaNet state / conv ring after the last
     // committed row is selected by switching the slot's state entry (snapshot j, or the final entry).
@@ -2528,6 +2644,9 @@ bool QwenModel::prefill_multi(const std::vector<PrefillPart> &parts, QwenCand *c
 }
 int QwenModel::chunk() const { return impl_->chunk; }
 bool QwenModel::has_mtp() const { return impl_->mtp; }
+bool QwenModel::decode_mixed(const std::vector<MixedSeq> &seqs, QwenCand *cand) { return impl_->decode_mixed(seqs, cand); }
+int QwenModel::spare_entries() const { return int(impl_->sfree.size()); }
+int QwenModel::bmax() const { return impl_->st[0]->bmax; }
 int QwenModel::mtp_seqs() const { return impl_->mtp ? impl_->mtp_seqs : 0; }
 bool QwenModel::decode_verify(const int *slots, const int *tokens, const int *drafts, int n, QwenCand *cand) {
     return impl_->decode_verify(slots, tokens, drafts, n, 1, cand);
