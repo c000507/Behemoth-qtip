@@ -289,8 +289,8 @@ Design (reused vs new):
   hit = page-table takeover (no copy) + snapshot D2D or H2D (6 ms); host hit = page unpack (25 GB/s per
   GPU) + snapshot H2D. MTP: the MTP K/V row of position p-1 is rewritten with the new next token.
 - Restores never stall decoding: a restoring request is skipped by the scheduler until its copies land.
-- Decode priority: while sequences decode, a prefill pass is capped at `--decode-prefill-cost` row
-  equivalents (row at context c costs 1 + c/16384; default 1024; 0 = old one-chunk-per-step).
+- Decode priority: while sequences decode, the prefill pass of a step is sized by time (see "Long-context
+  prefill + scheduling"); `--step-target-ms 0` restores the `--decode-prefill-cost` row-equivalent cap.
 
 Flags (worker / server): `--prefix-cache 0|1` (1), `--prefix-cache-host-gb` (96, both GPUs),
 `--prefix-cache-slots` (32), `--prefix-cache-min-tokens` (512), worker only: `--prefix-cache-snaps` (128
@@ -368,6 +368,63 @@ prefetched. Plain decode uses the same kernel (T = 1, WMMA over the 6 q heads of
 - Env: `QWEN_ATTN_V1=1` old kernel; `QWEN_ATTN_SPLIT` (default 1024; 256/512 only faster at 8k B1).
   bf16 / k8v16 caches still use the old kernel.
 - Not measured yet: in-model rocprofv3 profile, `QWEN_AR_DECODE_BF16` on this build (server kept up).
+
+### Long-context prefill + scheduling (split-K flash prefill, time-budget scheduler, 2026-11-26)
+Live symptom (agent clients, 20-100k-token tool loops): decode 8-10 tok/s per turn, a 313-token request
+at 4.2 tok/s, cold 65k prompt TTFT 138 s. Cause: every step carried a prefill piece (cost cap 1024 row
+equivalents) whose flash attention was slow, worst for few rows at long context (grid = 16-row tiles x
+kv heads only: a 218-row piece at 60k ran 28 blocks on 64 CUs, each walking 60k keys).
+Profile (rocprofv3, `qwen_eval --bench-tail`, per GPU per pass, v1): 2048-row tail at 100k: flash 2005 ms,
+GEMM 362, all-reduce 134-178, DeltaNet 79 (dseq + conv); 512 rows at 100k: flash 460, GEMM 95, DeltaNet
+19. Attention = 393k x c FLOP per token (24 heads x 256 x 2 x 2 x 16 layers): 2048 x 100k = 40 TFLOP per
+GPU -> v1 ran at ~20 TFLOP/s, ~3.5 TFLOP/s for <= 64-row pieces. DeltaNet is 5-6% of a long tail ->
+chunked WY DeltaNet not needed for this.
+- `flash2_kernel` (qwen_batch.hip): blocks per (32-row tile = 2 x 16 rows x 6 q heads, 12 waves; kv head;
+  split of 4096 absolute key positions). 32-key tiles: K bf16 [key][dim] and V^T bf16 [dim][key] in LDS
+  (e4m3 -> bf16 exact at the fill, V pairs packed 2 keys per dword). S^T = K Q^T (bf16 WMMA, Q fragments
+  in registers) puts a row in one lane pair, so the softmax max/sum is one xor-16 shuffle and the bf16
+  P^T is directly the B operand of O^T += V^T P^T (no LDS round trip for P); masks only on diagonal
+  subtiles; the o rescale is skipped while no row max of the wave grew (x 1.0, exact). Rows at positions
+  < 4096 are normalised in place; others write (m, l, o) fp32 partials (the model's attn_part, row
+  batches if it is too small) merged in split order by `flash2_combine_kernel`. 256 VGPRs, 3 spills.
+- Split invariance: a row's bits depend only on (q, position, KV) - split boundaries are absolute,
+  tiles are walked from the split start, masked tiles are identities. qwen_batch_tests `flash2`: one
+  call == pieces of 1..250 rows crossing split boundaries == forced row batches (bit-identical, 8
+  configs, splits 32..8192); vs the fp32 split-K kernel within the v1 tolerance (same max diff as v1).
+  prefix-test 20000/13001, 3000/2048, 700/690, 30000/21000 (long_cat, crosses 5 splits) all PASS; mtp-test
+  k2 wiki alone + batched 16/16; batch test 16/16; qwen_tool_test 13/13 on the live server.
+- Quality: serve-ppl wiki 6.4122 (previous build 6.4137); 24k sample 6.2807 (6.1358 / 6.0687 earlier
+  builds, 1024 predictions: noise level of this sample); serving-path 24k prefill + 1024 decode x 8 seqs (8192 predictions): 3.6949, bit-identical across two
+  processes (the intended v1 comparison run did not take: --bench-tail reset the QWEN_FLASH_V1 choice,
+  fixed); per-kernel error vs the fp32 split-K reference equals v1's in every test.
+- Kernel (1 layer, TP shard, ms, v1 -> v2, `qwen_batch_bench flash`): 8k 64 rows 1.76 -> 0.39, 2048 rows
+  11.2 -> 3.9; 32k 64 rows 6.88 -> 0.41, 512 rows 9.43 -> 3.50, 2048 rows 41.9 -> 13.4; 100k 64 rows 23.6
+  -> 1.48, 256 rows 23.5 -> 5.4, 512 rows 28.5 -> 10.6, 2048 rows 125 -> 39.8 (20 -> 64 TFLOP/s; 3.3 -> 53
+  at 64 rows). Split 4096 chosen (2048 / 8192 / 16384 within 5% for big tails, 2x slower at 64-256
+  rows at 8-32k); 16-row tiles (MT 1) 10-30% slower.
+- Model prefill (`qwen_eval --bench-tail`, TP2, serving path, v1 -> v2): tails 512 / 2048 rows at 8k
+  2186 / 2245 -> 2476 / 2652 tok/s, at 32k 1077 / 1297 -> 1612 / 2033, at 100k 377 / 621 -> 672 / 1247;
+  cold 32k 1947 -> 2475 tok/s; cold 100k (v2) 51 s = 1959 tok/s (2668 tok/s at 0-16k, 1494 at 98-100k).
+- Remaining at long-context tails: GPU idle 25-40% of a pass (prefill all-reduce wait/DMA + host
+  sync), GEMM. Next for attention: fp8 WMMA QK/PV (~2x peak; needs Q and P in e4m3 - quality check).
+- Scheduler (qwen_worker): while sequences decode, each step accrues a time credit of
+  max(`--prefill-min-ms` 30, `--step-target-ms` 100 - decode-time EMA); a prefill pass runs once the
+  credit covers `--prefill-min-rows` 256 rows (or the prompt's rest), pieces sized by an online
+  least-squares cost model t = c0 + c1 rows + c2 row-keys (last 64 passes, ridge to a prior; live fit
+  c0 ~30 ms, c1 ~0.33 ms/row, c2 ~3.3 ms per M row-keys); prompts packed shortest-remaining-first /
+  oldest-first on alternate steps (no starvation); no decodes: whole chunks. MTP k choice uses tokens per
+  (decode + this step's prefill) time. `/stats` -> `prefix_cache.sched`. start_server.sh env STM / PMS /
+  PMR (optional).
+- Mixed load (`lcp_mixed.py`, live server incl. real clients: 4 streams at 25.4k ctx, 3k-token tails at
+  55.9k every 8 s, one cold 52k prompt; old -> new): stream decode p50 4.9 -> 30.7 tok/s (p10 4.6 ->
+  27.7); tail TTFT p50 27.9 -> 4.6 s, p90 70.8 -> 5.2 s; cold 52k TTFT 457 -> 90 s; warm-up (cold
+  prefills) 330 -> 87 s. Client traffic differed between the runs (before: ~3 agents at 30-80k).
+- Live client turns (server log, agent clients; concurrency not controlled): busy old period (10:03-10:56,
+  ~3 agents at 20-80k) decode p50 8.5 / 8.1 / 7.2 tok/s (<32k / 32-64k / >64k ctx), tail turns (p50 1.5k
+  new tokens) TTFT p50 7.5 s / p90 29.8 s; new build (11:42-13:00, 128 turns) decode p50 77.7 / 78.9 /
+  77.2, p10 38.4 / 73.8 / 71.8; tail turns (p50 2.1k new) TTFT p50 1.17 s / p90 3.6 s (1.9k new tok/s).
+- Env: `QWEN_FLASH_V1=1` old kernel, `QWEN_FLASH_SPLIT` (4096; changes bits), `QWEN_FLASH_MT` (2).
+  bf16 / k8v16 KV caches use v1.
 
 ## Pending / open issues
 

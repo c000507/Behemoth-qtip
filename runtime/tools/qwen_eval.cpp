@@ -333,7 +333,7 @@ int main(int argc, char **argv) {
                 }
                 m.seq_free(src);
             }
-            behemoth::q_flash_impl(0);
+            if (!tail_ctxs.empty()) behemoth::q_flash_impl(std::getenv("QWEN_FLASH_V1") ? 1 : 0);  // back to the env choice
             // --bench-ks k,..: per context (--bench-ctxs) one prefill into the last slot, forked to slots
             // 0..B-1 per (B, k) run; k = 0 plain decode, k >= 1 MTP greedy with k drafts per verify
             for (int bctx : bench_ctxs.empty() || bench_ks.empty() ? std::vector<int>{} : bench_ctxs) {
