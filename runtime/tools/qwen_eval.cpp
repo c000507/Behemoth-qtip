@@ -148,6 +148,11 @@ int main(int argc, char **argv) {
     int bench_decode = 0;
     int serve_seqs = 0, bench_ctx = 1024, bench_steps = 32, btest_n = 0, btest_gen = 32;
     std::vector<int> bench_batch, bench_ks, bench_ctxs;
+    struct SPpl {
+        int p = 0, n = 0, cnt = 0;
+        std::string file;
+    };
+    std::vector<SPpl> sppl;  // --serve-ppl (repeatable)
     auto int_list = [](const std::string &v) {
         std::vector<int> r;
         for (size_t p = 0; p < v.size();) {
@@ -187,6 +192,14 @@ int main(int argc, char **argv) {
         }
         else if (!std::strcmp(argv[i], "--bench-ctx")) bench_ctx = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--bench-ks")) bench_ks = int_list(next());
+        else if (!std::strcmp(argv[i], "--serve-ppl")) {
+            SPpl sp;
+            sp.p = std::atoi(next().c_str());
+            sp.n = std::atoi(next().c_str());
+            sp.cnt = std::atoi(next().c_str());
+            sp.file = next();
+            sppl.push_back(sp);
+        }
         else if (!std::strcmp(argv[i], "--bench-ctxs")) bench_ctxs = int_list(next());
         else if (!std::strcmp(argv[i], "--bench-steps")) bench_steps = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--batch-test")) { btest_n = std::atoi(next().c_str()); btest_file = next(); }
@@ -359,6 +372,49 @@ int main(int argc, char **argv) {
                     std::fflush(stdout);
                     for (int b = 0; b < B; ++b) m.seq_free(b);
                 }
+            }
+            // --serve-ppl P N n file: teacher-forced decode through the serving path (decode_batch, batched
+            // decode attention): n sequences at evenly spaced offsets, P-token prefill, N scored decode steps.
+            // NLL from the merged top-K candidates: lse(top K) - logit(target); a target outside the top K
+            // counts as lse - (K-th logit) (lower bound; misses reported)
+            for (const SPpl &sp : sppl) {
+                auto toks = load_tokens(sp.file);
+                const int P = sp.p, N = sp.n, n = std::min(sp.cnt, m.max_seqs());
+                const size_t span = size_t(P) + N + 1;
+                if (toks.size() < span) throw std::runtime_error("--serve-ppl: file too short");
+                const size_t stride = n > 1 ? (toks.size() - span) / size_t(n - 1) : 0;
+                std::vector<behemoth::QwenCand> cand(size_t(n) * K);
+                std::vector<int> slots(static_cast<size_t>(n)), cur(static_cast<size_t>(n));
+                double nll = 0;
+                long cnt = 0, miss = 0;
+                auto score = [&](int b, int target) {
+                    const behemoth::QwenCand *c = cand.data() + size_t(b) * K;
+                    double mx = c[0].logit, se = 0, lt = c[K - 1].logit;
+                    for (int i = 0; i < K; ++i) se += std::exp(double(c[i].logit) - mx);
+                    bool hit = false;
+                    for (int i = 0; i < K; ++i)
+                        if (c[i].id == target) { lt = c[i].logit; hit = true; break; }
+                    miss += !hit;
+                    nll += mx + std::log(se) - lt;
+                    ++cnt;
+                };
+                const double t0 = behemoth_now();
+                for (int b = 0; b < n; ++b) {
+                    slots[size_t(b)] = b;
+                    m.seq_start(b);
+                    m.seq_prefill(b, toks.data() + size_t(b) * stride, size_t(P), cand.data() + size_t(b) * K);
+                }
+                for (int t = 0; t < N; ++t) {
+                    for (int b = 0; b < n; ++b) {
+                        const size_t o = size_t(b) * stride + size_t(P) + size_t(t);
+                        score(b, toks[o]);
+                        cur[size_t(b)] = toks[o];
+                    }
+                    if (t + 1 < N && !m.decode_batch(slots.data(), cur.data(), n, cand.data())) throw std::runtime_error("out of pages");
+                }
+                std::printf("serve ppl (top-%d) %zu-token prefill + %d decode steps x %d seqs: %.4f (%ld predictions, %ld outside top-%d, %.1f s)\n",
+                            K, size_t(P), N, n, std::exp(nll / double(cnt)), cnt, miss, K, behemoth_now() - t0);
+                for (int b = 0; b < n; ++b) m.seq_free(b);
             }
             // greedy through the serving path (B = 1); --prompt a,b,c: one line per file
             for (size_t p0 = 0; greedy > 0 && p0 < prompt_file.size();) {

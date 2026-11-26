@@ -344,6 +344,31 @@ next turn re-prefills the reply; decode-made KV would break bit-identity). (4) I
 resumes at the previous point (no stored last-token logits). (5) Host restores share PCIe with the
 zero-copy all-reduce (decode slowdown during H2D not isolated; GPU-tier hits copy nothing).
 
+### Decode attention: KV read once per sequence (`q_attn_bt`, 2026-11-26)
+MTP verify puts T = k+1 rows of one sequence (positions p..p+k) into the decode batch; the old
+`attn_b` kernel (one block per row, scalar fp32) read the sequence's whole KV T times (100k ctx fp8:
+1.6 GB per GPU per read). `attn_bt_kernel`: one block per (split of 1024 keys, kv head, sequence); the
+T x GQ (<= 32) query vectors share every K/V tile. 64-key steps: S = QK^T on bf16 WMMA (e4m3 -> bf16
+exact, fp32 accumulators, K loaded straight from global with 16-byte loads), per-row length mask, fp32
+online softmax per row, O += PV on bf16 WMMA (P = bf16(p x V scale), V^T e4m3 in LDS), next tile
+prefetched. Plain decode uses the same kernel (T = 1, WMMA over the 6 q heads of a kv head).
+- Invariance: a row's bits depend only on its q, its length and the KV (masked keys / steps are exact
+  identities): grouped == ungrouped == one-row launches (qwen_batch_tests), so MTP greedy == plain
+  greedy still holds (mtp-test k 3 wiki/pg19/code/chat, k 1 pg19, alone + batched: all identical);
+  prefix-test (3 configs) all PASS; batch test 16/16.
+- Numerics vs the fp32 kernel: <= 1 bf16 ulp of the output (P rounded to bf16, as in flash prefill).
+  Serving-path teacher-forced ppl (`qwen_eval --serve-ppl`, top-64 truncated): wiki 512-window
+  6.4137 vs 6.4158 (fp32 kernel); 24k-context sample 6.1358 vs 6.0687 (1024 predictions only, not
+  conclusive). Needles 4/4 correct; greedy vs old kernel: 4/9 prompts identical over 64 tokens.
+- Kernel (1 layer, TP shard, us, old -> new): 8k B16 T1 428 -> 239; 32k B1 T4 299 -> 83; 100k B1 T1
+  349 -> 221, T4 1147 -> 228; 100k B16 T4 17188 -> 3074 (5.6x). 460-600 GB/s of unique KV (old: 300-380
+  GB/s of per-row reads).
+- Decode step (ms, old -> new, `qwen_eval --bench-ks`): 32k B4 plain 41.5 -> 38.5, k3 70.3 -> 54.0;
+  100k B1 plain 37.5 -> 35.5, k3 61.2 -> 45.7; 100k B4 plain 53.5 -> 46.7, k3 126.4 -> 66.5.
+- Env: `QWEN_ATTN_V1=1` old kernel; `QWEN_ATTN_SPLIT` (default 1024; 256/512 only faster at 8k B1).
+  bf16 / k8v16 caches still use the old kernel.
+- Not measured yet: in-model rocprofv3 profile, `QWEN_AR_DECODE_BF16` on this build (server kept up).
+
 ## Pending / open issues
 
 1. **2-bit quality on 0.8B**: +62% wiki / +51% pg19 ppl over bf16 with 4M general calibration tokens
