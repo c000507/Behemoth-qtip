@@ -170,6 +170,7 @@ int main(int argc, char **argv) {
     };
     std::vector<SPpl> sppl;  // --serve-ppl (repeatable)
     std::vector<int> tail_ctxs, tail_rows, flash_impls{0};  // --bench-tail ctxs rows, --bench-flash impls
+    std::vector<int> ar_pieces_l;                            // --bench-ar-pieces p,..: tail rows per QWEN_AR_PIECES
     int tail_cold_max = 32768;
     auto int_list = [](const std::string &v) {
         std::vector<int> r;
@@ -221,6 +222,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--bench-ctxs")) bench_ctxs = int_list(next());
         else if (!std::strcmp(argv[i], "--bench-tail")) { tail_ctxs = int_list(next()); tail_rows = int_list(next()); }
         else if (!std::strcmp(argv[i], "--bench-flash")) flash_impls = int_list(next());
+        else if (!std::strcmp(argv[i], "--bench-ar-pieces")) ar_pieces_l = int_list(next());
         else if (!std::strcmp(argv[i], "--bench-tail-cold-max")) tail_cold_max = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--bench-steps")) bench_steps = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--feed-test")) {  // repeatable: N P0 F FILE
@@ -327,8 +329,11 @@ int main(int argc, char **argv) {
                     std::fflush(stdout);
                     if (ii > 0) m.seq_free(src);
                 }
-                for (int impl : flash_impls) {
+                std::vector<int> apl = ar_pieces_l.empty() ? std::vector<int>{-1} : ar_pieces_l;
+                for (int impl : flash_impls)
+                for (int ap : apl) {
                     behemoth::q_flash_impl(impl);
+                    if (ap >= 0) setenv("QWEN_AR_PIECES", std::to_string(ap).c_str(), 1);
                     for (int R : tail_rows) {
                         double best = 1e9;
                         for (int rep = 0; rep < 3; ++rep) {
@@ -344,13 +349,13 @@ int main(int argc, char **argv) {
                             best = std::min(best, behemoth_now() - ts);
                             m.seq_free(0);
                         }
-                        std::printf("tail impl %d ctx %6d rows %5d: %.1f ms, %.0f tok/s\n", impl, bctx, R, best * 1e3, R / best);
+                        std::printf("tail impl %d ar_pieces %d ctx %6d rows %5d: %.1f ms, %.0f tok/s\n", impl, ap, bctx, R, best * 1e3, R / best);
                         std::fflush(stdout);
                     }
                 }
                 m.seq_free(src);
             }
-            if (!tail_ctxs.empty()) behemoth::q_flash_impl(std::getenv("QWEN_FLASH_V1") ? 1 : 0);  // back to the env choice
+            if (!tail_ctxs.empty()) behemoth::q_flash_impl(behemoth::q_flash_impl_env());  // back to the env choice
             // --bench-ks k,..: per context (--bench-ctxs) one prefill into the last slot, forked to slots
             // 0..B-1 per (B, k) run; k = 0 plain decode, k >= 1 MTP greedy with k drafts per verify
             for (int bctx : bench_ctxs.empty() || bench_ks.empty() ? std::vector<int>{} : bench_ctxs) {

@@ -485,6 +485,21 @@ path's bits; accepted).
   read per <= 5 attention rows - an MT 4 / flash-style multi-row decode attention would read the KV once per
   piece, DeltaNet rows sequential); with those the break-even would move toward the 256-token target.
 
+### `/stats`: live scheduler state + rolling throughput (2026-11-26)
+`GET /stats` (or `/metrics`) returns `{"active": {...}, "throughput": {...}, "prefix_cache": {...}}` (the first two
+are also inside `prefix_cache`). Counters live in the worker main loop (one-second buckets of the last 64 s),
+read with the existing stats message between steps (no GPU work, no extra locks).
+- `active.decode_streams`: sequences in a slot that are decoding (first token sampled).
+- `active.prefill_streams`: sequences in a slot with prompt rows still to prefill (cold, being fed, or restoring a
+  prefix-cache entry); of those `active.feeding` = the last piece went through a decode pass (piggyback) and
+  `active.restoring` = prefix-cache copies in flight.
+- `active.queued`: accepted requests not yet admitted to a slot; `active.slots_total` (= --max-seqs) and
+  `active.slots_free`.
+- `throughput["10s"|"60s"]`: `gen_tok_s` (sampled tokens, MTP accepted drafts included), `prefill_tok_s` (prompt
+  rows processed by prefill passes + fed rows; prefix-cache reuse not counted), `steps_s` (decode / verify /
+  mixed steps). Rates divide by the window (or the time since the worker started, if shorter); the current
+  partial second is included.
+
 ## Pending / open issues
 
 1. **2-bit quality on 0.8B**: +62% wiki / +51% pg19 ppl over bf16 with 4M general calibration tokens

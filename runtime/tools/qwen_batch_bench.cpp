@@ -201,10 +201,11 @@ static void flash_bench(const std::vector<int> &ctxs, const std::vector<int> &ro
     HIP_CHECK(hipEventCreate(&e1));
     struct Cfg {
         const char *name;
-        int impl, split, mt;
+        int impl, split, mt, kt;
     };
-    const Cfg cfgs[] = {{"v1", 1, 8192, 2}, {"v2 s8k mt2", 0, 8192, 2}, {"v2 s4k mt2", 0, 4096, 2},
-                        {"v2 s16k mt2", 0, 16384, 2}, {"v2 s8k mt1", 0, 8192, 1}, {"v2 s2k mt2", 0, 2048, 2}};
+    const Cfg cfgs[] = {{"v1", 1, 8192, 2, 32},          {"bf16 s4k mt2", 2, 4096, 2, 32}, {"fp8 s4k mt2", 0, 4096, 2, 32},
+                        {"fp8 kt64 s4k", 0, 4096, 2, 64}, {"qk8 s4k mt2", 3, 4096, 2, 32},  {"fp8 s8k mt2", 0, 8192, 2, 32},
+                        {"fp8 kt64 s8k", 0, 8192, 2, 64}, {"fp8 s2k mt2", 0, 2048, 2, 32}};
     for (int ctx : ctxs)
         for (int rows : rowsl) {
             // causal flops: QK + PV, 2 * 2 * hd per (row, head, key)
@@ -214,6 +215,7 @@ static void flash_bench(const std::vector<int> &ctxs, const std::vector<int> &ro
                 q_flash_impl(c.impl);
                 q_flash_ksplit(c.split);
                 q_flash_mt(c.mt);
+                q_flash_kt(c.kt);
                 auto run = [&] {
                     q_flash_prefill(q.data(), kv, G.data(), out.data(), rows, ctx, nq, nkv, hd, 0.0625f, dpt.data(),
                                     scr.data(), scn, nullptr);
@@ -232,9 +234,10 @@ static void flash_bench(const std::vector<int> &ctxs, const std::vector<int> &ro
             std::printf("\n");
             std::fflush(stdout);
         }
-    q_flash_impl(0);
+    q_flash_impl(q_flash_impl_env());
     q_flash_ksplit(4096);
     q_flash_mt(2);
+    q_flash_kt(32);
 }
 
 int main(int argc, char **argv) {

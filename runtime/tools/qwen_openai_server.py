@@ -391,7 +391,10 @@ def main():
                      "max_seqs": worker.info.get("max_seqs"), "kv_tokens": worker.info.get("kv_tokens"),
                      "prefix_cache": worker.info.get("prefix_cache", False)}]})
             if self.path in ("/stats", "/metrics"):
-                return self._json(200, {"prefix_cache": worker.stats()})
+                st = worker.stats()
+                # live scheduler state + rolling throughput at the top level (also kept inside prefix_cache)
+                return self._json(200, {"active": st.get("active", {}), "throughput": st.get("throughput", {}),
+                                        "prefix_cache": st})
             self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):

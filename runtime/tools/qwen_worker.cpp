@@ -159,6 +159,35 @@ struct Req {
     std::vector<size_t> points;                 // snapshot positions still ahead (sorted)
     std::vector<std::pair<size_t, int>> taken;  // (position, GPU snapshot entry) not yet inserted
     long save_id = -1;
+    bool feeding = false;  // its last prompt rows went through a decode pass (piggyback)
+};
+
+// rolling event counts in one-second buckets (the last 64 s): generated tokens, prefill rows, decode steps
+struct Rolling {
+    static constexpr int NB = 64;
+    long sec[NB] = {};
+    double v[NB][3] = {};
+    double t_start = 0;
+    void add(double now, int k, double x) {
+        const long s = long(now);
+        const int b = int(s % NB);
+        if (sec[b] != s) {
+            sec[b] = s;
+            v[b][0] = v[b][1] = v[b][2] = 0;
+        }
+        v[b][k] += x;
+    }
+    // rates per second over the last w seconds (the current partial second included; shorter after start)
+    std::array<double, 3> rate(double now, int w) const {
+        std::array<double, 3> r{0, 0, 0};
+        const long s = long(now);
+        for (int i = 0; i < NB; ++i)
+            if (sec[i] > s - w && sec[i] <= s)
+                for (int k = 0; k < 3; ++k) r[size_t(k)] += v[i][k];
+        const double span = std::max(1e-3, std::min(double(w) - 1.0 + (now - double(s)), now - t_start));
+        for (auto &x : r) x /= span;
+        return r;
+    }
 };
 
 // Prefill pass time model, t_ms = c0 + c1 rows + c2 rowkeys (rowkeys: sum over the pass's rows of the
@@ -384,6 +413,8 @@ int main(int argc, char **argv) {
             long feed_passes = 0, feed_rows = 0, feed_prompts = 0;
             double feed_ms = 0;
         } sch;
+        Rolling roll;  // /stats throughput: 0 generated tokens, 1 prefill rows (passes + fed), 2 decode steps
+        roll.t_start = now_s();
 
         // ---- prefix cache bookkeeping
         struct Save {
@@ -638,6 +669,28 @@ int main(int argc, char **argv) {
                               {"decode_steps", sch.steps}, {"decode_ms", sch.dec_ms}, {"feed_max", feed_max},
                               {"feed_cap", feed_cap}, {"feed_row_ms", {feed_a, feed_b}}, {"feed_passes", sch.feed_passes}, {"feed_rows", sch.feed_rows},
                               {"feed_prompts", sch.feed_prompts}, {"feed_pass_ms", sch.feed_ms}};
+            {
+                int dec = 0, pre = 0, feeding = 0, restoring = 0;
+                for (auto &kv : running) {
+                    const Req &r = *kv.second;
+                    if (r.decoding) ++dec;
+                    else {
+                        ++pre;
+                        if (r.rphase != 0) ++restoring;
+                        else if (r.feeding) ++feeding;
+                    }
+                }
+                j["active"] = json{{"decode_streams", dec}, {"prefill_streams", pre}, {"feeding", feeding},
+                                   {"restoring", restoring}, {"queued", waiting.size()}, {"slots_total", max_seqs},
+                                   {"slots_free", free_slots.size()}};
+                const double tn = now_s();
+                json th;
+                for (int w : {10, 60}) {
+                    const auto r = roll.rate(tn, w);
+                    th[std::to_string(w) + "s"] = json{{"gen_tok_s", r[0]}, {"prefill_tok_s", r[1]}, {"steps_s", r[2]}};
+                }
+                j["throughput"] = th;
+            }
             if (!cache) return j;
             const auto &cs = cache->stats();
             j.update({{"hits", pcs.hits}, {"misses", pcs.misses}, {"gpu_tier_hits", pcs.gpu_hits},
@@ -663,6 +716,7 @@ int main(int argc, char **argv) {
         auto accept = [&](Req &r, int t) -> std::string {
             if (r.ngen == 0) r.t_first = now_s();
             ++r.ngen;
+            roll.add(now_s(), 0, 1.0);
             r.last = t;
             emit(json{{"id", r.id}, {"t", t}});
             if (std::find(r.stop.begin(), r.stop.end(), t) != r.stop.end()) return "stop";
@@ -915,6 +969,7 @@ int main(int argc, char **argv) {
                     if (time_cap) pf_credit = std::max(0.0, pf_credit - pf_ms);
                     ++sch.passes;
                     sch.rows += rows;
+                    roll.add(now_s(), 1, double(rows));
                     sch.ms += pf_ms;
                     if (any_decoding) {
                         ++sch.shared;
@@ -928,6 +983,7 @@ int main(int argc, char **argv) {
                     for (size_t i = 0; i < parts.size(); ++i) {
                         Req &r = *running[part_slot[i]];
                         r.prefilled += parts[i].n;
+                        r.feeding = false;
                         if (cache && !r.points.empty() && r.points.front() == r.prefilled) {
                             take_snapshot(r, part_slot[i]);  // stream ordered: before the next pass
                             r.points.erase(r.points.begin());
@@ -982,6 +1038,8 @@ int main(int argc, char **argv) {
                     Req &r = *running[slot];
                     r.prefilled += size_t(q[i].n);
                     sch.feed_rows += q[i].n;
+                    r.feeding = true;
+                    roll.add(now_s(), 1, double(q[i].n));
                     if (cache && !r.points.empty() && r.points.front() == r.prefilled) {
                         take_snapshot(r, slot);
                         r.points.erase(r.points.begin());
@@ -1135,6 +1193,7 @@ int main(int argc, char **argv) {
                         const double dms = (now_s() - ts0) * 1e3;
                         dec_ema = dec_ema > 0 ? 0.8 * dec_ema + 0.2 * dms : dms;
                         ++sch.steps;
+                        roll.add(now_s(), 2, 1.0);
                         sch.dec_ms += dms;
                     }
                     if (++mtp_steps % 500 == 0)
@@ -1185,6 +1244,7 @@ int main(int argc, char **argv) {
                     const double dms = (now_s() - tp0) * 1e3;
                     dec_ema = dec_ema > 0 ? 0.8 * dec_ema + 0.2 * dms : dms;
                     ++sch.steps;
+                    roll.add(now_s(), 2, 1.0);
                     sch.dec_ms += dms;
                     for (size_t i = 0; i < slots.size(); ++i) {
                         Req &r = *running[slots[i]];

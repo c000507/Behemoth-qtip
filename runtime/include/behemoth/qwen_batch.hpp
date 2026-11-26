@@ -52,16 +52,23 @@ namespace behemoth {
 // Host slots: nslot slots of slot_bytes at hbase (pinned, coherent, mapped); flags: 16 unsigned per
 // slot (one cache line). seq / ctr: device counters (one pair per rank, zero-initialised).
 // n: float count (multiple of 4). Push: writes the rank's partial (bf16: rounded; the pull rounds its own copy).
+// n32_rows (device int, optional): the first *n32_rows rows of `row` elements travel as fp32, the rest as bf16
+// (mixed decode pass: decode rows exact, fed prompt rows bf16 as in a prefill pass); both sides pass the same
 void q_ar_push(float *part, long n, void *hbase, long slot_bytes, bool bf16, unsigned *hflag, const unsigned *seq,
-               unsigned *ctr, int nslot, hipStream_t st);
+               unsigned *ctr, int nslot, hipStream_t st, const int *n32_rows = nullptr, int row = 0);
 // Pull: waits for the peer's flag, state = bf16(state + (p0 + p1)), advances seq.
 void q_ar_pull_add(uint16_t *state, const float *own, const void *peer_hbase, long slot_bytes, bool bf16, long n,
-                   int rank, const unsigned *peer_flag, unsigned *seq, unsigned *ctr, int nslot, hipStream_t st);
+                   int rank, const unsigned *peer_flag, unsigned *seq, unsigned *ctr, int nslot, hipStream_t st,
+                   const int *n32_rows = nullptr, int row = 0);
 
 // DMA variant of the pull: wait kernel (spins on the peer flag of exchange *seq), the caller copies
 // the peer slot to device memory (hipMemcpyAsync), then the add (advances seq).
 void q_ar_round_bf16(float *part, void *dst, long n, hipStream_t st);  // DMA push: bf16 copy + round own
 void q_ar_flag(unsigned *hflag, const unsigned *seq, int nslot, hipStream_t st);  // raise flag of exchange *seq
+// pipelined prefill push: elements [off, off + n) of the partial as bf16 into the round's slot, then raise
+// piece flag `piece` (slot word 4 + piece; the peer waits with q_ar_wait(peer_flags + 4 + piece, ...))
+void q_ar_push_piece(const float *part, long off, long n, void *hbase, long slot_bytes, unsigned *hflag,
+                     const unsigned *seq, unsigned *ctr, int nslot, int piece, hipStream_t st);
 void q_ar_wait(const unsigned *peer_flag, const unsigned *seq, int nslot, hipStream_t st);
 void q_ar_add_local(uint16_t *state, const float *own, const void *peer_dev, bool bf16, long n, int rank, unsigned *seq,
                     unsigned *ctr, hipStream_t st);
@@ -144,7 +151,9 @@ void q_flash_prefill(const uint16_t *q, const QKvCache &kv, const uint16_t *G, u
                      hipStream_t st);
 bool q_flash_v2(const QKvCache &kv, int nq, int nkv, int hd);
 size_t q_flash_scratch(int rows, int nq, int max_len);
-void q_flash_impl(int v);     // 0 v2 (default), 1 v1 (QWEN_FLASH_V1)
+void q_flash_impl(int v);     // 0 flash3 fp8 QK+PV (default), 1 v1 (QWEN_FLASH_V1), 2 flash2 bf16 (QWEN_FLASH_BF16), 3 flash3 fp8 QK + bf16 PV (QWEN_FLASH_QK8)
+int q_flash_impl_env();       // the choice of the environment
+void q_flash_kt(int kt);      // flash3 keys per LDS tile: 32 (default) | 64 (QWEN_FLASH_KT); same bits
 void q_flash_ksplit(int s);   // keys per split (QWEN_FLASH_SPLIT, default 4096; fixed per process in serving)
 int q_flash_ksplit();
 void q_flash_mt(int mt);      // 16-row tiles per block (QWEN_FLASH_MT, 1 | 2, default 2)

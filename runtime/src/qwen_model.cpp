@@ -332,9 +332,12 @@ struct QwenStage {
     std::barrier<> *tp_bar = nullptr;
     DeviceBuffer<float> zsend[2], zrecv;
     hipEvent_t send_ev[2]{}, pulled_ev[2]{};
+    hipStream_t ar_cs{};                  // pipelined prefill all-reduce: piece waits + DMA pulls
+    hipEvent_t ar_ev_go{}, ar_ev_done{};  // main -> copy stream (round start), copy stream -> main (pulled)
     unsigned ar_round = 0;
     int voff = 0;  // first vocab row of this rank's lm_head shard
-    void residual_reduce(const float *zpart, int rows, bool decode = false);  // state += sum over ranks of zpart
+    // state += sum over ranks of zpart; n32_rows (device, decode only): rows past *n32_rows travel as bf16
+    void residual_reduce(const float *zpart, int rows, bool decode = false, const int *n32_rows = nullptr);
     // pinned host slots of the all-reduce, allocated while the PEER device is current: the runtime
     // places them on the peer's NUMA node, so the latency-bound zero-copy reads stay socket-local
     void alloc_ar_host() {
@@ -475,7 +478,7 @@ struct QwenStage {
     // ---- batched decode (serving): one token per row, rows padded to a graph bucket
     int bmax = 0;
     // meta rows (qwen_batch.hpp): tokens | slots | pos | state | snapshot | hsrc | hdst | - | MIXED pass: DeltaNet
-    // groups | attention groups MT 1 | attention groups MT 2 | -; meta2 rows 8.. (MIXED): MTP K/V rows of prompt
+    // groups | attention groups MT 1 | attention groups MT 2 | [0]: fp32 all-reduce rows (rest bf16) | -; meta2 rows 8.. (MIXED): MTP K/V rows of prompt
     // rows (next token | slot | pos)
     static constexpr int NMETA = 16;
     DeviceBuffer<int> meta_d, meta2_d;  // [NMETA][bmax]: main rows / MTP rows
@@ -1238,7 +1241,13 @@ void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0)
                      rows, partial.data(), slices, stream);
         q_sum_slices(partial.data(), slices, size_t(rows) * lin.lin.rows, zdst, stream);
     };
+    // QWEN_PF_TIMING: host enqueue time per 16 layers (stderr)
+    static const bool pf_timing = std::getenv("QWEN_PF_TIMING") != nullptr;
+    const auto ht0 = std::chrono::steady_clock::now();
+    auto hms = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count(); };
+    std::string htl;
     for (int L = l_begin; L < l_end; ++L) {
+        if (pf_timing && L % 16 == 0) htl += " L" + std::to_string(L) + "@" + std::to_string(int(hms() * 10) / 10.0).substr(0, 6);
         LayerW &w = layers[size_t(L)];
         const bool lin16 = w.fused || (w.full ? w.lq.bf16 : w.l_in_qkv.bf16);  // bf16 / fp8 (non-trellis) linears
         auto zc_hidden = [&]() {  // h_norm = zc-norm(state, ln_in): plain input of bf16 linears
@@ -1447,6 +1456,7 @@ void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0)
             }
         }
     }
+    if (pf_timing) std::fprintf(stderr, "pf rank %d rows %d: enqueue%s end@%.1f ms\n", tp_rank, rows, htl.c_str(), hms());
     if (has_mtp && mtp_prefill) mtp_prefill_rows(tokens_h, rows, sv);
     HIP_CHECK(hipEventRecord(done_ev, stream));
 }
@@ -1487,7 +1497,7 @@ void QwenStage::mtp_prefill_rows(const int *tokens_h, int rows, const std::vecto
 // send buffer, barrier (host: every rank has recorded its send event), pull the peer's buffer over
 // P2P, add both partials in rank order. Send buffers alternate so a rank only waits for the peer's
 // pull of the round before last.
-void QwenStage::residual_reduce(const float *zpart, int rows, bool decode) {
+void QwenStage::residual_reduce(const float *zpart, int rows, bool decode, const int *n32_rows) {
     const int H = cfg.hidden;
     if (tp_size == 1) {
         q_moe_residual_add(state.data(), zpart, rows, H, stream);
@@ -1501,18 +1511,56 @@ void QwenStage::residual_reduce(const float *zpart, int rows, bool decode) {
     float *part = const_cast<float *>(zpart);
     static const bool dma_push = std::getenv("QWEN_AR_DMA_PUSH") != nullptr;
     const int hslot = int(ar_hseq % unsigned(AR_SLOTS));
-    if (dma_push && bf && !decode) {
+    // pipelined prefill exchange (QWEN_AR_PIECES; default 4 pieces from 1024 rows, else one push + one DMA:
+    // measured -3..-4 % pass time at 2048 rows, neutral at 512): pieces of >= 64 rows
+    const char *pe = std::getenv("QWEN_AR_PIECES");  // read per exchange (benches switch it between passes)
+    const int ar_pieces = pe ? std::atoi(pe) : rows >= 1024 ? 4 : 1;
+    const bool dma_pull = !((rows <= 8 && !prefill_big) || std::getenv("QWEN_AR_ZC") || decode);
+    const int pieces = dma_pull && bf && !dma_push ? std::max(1, std::min({ar_pieces, 8, rows / 64})) : 1;
+    if (pieces > 1) {
+        if (!ar_cs) {
+            HIP_CHECK(hipStreamCreateWithFlags(&ar_cs, hipStreamNonBlocking));
+            HIP_CHECK(hipEventCreateWithFlags(&ar_ev_go, hipEventDisableTiming));
+            HIP_CHECK(hipEventCreateWithFlags(&ar_ev_done, hipEventDisableTiming));
+        }
+        HIP_CHECK(hipEventRecord(ar_ev_go, stream));  // round start: seq current, zrecv free
+        const long pr = (rows + pieces - 1) / pieces;
+        for (int p = 0; p < pieces; ++p) {
+            const long r0 = std::min<long>(rows, p * pr), r1 = std::min<long>(rows, (p + 1) * pr);
+            if (r1 <= r0) break;
+            q_ar_push_piece(part, r0 * H, (r1 - r0) * H, ar_host, ar_slot_bytes, ar_flags, ar_ctr.data(), ar_ctr.data() + 1,
+                            AR_SLOTS, p, stream);
+        }
+    } else if (dma_push && bf && !decode) {
         q_ar_round_bf16(part, zsend[1].data(), n, stream);
         HIP_CHECK(hipMemcpyAsync(ar_host + long(hslot) * ar_slot_bytes, zsend[1].data(), size_t(n) * 2,
                                  hipMemcpyDeviceToHost, stream));
         q_ar_flag(ar_flags, ar_ctr.data(), AR_SLOTS, stream);
     } else {
-        q_ar_push(part, n, ar_host, ar_slot_bytes, bf, ar_flags, ar_ctr.data(), ar_ctr.data() + 1, AR_SLOTS, stream);
+        if (bf) n32_rows = nullptr;
+        q_ar_push(part, n, ar_host, ar_slot_bytes, bf, ar_flags, ar_ctr.data(), ar_ctr.data() + 1, AR_SLOTS, stream,
+                  n32_rows, H);
     }
     static const bool zero_copy = std::getenv("QWEN_AR_ZC") != nullptr;
     if ((rows <= 8 && !prefill_big) || zero_copy || decode) {
         q_ar_pull_add(state.data(), part, tp_peer->ar_host, ar_slot_bytes, bf, n, tp_rank, tp_peer->ar_flags,
-                      ar_ctr.data(), ar_ctr.data() + 2, AR_SLOTS, stream);
+                      ar_ctr.data(), ar_ctr.data() + 2, AR_SLOTS, stream, n32_rows, H);
+    } else if (pieces > 1) {
+        // pipelined: the peer's pieces are DMA'd on a copy stream while this rank still pushes its later
+        // pieces (push = outbound, pull = inbound PCIe: both directions busy); same bf16 values and sum
+        HIP_CHECK(hipStreamWaitEvent(ar_cs, ar_ev_go, 0));
+        const long pr = (rows + pieces - 1) / pieces, rb = long(H) * 2;
+        for (int p = 0; p < pieces; ++p) {
+            const long r0 = std::min<long>(rows, p * pr), r1 = std::min<long>(rows, (p + 1) * pr);
+            if (r1 <= r0) break;
+            q_ar_wait(tp_peer->ar_flags + 4 + p, ar_ctr.data(), AR_SLOTS, ar_cs);
+            HIP_CHECK(hipMemcpyAsync(reinterpret_cast<char *>(zrecv.data()) + r0 * rb,
+                                     tp_peer->ar_host + long(hslot) * ar_slot_bytes + r0 * rb, size_t((r1 - r0) * rb),
+                                     hipMemcpyHostToDevice, ar_cs));
+        }
+        HIP_CHECK(hipEventRecord(ar_ev_done, ar_cs));
+        HIP_CHECK(hipStreamWaitEvent(stream, ar_ev_done, 0));
+        q_ar_add_local(state.data(), part, zrecv.data(), bf, n, tp_rank, ar_ctr.data(), ar_ctr.data() + 2, stream);
     } else {  // prefill: DMA the peer slot (copy engines cope with the cross-socket latency far better)
         q_ar_wait(tp_peer->ar_flags, ar_ctr.data(), AR_SLOTS, stream);
         HIP_CHECK(hipMemcpyAsync(zrecv.data(), tp_peer->ar_host + long(hslot) * ar_slot_bytes, size_t(n) * (bf ? 2 : 4),
@@ -1597,12 +1645,15 @@ void QwenStage::decode_layer(LayerW &w, int B, const int *meta, int T, bool grp)
                        o_in.data(), dconv.data(), meta, bmax, B / T, T, Wq, V, c.lin_nk, nv, c.conv_k, c.eps, stream);
         run_linear(w.l_out, o_in.data(), V, B, zr);
     }
-    residual_reduce(zr, B, true);
+    // mixed pass: decode rows fp32 (bits as in a plain pass), fed prompt rows bf16 (QWEN_AR_MIXED_FP32: all fp32)
+    static const bool mixed_fp32 = std::getenv("QWEN_AR_MIXED_FP32") != nullptr;
+    const int *n32 = grp && !mixed_fp32 ? meta + 11 * bmax : nullptr;
+    residual_reduce(zr, B, true, n32);
     q_norm_quant(state.data(), B, H, w.ln_post.data(), c.eps, h_norm.data(), xq8.data(), xqs.data(), stream);
     run_linear_q(w.f_gu, B, z.data());
     q_gateup(z.data(), z.data() + F, ones_f.data(), ones_f.data(), gu.data(), B, F, 2 * F, stream);
     run_linear(w.ldown, gu.data(), F, B, zr);
-    residual_reduce(zr, B, true);
+    residual_reduce(zr, B, true, n32);
 }
 
 // MTP input: out[r] = bf16(fc([enorm(embed(tok[r])) | hnorm(h[r])])) for rows r < rows (h: bf16 [rows][H])
@@ -2068,6 +2119,9 @@ struct QwenModel::Impl {
     // several sequences' prompt pieces in one forward pass (rows <= chunk); cand: [parts][K] for the
     // parts with want (packed in order); false: out of KV pages (nothing run)
     bool prefill_multi(const std::vector<QwenModel::PrefillPart> &parts, QwenCand *cand) {
+        static const bool pf_timing = std::getenv("QWEN_PF_TIMING") != nullptr;
+        const auto ht0 = std::chrono::steady_clock::now();
+        auto hms = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count(); };
         std::vector<int> toks;
         std::vector<QwenStage::Seg> sg;
         std::vector<int> want_rows;
@@ -2079,6 +2133,7 @@ struct QwenModel::Impl {
             if (p.want) want_rows.push_back(int(toks.size()) - 1);
         }
         if (int(toks.size()) > chunk) throw std::runtime_error("prefill_multi: more rows than the chunk");
+        const double h_pages = hms();
         std::vector<int> nx;
         for (auto &p : parts) nx.push_back(p.want ? -1 : p.next);
         for (auto &s : st) {
@@ -2092,6 +2147,7 @@ struct QwenModel::Impl {
             throw;
         }
         for (auto &s : st) s->segs.clear();
+        const double h_run = hms();
         if (!want_rows.empty()) {
             for (auto &s : st) {
                 HIP_CHECK(hipSetDevice(s->device));
@@ -2102,6 +2158,9 @@ struct QwenModel::Impl {
             HIP_CHECK(hipSetDevice(s->device));
             HIP_CHECK(hipStreamSynchronize(s->stream));
         }
+        if (pf_timing)
+            std::fprintf(stderr, "prefill_multi rows %zu: pages %.1f, enqueue done %.1f, synced %.1f ms\n", toks.size(), h_pages,
+                         h_run, hms());
         for (auto &p : parts) {
             seq_len[size_t(p.slot)] += int(p.n);
             mtp_len[size_t(p.slot)] = seq_len[size_t(p.slot)] - ((p.want || p.next < 0) ? 1 : 0);
@@ -2267,6 +2326,21 @@ struct QwenModel::Impl {
             m[9 * bm + n1++] = r | (1 << 16);
         }
         for (int i = npre; i < B; ++i) put_meta(m2, bm, i, 0, dummy, 0, 0, 0, HS * dummy, 0);
+        // all-reduce: rows before the first fed row exact (fp32), the fed rows (and padding after them) bf16
+        {
+            int r32 = 0;
+            for (auto &x : q) {
+                if (x.feed) break;
+                r32 += x.n;
+            }
+            bool tail_fed = true;  // fp32 rows must be one prefix: a decode row after a fed row keeps it fp32
+            int rr = 0;
+            for (auto &x : q) {
+                if (rr >= r32 && !x.feed) tail_fed = false;
+                rr += x.n;
+            }
+            m[11 * bm] = tail_fed ? r32 : B;
+        }
         sync_meta();
         launch_all(B, QwenStage::MIXED);
         for (auto &x : q) {

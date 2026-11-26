@@ -846,7 +846,8 @@ static void test_flash_split(int rows, int pos0, std::mt19937 &rng) {
 // flash v2 (split-K over absolute key ranges, e4m3 K + V): one call == pieces of any size (crossing split
 // boundaries) == row batches forced by a small scratch, bit for bit; vs v1 and the fp32 split-K kernel
 // within bf16-P tolerance (v1's own distance to the fp32 kernel printed alongside)
-static void test_flash2(int rows, int pos0, int ksplit, std::mt19937 &rng) {
+// impl 2 flash2 bf16, 0 flash3 fp8 QK + PV, 3 flash3 fp8 QK + bf16 PV (tol: max diff / max |o| vs fp32)
+static void test_flash2(int rows, int pos0, int ksplit, std::mt19937 &rng, int impl = 2, double tol = 0.02) {
     const int nq = 12, nkv = 2, hd = 256, len = pos0 + rows;
     const int pages = (len + 63) / 64 + 1;
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -876,6 +877,7 @@ static void test_flash2(int rows, int pos0, int ksplit, std::mt19937 &rng) {
     const float sc = 1.0f / 16.0f;
     const int old = q_flash_ksplit();
     q_flash_ksplit(ksplit);
+    q_flash_impl(impl);
     const size_t big = q_flash_scratch(rows, nq, len) + 16, small = size_t(32) * nq * ((len - 1) / ksplit + 1) * 258 + 64;
     DeviceBuffer<float> sbig(big), ssmall(small), scr(q_attn_split_scratch(rows, nq, nkv, hd, len) + 16);
     q_flash_prefill(dq.data(), c8, dg.data(), o[0].data(), rows, pos0, nq, nkv, hd, sc, dpt.data(), sbig.data(), big, nullptr);
@@ -888,19 +890,69 @@ static void test_flash2(int rows, int pos0, int ksplit, std::mt19937 &rng) {
         r += n;
     }
     q_flash_prefill(dq.data(), c8, dg.data(), o[2].data(), rows, pos0, nq, nkv, hd, sc, dpt.data(), ssmall.data(), small, nullptr);
+    q_flash_impl(q_flash_impl_env());
     q_flash_prefill(dq.data(), c8, dg.data(), o[3].data(), rows, pos0, nq, nkv, hd, sc, dpt.data(), nullptr);  // v1
     q_attn_split(dq.data(), c8, dg.data(), o[4].data(), rows, pos0, nq, nkv, hd, sc, scr.data(), scr.size(), nullptr, dpt.data());
     HIP_CHECK(hipDeviceSynchronize());
     q_flash_ksplit(old);
     const auto a = o[0].download(), b = o[1].download(), c = o[2].download(), v1 = o[3].download(), ref = o[4].download();
     const bool same_p = !std::memcmp(a.data(), b.data(), a.size() * 2), same_b = !std::memcmp(a.data(), c.data(), a.size() * 2);
-    CHECK(same_p, "flash2 rows %d pos0 %d split %d: pieces differ from one call", rows, pos0, ksplit);
-    CHECK(same_b, "flash2 rows %d pos0 %d split %d: row batches differ from one call", rows, pos0, ksplit);
+    CHECK(same_p, "flash impl %d rows %d pos0 %d split %d: pieces differ from one call", impl, rows, pos0, ksplit);
+    CHECK(same_b, "flash impl %d rows %d pos0 %d split %d: row batches differ from one call", impl, rows, pos0, ksplit);
     double mm = 0;
     const double d2 = max_abs_diff(ref, a, &mm), d1 = max_abs_diff(ref, v1), d21 = max_abs_diff(v1, a);
-    CHECK(d2 < 0.02 * mm + 1e-3, "flash2 vs fp32 split-K rows %d pos0 %d: %.4g (max |o| %.3g)", rows, pos0, d2, mm);
-    std::printf("flash2 rows %d pos0 %d split %d: pieces %s, batches %s; vs fp32 split-K %.3g (v1 %.3g), vs v1 %.3g (max |o| %.3g)\n",
-                rows, pos0, ksplit, same_p ? "bit-identical" : "DIFFER", same_b ? "bit-identical" : "DIFFER", d2, d1, d21, mm);
+    double se = 0, sr = 0;  // relative rms error vs the fp32 kernel
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double x = bf2f(a[i]), y = bf2f(ref[i]);
+        se += (x - y) * (x - y);
+        sr += y * y;
+    }
+    CHECK(d2 < tol * mm + 1e-3, "flash impl %d vs fp32 split-K rows %d pos0 %d: %.4g (max |o| %.3g)", impl, rows, pos0, d2, mm);
+    std::printf("flash impl %d rows %d pos0 %d split %d: pieces %s, batches %s; vs fp32 split-K max %.3g rel rms %.4f (v1 %.3g), vs v1 %.3g (max |o| %.3g)\n",
+                impl, rows, pos0, ksplit, same_p ? "bit-identical" : "DIFFER", same_b ? "bit-identical" : "DIFFER", d2,
+                std::sqrt(se / std::max(sr, 1e-30)), d1, d21, mm);
+}
+// flash3: 64-key LDS tiles == 32-key tiles, bit for bit
+static void test_flash3_kt(int rows, int pos0, std::mt19937 &rng) {
+    const int nq = 12, nkv = 2, hd = 256, len = pos0 + rows, pages = (len + 63) / 64 + 1;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> q(size_t(rows) * nq * 2 * hd), g(size_t(rows) * nq * hd);
+    for (auto &x : q) x = f2bf(nd(rng) * 0.25f);
+    for (auto &x : g) x = f2bf(nd(rng));
+    KvPair kv = make_kv(size_t(pages) * 64, nkv, hd, rng);
+    std::vector<int> pt;
+    for (int i = 0; i < pages; ++i) pt.push_back((i * 7 + 3) % pages);
+    DeviceBuffer<uint16_t> dq, dg, o[2];
+    for (auto &x : o) x.resize(size_t(rows) * nq * hd);
+    DeviceBuffer<uint8_t> dk8, dv8;
+    DeviceBuffer<float> dks, dvs;
+    DeviceBuffer<int> dpt;
+    dq.upload(q);
+    dg.upload(g);
+    dk8.upload(kv.k8);
+    dv8.upload(kv.v8);
+    dks.upload(kv.ks);
+    dvs.upload(kv.vs);
+    dpt.upload(pt);
+    QKvCache c8;
+    c8.k = dk8.data();
+    c8.ks = dks.data();
+    c8.v = dv8.data();
+    c8.vs = dvs.data();
+    const size_t big = q_flash_scratch(rows, nq, len) + 16;
+    DeviceBuffer<float> sbig(big);
+    q_flash_impl(0);
+    for (int i = 0; i < 2; ++i) {
+        q_flash_kt(i ? 64 : 32);
+        q_flash_prefill(dq.data(), c8, dg.data(), o[i].data(), rows, pos0, nq, nkv, hd, 1.0f / 16.0f, dpt.data(), sbig.data(), big, nullptr);
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    q_flash_kt(32);
+    q_flash_impl(q_flash_impl_env());
+    const auto a = o[0].download(), b = o[1].download();
+    const bool same = !std::memcmp(a.data(), b.data(), a.size() * 2);
+    CHECK(same, "flash3 kt64 rows %d pos0 %d: differs from kt32", rows, pos0);
+    std::printf("flash3 kt64 vs kt32 rows %d pos0 %d: %s\n", rows, pos0, same ? "bit-identical" : "DIFFER");
 }
 // prefix cache: pack pages (2 layers, fp8 K/V + scales) -> staging -> unpack into other pages
 static void test_kv_pack(std::mt19937 &rng) {
@@ -1008,6 +1060,26 @@ int main() {
     test_flash2(5, 20000, 8192, rng);
     test_flash2(700, 7900, 8192, rng);
     test_flash2(513, 30000, 4096, rng);
+    // flash3: fp8 QK (+ fp8 PV); random q / K give near-uniform attention, whose output (an average of
+    // random V) is small next to the e4m3 Q rounding: ~4% relative rms here (bf16 flash2 0.2%), quality
+    // is judged on model perplexity (docs/QWEN35_STATUS.md)
+    for (int impl : {0, 3}) {
+        test_flash2(200, 0, 8192, rng, impl, 0.15);
+        test_flash2(33, 0, 32, rng, impl, 0.15);
+        test_flash2(300, 4097, 256, rng, impl, 0.15);
+        test_flash2(130, 1000, 96, rng, impl, 0.15);
+        test_flash2(5, 20000, 8192, rng, impl, 0.15);
+        test_flash2(700, 7900, 8192, rng, impl, 0.15);
+        test_flash2(513, 30000, 4096, rng, impl, 0.15);
+    }
+    q_flash_kt(64);  // 64-key LDS tiles: same contract, same bits as 32-key tiles
+    test_flash2(300, 4097, 256, rng, 0, 0.15);
+    test_flash2(700, 7900, 8192, rng, 0, 0.15);
+    test_flash2(513, 30000, 4096, rng, 0, 0.15);
+    q_flash_kt(32);
+    test_flash3_kt(300, 4097, rng);
+    test_flash3_kt(77, 20000, rng);
+    test_flash3_kt(1, 0, rng);
     test_kv_pack(rng);
     std::printf(fails ? "%d FAILURES\n" : "all passed\n", fails);
     return fails ? 1 : 0;
