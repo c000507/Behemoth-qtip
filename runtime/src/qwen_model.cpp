@@ -1505,7 +1505,9 @@ void QwenStage::residual_reduce(const float *zpart, int rows, bool decode, const
     }
     // device-flag exchange through pinned host slots; prefill partials travel as bf16
     static const bool fp32_only = std::getenv("QWEN_AR_FP32") != nullptr;
-    static const bool dec_bf16 = std::getenv("QWEN_AR_DECODE_BF16") != nullptr;
+    // decode partials bf16 by default (2026-11-26: serve-ppl / greedy / MTP == plain unchanged, B16 -2..-5 % step
+    // time); QWEN_AR_DECODE_FP32=1 old fp32 decode exchange
+    static const bool dec_bf16 = std::getenv("QWEN_AR_DECODE_FP32") == nullptr;
     const bool bf = !fp32_only && (decode ? dec_bf16 : (rows > 8 || prefill_big));
     const long n = long(rows) * H;
     float *part = const_cast<float *>(zpart);

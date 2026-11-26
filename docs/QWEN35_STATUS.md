@@ -367,7 +367,7 @@ prefetched. Plain decode uses the same kernel (T = 1, WMMA over the 6 q heads of
   100k B1 plain 37.5 -> 35.5, k3 61.2 -> 45.7; 100k B4 plain 53.5 -> 46.7, k3 126.4 -> 66.5.
 - Env: `QWEN_ATTN_V1=1` old kernel; `QWEN_ATTN_SPLIT` (default 1024; 256/512 only faster at 8k B1).
   bf16 / k8v16 caches still use the old kernel.
-- Not measured yet: in-model rocprofv3 profile, `QWEN_AR_DECODE_BF16` on this build (server kept up).
+- Not measured yet: in-model rocprofv3 profile (server kept up); `QWEN_AR_DECODE_BF16`: see the FP8 attention section.
 
 ### Long-context prefill + scheduling (split-K flash prefill, time-budget scheduler, 2026-11-26)
 Live symptom (agent clients, 20-100k-token tool loops): decode 8-10 tok/s per turn, a 313-token request
@@ -484,6 +484,51 @@ path's bits; accepted).
 - Open: per-row decode-pass cost (fp32 zero-copy AR rows, 3-4 tile W8A8 still ~1.4x the 2-tile time, one KV
   read per <= 5 attention rows - an MT 4 / flash-style multi-row decode attention would read the KV once per
   piece, DeltaNet rows sequential); with those the break-even would move toward the 256-token target.
+
+### FP8 WMMA prefill attention (flash3) + pipelined prefill all-reduce (2026-11-26)
+- `flash3_kernel` (qwen_batch.hip, default; `QWEN_FLASH_BF16=1` = flash2 bf16, `QWEN_FLASH_V1=1` = v1): flash2's
+  split-K structure (absolute-position splits of 4096 keys, S^T = K Q^T, partials + combine) on
+  `v_wmma_f32_16x16x16_fp8_fp8`. Q is quantised to e4m3 in registers with one dynamic scale per (row, q head)
+  (amax / 448); the K tile goes from the e4m3 cache into LDS as is; q scale x K scale x softmax scale are
+  applied to S in fp32. PV: V^T e4m3 in LDS (4-key byte transpose with v_perm at the fill), P^T = e4m3(p x V
+  scale[key] x U), U a per-row power of two lowered whenever a value of the row would pass 448 (o scaled by
+  the same power of two: exact), so the row's largest p x vs land in (224, 448]. 32-key tiles, both 16-key
+  WMMA groups before one softmax step; lane half h owns keys 16h..16h+15, so P^T is the lane's own values and
+  one 16-byte V^T read feeds both PV WMMAs of a dim tile. fp32 accumulators / softmax state as before.
+  `QWEN_FLASH_QK8=1`: fp8 QK + bf16 PV (spills, 40-46 TF: slower than bf16, not useful); `QWEN_FLASH_KT=64`:
+  64-key LDS tiles (same bits, 5-10 % slower).
+- Invariance: a row's bits depend on its q, position, the KV and the split only (U evolves along the fixed
+  32-key walk from the split start; masked keys contribute p = 0) -> pieces / row batches bit-identical
+  (qwen_batch_tests flash impl 0 / 3, kt64 == kt32), prefix-test x4 PASS, MTP greedy == plain, batch test 16/16.
+- Micro (one layer, TP shard, `qwen_batch_bench flash`): 8k 512 rows 60 -> 86 TF, 32k 2048 63 -> 91 TF,
+  100k 512 60 -> 84 TF, 100k 2048 61 -> 96 TF (41.1 -> 26.5 ms); bf16 peak ~96 TF, fp8 ~190 TF (VALU
+  softmax / fills now a large share).
+- Model tail passes (`qwen_eval --bench-tail`, ms per pass, bf16 flash2 -> fp8): 32k + 512 rows 246 -> 228,
+  32k + 2048 937 -> 863 (826 with AR pieces), 100k + 512 370 -> 315, 100k + 2048 1387 -> 1151 (1116); cold
+  32k 12.5 -> 11.9 s.
+- Quality (fp8 vs bf16 flash2): serve-ppl wiki 16 x 496 6.4145 vs 6.4122; long_cat 24k + 8 x 1024 3.7145 vs
+  3.6949 (v1 3.7591: kernel-to-kernel spread of this sample is larger than the fp8 delta); needles 4/4
+  correct (divergence only after the answer + im_end); greedy prompts 4/5 identical (prompt1 @13, the same
+  near-tie as other kernel changes). Random-data kernel test: ~4 % relative rms vs fp32 (bf16 0.2 %) - near
+  uniform attention over random V is the worst case for e4m3 Q rounding; model metrics are the gate.
+- All-reduce: prefill exchanges of >= 1024 rows run in 4 pieces (`QWEN_AR_PIECES`): the push kernel writes
+  piece p and raises flag word 4 + p, the peer's copy stream waits per piece and DMAs it while later pieces
+  are still being pushed (outbound and inbound PCIe busy at once); same bf16 values. -3..-4 % pass time at
+  2048 rows, neutral at 512 (so off below 1024 rows). Host enqueue of a pass is 5-7 ms (`QWEN_PF_TIMING`):
+  the remaining GPU idle in tail passes is peer waits at the 128 exchanges (GPU1 runs at MAX_CLK 2693 vs
+  3436 MHz; not changed), not host launch gaps (the earlier rocprof trace's gaps were tracer overhead).
+- Mixed decode pass: the all-reduce sends the decode / verify rows in fp32 (bits unchanged) and the fed prompt
+  rows in bf16 (`meta[11 * bmax]` = fp32 row count; `QWEN_AR_MIXED_FP32=1` old behaviour). Feed bench ctx 32k
+  (ms per mixed pass, fp32 -> bf16 fed rows): B1 + 16 / 32 / 48 fed 50.7 / 67.5 / 73.6 -> 48.8 / 64.3 / 69.0;
+  B8 + 16 / 32 / 48 60.0 / 77.9 / 85.1 -> 58.8 / 75.3 / 81.4.
+- Decode all-reduce in bf16 (`QWEN_AR_DECODE_BF16`, measured on the fp8-attention build; step ms fp32 -> bf16,
+  pg19 ctx): 1k B1 k0 32.28 -> 32.27, B1 k3 41.24 -> 40.95, B16 k0 44.52 -> 43.36, B16 k3 125.4 -> 119.0;
+  32k B1 k0 32.91 -> 32.89, B16 k0 58.87 -> 57.73, B16 k3 143.4 -> 137.5. Quality: serve-ppl wiki 6.4138 vs
+  6.4145 (fp32 AR), pg19 6.8540 vs 6.8614 (bf16 flash2 + fp32 AR: 6.8547); batch test 16/16; greedy vs fp32
+  AR: prompts 0, 2, 3, 4 and needle2 identical, prompt1 @21, needles 0 / 1 / 3 after the answer + im_end;
+  MTP k3 greedy == plain 16/16 alone + batched on wiki and pg19. -> made the default in code after the last
+  deploy (`QWEN_AR_DECODE_FP32=1` = old); the running server (md5 93f0621b) still has fp32 decode exchanges
+  until the next restart with a new build.
 
 ### `/stats`: live scheduler state + rolling throughput (2026-11-26)
 `GET /stats` (or `/metrics`) returns `{"active": {...}, "throughput": {...}, "prefix_cache": {...}}` (the first two
