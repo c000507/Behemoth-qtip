@@ -308,6 +308,232 @@ __global__ __launch_bounds__(256) void w8a8_big_kernel(const uint8_t *__restrict
 }
 #undef GLOAD
 
+// ---------------------------------------------------------------- NVFP4 weights x fp8 activations (W4A8)
+// Weight = e2m1 value * e4m3 scale (per 16 columns along K) * fp32 gs (per 128 rows). e2m1 values are exact
+// e4m3 values, so the fp8 WMMA runs on the UNSCALED codes; the e4m3 scale of each 16-column window is applied
+// to the fp32 WMMA result (one WMMA = one 16-column window = one scale per feature), the activation block
+// scale (128 columns) once per K block, gs at the end. Operands: A = tokens, B = weights (D[token][feature]), so
+// the lane that loaded a feature's weights and scales also owns that feature's output column.
+// Repacked weight layout (q_w4_repack, from the checkpoint's [m][n/2] bytes, element 2i in the low nibble):
+// per row, per 128-column K block: [half h][window q][4 bytes]; byte j holds element j (low nibble) and
+// element 4+j (high nibble) of columns 16q + 8h .. +8. A lane (feature c, half h) streams 32 contiguous
+// bytes per K block; its WMMA operand for window q is the dequantised word q.
+__device__ __forceinline__ void fp4x8_to_fp8(uint32_t w, uint32_t &a0, uint32_t &a1) {
+    const uint32_t ev = w & 0x0f0f0f0fu, od = (w >> 4) & 0x0f0f0f0fu;
+    // magnitude (3 bits) -> e4m3 byte {0, .5, 1, 1.5, 2, 3, 4, 6}; sign bit 3 -> bit 7
+    a0 = __builtin_amdgcn_perm(0x4c484440u, 0x3c383000u, ev & 0x07070707u) | ((ev & 0x08080808u) << 4);
+    a1 = __builtin_amdgcn_perm(0x4c484440u, 0x3c383000u, od & 0x07070707u) | ((od & 0x08080808u) << 4);
+}
+__device__ __forceinline__ void e4m3x8_to_f32(uint2 s, float *f) {
+    f[0] = __builtin_amdgcn_cvt_f32_fp8(int(s.x), 0);
+    f[1] = __builtin_amdgcn_cvt_f32_fp8(int(s.x), 1);
+    f[2] = __builtin_amdgcn_cvt_f32_fp8(int(s.x), 2);
+    f[3] = __builtin_amdgcn_cvt_f32_fp8(int(s.x), 3);
+    f[4] = __builtin_amdgcn_cvt_f32_fp8(int(s.y), 0);
+    f[5] = __builtin_amdgcn_cvt_f32_fp8(int(s.y), 1);
+    f[6] = __builtin_amdgcn_cvt_f32_fp8(int(s.y), 2);
+    f[7] = __builtin_amdgcn_cvt_f32_fp8(int(s.y), 3);
+}
+__global__ void w4_repack_kernel(const uint8_t *__restrict__ in, uint32_t *__restrict__ out, int m, int n) {
+    const long idx = long(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int nkb = n / 128;
+    if (idx >= long(m) * nkb * 16) return;
+    const long row = idx / (nkb * 16);
+    const int rem = int(idx % (nkb * 16)), kb = rem / 16, hq = rem % 16, h = hq / 8, q = hq % 8;
+    uint32_t w = 0;
+    for (int e = 0; e < 8; ++e) {
+        const long col = long(kb) * 128 + 16 * q + 8 * h + e;
+        const uint32_t byte = in[row * (n / 2) + col / 2];
+        const uint32_t nib = (col & 1) ? (byte >> 4) : (byte & 15);
+        const int j = e & 3, hi = e >> 2;
+        w |= nib << (8 * j + 4 * hi);
+    }
+    out[idx] = w;
+}
+
+// Decode-sized: block = 8 waves = 128 features (wave: 16 features), K split over gridDim.y (partials as in
+// w8a8_small_kernel). Tokens (A operand) straight from global.
+template <int MT>
+__global__ __launch_bounds__(256) void w4a8_small_kernel(const uint8_t *__restrict__ w4, const uint8_t *__restrict__ sc,
+                                                         const float *__restrict__ gs, int m, int n,
+                                                         const uint8_t *__restrict__ x, const float *__restrict__ xs,
+                                                         int rows, float *__restrict__ y, int ldy, long split_stride,
+                                                         int kbps) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+    const int nkb = n / 128;
+    const int f0 = int(blockIdx.x) * 128 + wave * 16;
+    const int kb0 = int(blockIdx.y) * kbps, kb1 = min(nkb, kb0 + kbps);
+    const bool active = f0 < m;
+    const size_t row = size_t(active ? f0 + c : 0);
+    const uint8_t *wr = w4 + row * size_t(n / 2) + 32 * h;
+    const uint8_t *sr = sc + row * size_t(n / 16);
+    const uint8_t *xr = x + size_t(c) * n + 8 * h;
+    v8f acc[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) acc[t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    const int kl = kb1 - 1;
+    uint4 wc[2], wn[2];
+    uint2 sc_c, sc_n;
+    wc[0] = *reinterpret_cast<const uint4 *>(wr + size_t(kb0) * 64);
+    wc[1] = *reinterpret_cast<const uint4 *>(wr + size_t(kb0) * 64 + 16);
+    sc_c = *reinterpret_cast<const uint2 *>(sr + size_t(kb0) * 8);
+    {
+        const int k1 = min(kb0 + 1, kl);
+        wn[0] = *reinterpret_cast<const uint4 *>(wr + size_t(k1) * 64);
+        wn[1] = *reinterpret_cast<const uint4 *>(wr + size_t(k1) * 64 + 16);
+        sc_n = *reinterpret_cast<const uint2 *>(sr + size_t(k1) * 8);
+    }
+    for (int kb = kb0; kb < kb1; ++kb) {
+        uint4 wn2[2];
+        uint2 sc_n2;
+        {
+            const int kn = min(kb + 2, kl);
+            wn2[0] = *reinterpret_cast<const uint4 *>(wr + size_t(kn) * 64);
+            wn2[1] = *reinterpret_cast<const uint4 *>(wr + size_t(kn) * 64 + 16);
+            sc_n2 = *reinterpret_cast<const uint2 *>(sr + size_t(kn) * 8);
+        }
+        float sf[8];
+        e4m3x8_to_f32(sc_c, sf);
+        const uint32_t wd[8] = {wc[0].x, wc[0].y, wc[0].z, wc[0].w, wc[1].x, wc[1].y, wc[1].z, wc[1].w};
+        v8f bk[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) bk[t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            uint32_t b0, b1;
+            fp4x8_to_fp8(wd[q], b0, b1);
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                const uint2 a = *reinterpret_cast<const uint2 *>(xr + size_t(16 * t) * n + size_t(kb) * 128 + 16 * q);
+                const v8f d = wmma8(a.x, a.y, b0, b1, v8f{0, 0, 0, 0, 0, 0, 0, 0});
+#pragma unroll
+                for (int i = 0; i < 8; ++i) bk[t][i] = fmaf(d[i], sf[q], bk[t][i]);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < MT; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(bk[t][i], xs[size_t(16 * t + 8 * h + i) * nkb + kb], acc[t][i]);
+        wc[0] = wn[0];
+        wc[1] = wn[1];
+        sc_c = sc_n;
+        wn[0] = wn2[0];
+        wn[1] = wn2[1];
+        sc_n = sc_n2;
+    }
+    if (!active) return;
+    const float g = gs[f0 / 128];
+    float *yo = y + long(blockIdx.y) * split_stride + f0 + c;
+#pragma unroll
+    for (int t = 0; t < MT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok = 16 * t + 8 * h + i;
+            if (tok < rows) yo[size_t(tok) * ldy] = acc[t][i] * g;
+        }
+}
+
+// Prefill-sized: tile 128 features x 32*TT tokens, 8 waves as 4 (32 features) x 2 (16*TT tokens). Weights are
+// dequantised to e4m3 (unscaled) into LDS per 128-column K block, their 16-column scales kept beside them.
+template <int TT>
+__global__ __launch_bounds__(256) void w4a8_big_kernel(const uint8_t *__restrict__ w4, const uint8_t *__restrict__ sc,
+                                                       const float *__restrict__ gs, int m, int n,
+                                                       const uint8_t *__restrict__ x, const float *__restrict__ xs,
+                                                       int rows, float *__restrict__ y, int ldy) {
+    __shared__ __align__(16) uint8_t wt[128][XS_PAD], xt[32 * TT][XS_PAD];
+    __shared__ __align__(8) uint8_t ssl[128][8];
+    __shared__ float xss[32 * TT];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+    const int wf = wave & 3, wk = wave >> 2;
+    const int nkb = n / 128;
+    const int fb = int(blockIdx.y) * 128, tb = int(blockIdx.x) * 32 * TT;
+    v8f acc[2][TT];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[a][t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    uint4 rw[2], rx[TT];
+    uint2 rs = make_uint2(0, 0);
+    const int wr_ = threadIdx.x >> 1, wh = threadIdx.x & 1;  // weight staging: row, half
+#define GLOAD4(kb)                                                                                                 \
+    do {                                                                                                           \
+        const uint8_t *p_ = w4 + size_t(fb + wr_) * size_t(n / 2) + size_t(kb) * 64 + 32 * wh;                      \
+        rw[0] = *reinterpret_cast<const uint4 *>(p_);                                                              \
+        rw[1] = *reinterpret_cast<const uint4 *>(p_ + 16);                                                         \
+        if (threadIdx.x < 128) rs = *reinterpret_cast<const uint2 *>(sc + size_t(fb + threadIdx.x) * size_t(n / 16) + size_t(kb) * 8); \
+        _Pragma("unroll") for (int p = 0; p < TT; ++p) {                                                           \
+            const int i = threadIdx.x + 256 * p, r = i >> 3, qq = i & 7;                                           \
+            const int tr = min(tb + r, rows - 1);                                                                  \
+            rx[p] = *reinterpret_cast<const uint4 *>(x + size_t(tr) * n + size_t(kb) * 128 + qq * 16);             \
+        }                                                                                                          \
+    } while (0)
+    GLOAD4(0);
+    for (int kb = 0; kb < nkb; ++kb) {
+        __syncthreads();
+        {
+            const uint32_t wd[8] = {rw[0].x, rw[0].y, rw[0].z, rw[0].w, rw[1].x, rw[1].y, rw[1].z, rw[1].w};
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                uint32_t b0, b1;
+                fp4x8_to_fp8(wd[q], b0, b1);
+                *reinterpret_cast<uint2 *>(&wt[wr_][16 * q + 8 * wh]) = make_uint2(b0, b1);
+            }
+        }
+        if (threadIdx.x < 128) *reinterpret_cast<uint2 *>(&ssl[threadIdx.x][0]) = rs;
+#pragma unroll
+        for (int p = 0; p < TT; ++p) {
+            const int i = threadIdx.x + 256 * p, r = i >> 3, qq = i & 7;
+            *reinterpret_cast<uint4 *>(&xt[r][qq * 16]) = rx[p];
+        }
+        if (threadIdx.x < 32 * TT) xss[threadIdx.x] = xs[size_t(min(tb + int(threadIdx.x), rows - 1)) * nkb + kb];
+        __syncthreads();
+        if (kb + 1 < nkb) { GLOAD4(kb + 1); }
+        float sf[2][8];
+#pragma unroll
+        for (int a = 0; a < 2; ++a) e4m3x8_to_f32(*reinterpret_cast<const uint2 *>(&ssl[wf * 32 + 16 * a + c][0]), sf[a]);
+        v8f bk[2][TT];
+#pragma unroll
+        for (int a = 0; a < 2; ++a)
+#pragma unroll
+            for (int t = 0; t < TT; ++t) bk[a][t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            uint2 bw[2], ax[TT];
+#pragma unroll
+            for (int a = 0; a < 2; ++a) bw[a] = *reinterpret_cast<const uint2 *>(&wt[wf * 32 + 16 * a + c][16 * q + 8 * h]);
+#pragma unroll
+            for (int t = 0; t < TT; ++t) ax[t] = *reinterpret_cast<const uint2 *>(&xt[wk * 16 * TT + 16 * t + c][16 * q + 8 * h]);
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int t = 0; t < TT; ++t) {
+                    const v8f d = wmma8(ax[t].x, ax[t].y, bw[a].x, bw[a].y, v8f{0, 0, 0, 0, 0, 0, 0, 0});
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) bk[a][t][i] = fmaf(d[i], sf[a][q], bk[a][t][i]);
+                }
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float xv = xss[wk * 16 * TT + 16 * t + 8 * h + i];
+#pragma unroll
+                for (int a = 0; a < 2; ++a) acc[a][t][i] = fmaf(bk[a][t][i], xv, acc[a][t][i]);
+            }
+    }
+#undef GLOAD4
+    const float g = gs[fb / 128];
+#pragma unroll
+    for (int t = 0; t < TT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok = tb + wk * 16 * TT + 16 * t + 8 * h + i;
+            if (tok >= rows) continue;
+#pragma unroll
+            for (int a = 0; a < 2; ++a) y[size_t(tok) * ldy + fb + wf * 32 + 16 * a + c] = acc[a][t][i] * g;
+        }
+}
+
 // ---------------------------------------------------------------- bf16 GEMV, any row count
 // grid (row groups of 8, feature groups of 8): consecutive blocks share a weight tile (L2 reuse).
 template <int R>
@@ -453,6 +679,56 @@ void q_w8a8(const uint8_t *w, const float *ws, int m, int n, const uint8_t *x8, 
             float *y, int ldy, float *partial, hipStream_t st) {
     if (rows <= 64) q_w8a8_small(w, ws, m, n, x8, xs, rows, y, ldy, partial, st);
     else q_w8a8_big(w, ws, m, n, x8, xs, rows, y, ldy, st);
+}
+void q_w4_repack(const uint8_t *packed, uint8_t *out, int m, int n, hipStream_t st) {
+    if (n % 128) throw std::runtime_error("q_w4_repack: n % 128");
+    const long words = long(m) * (n / 128) * 16;
+    w4_repack_kernel<<<unsigned((words + 255) / 256), 256, 0, st>>>(packed, reinterpret_cast<uint32_t *>(out), m, n);
+    HIP_CHECK(hipGetLastError());
+}
+void q_w4a8_small(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
+                  int rows, float *y, int ldy, float *partial, hipStream_t st) {
+    if (m % 128 || n % 128 || rows > 64 || rows < 1) throw std::runtime_error("q_w4a8_small: shape");
+    const int nkb = n / 128, splits = q_w8a8_splits(m, n);
+    const int kbps = (nkb + splits - 1) / splits;
+    const dim3 grid(unsigned(m / 128), unsigned(splits));
+    float *out = splits > 1 ? partial : y;
+    const int ldo = splits > 1 ? m : ldy;
+    const long ss = long(rows) * m;
+    if (splits > 1 && !partial) throw std::runtime_error("q_w4a8_small: partial scratch required");
+    const int mt = (rows + 15) / 16;
+#define QW4(MT) w4a8_small_kernel<MT><<<grid, 256, 0, st>>>(w4, sc, gs, m, n, x8, xs, rows, out, ldo, ss, kbps)
+    switch (mt) {
+    case 1: QW4(1); break;
+    case 2: QW4(2); break;
+    case 3: QW4(3); break;
+    default: QW4(4); break;
+    }
+#undef QW4
+    HIP_CHECK(hipGetLastError());
+    if (splits > 1) {
+        const long n4 = long(rows) * m / 4;
+        splitk_reduce_kernel<<<unsigned((n4 + 255) / 256), 256, 0, st>>>(partial, splits, rows, m, ss, y, ldy);
+        HIP_CHECK(hipGetLastError());
+    }
+}
+void q_w4a8_big(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
+                int rows, float *y, int ldy, hipStream_t st) {
+    if (m % 128 || n % 128) throw std::runtime_error("q_w4a8_big: m, n % 128");
+    static const int tt = std::getenv("QWEN_BIG_TT4") ? std::atoi(std::getenv("QWEN_BIG_TT4")) : 2;
+    if (tt == 4) {
+        const dim3 grid(unsigned((rows + 127) / 128), unsigned(m / 128));
+        w4a8_big_kernel<4><<<grid, 256, 0, st>>>(w4, sc, gs, m, n, x8, xs, rows, y, ldy);
+    } else {
+        const dim3 grid(unsigned((rows + 63) / 64), unsigned(m / 128));
+        w4a8_big_kernel<2><<<grid, 256, 0, st>>>(w4, sc, gs, m, n, x8, xs, rows, y, ldy);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+void q_w4a8(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
+            int rows, float *y, int ldy, float *partial, hipStream_t st) {
+    if (rows <= 64) q_w4a8_small(w4, sc, gs, m, n, x8, xs, rows, y, ldy, partial, st);
+    else q_w4a8_big(w4, sc, gs, m, n, x8, xs, rows, y, ldy, st);
 }
 void q_bf16_gemv_any(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, float *y, int ldy,
                      hipStream_t st) {

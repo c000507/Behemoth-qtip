@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -109,6 +110,58 @@ static void test_gemm(int m, int n, int rows, std::mt19937 &rng) {
         auto y2 = dy2.download();
         CHECK(std::memcmp(y2.data(), y.data(), size_t(r1) * m * 4) == 0, "batch invariance rows %d vs %d", r1, rows);
     }
+}
+
+
+// NVFP4 W4A8 GEMM vs a double CPU reference from the same quantised operands
+static void test_w4a8(int m, int n, int rows, std::mt19937 &rng) {
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint8_t> pk(size_t(m) * n / 2), sc(size_t(m) * n / 16);
+    for (auto &b : pk) b = uint8_t(byte(rng));
+    for (auto &b : sc) b = uint8_t(0x20 + byte(rng) % 0x30);  // positive e4m3 scales
+    std::vector<float> gs(size_t(m / 128));
+    for (auto &g : gs) g = 1e-3f * (1 + byte(rng) % 5);
+    const int prow = std::max(rows, 64);
+    std::vector<uint16_t> x(size_t(prow) * n);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = f2bf(nd(rng) * (1 + (i % 7)));
+    DeviceBuffer<uint8_t> dpk, dw4, dsc, dq;
+    DeviceBuffer<float> dgs, dxs, dy, dp;
+    DeviceBuffer<uint16_t> dx;
+    dpk.upload(pk);
+    dsc.upload(sc);
+    dgs.upload(gs);
+    dx.upload(x);
+    dw4.resize(pk.size());
+    dq.resize(size_t(prow) * n);
+    dxs.resize(size_t(prow) * (n / 128));
+    dy.resize(size_t(rows) * m);
+    dp.resize(std::max<size_t>(1, q_w8a8_small_scratch(m, n, 64)));
+    q_w4_repack(dpk.data(), dw4.data(), m, n, nullptr);
+    q_act_quant(dx.data(), n, prow, n, dq.data(), dxs.data(), nullptr);
+    if (rows <= 64) q_w4a8_small(dw4.data(), dsc.data(), dgs.data(), m, n, dq.data(), dxs.data(), rows, dy.data(), m, dp.data(), nullptr);
+    else q_w4a8_big(dw4.data(), dsc.data(), dgs.data(), m, n, dq.data(), dxs.data(), rows, dy.data(), m, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    auto q = dq.download();
+    auto xs = dxs.download();
+    auto y = dy.download();
+    static const float lv[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    double maxrel = 0;
+    for (int r = 0; r < rows; ++r)
+        for (int j = 0; j < m; ++j) {
+            double ref = 0, mag = 0;
+            for (int k = 0; k < n; ++k) {
+                const double a = double(e4m3(q[size_t(r) * n + k])) * xs[size_t(r) * (n / 128) + k / 128];
+                const uint8_t byt = pk[size_t(j) * n / 2 + k / 2];
+                const int code = (k & 1) ? byt >> 4 : byt & 15;
+                const double b = double(code & 8 ? -1 : 1) * lv[code & 7] * e4m3(sc[size_t(j) * (n / 16) + k / 16]) * gs[size_t(j / 128)];
+                ref += a * b;
+                mag += std::fabs(a * b);
+            }
+            maxrel = std::max(maxrel, std::fabs(ref - y[size_t(r) * m + j]) / (mag + 1e-30));
+        }
+    CHECK(maxrel < 1e-5, "w4a8 m %d n %d rows %d: max err / sum|ab| %.3g", m, n, rows, maxrel);
+    std::printf("w4a8 m %d n %d rows %d: err %.3g\n", m, n, rows, maxrel);
 }
 
 // flash prefill attention vs the scalar split-K kernel (same paged bf16 cache)
@@ -1014,6 +1067,15 @@ int main() {
         return 0;
     }
     std::mt19937 rng(1234);
+    if (std::getenv("QWEN_TEST_W4A8_ONLY")) {
+        test_w4a8(128, 2048, 1, rng);
+        test_w4a8(256, 640, 37, rng);
+        test_w4a8(512, 384, 64, rng);
+        test_w4a8(256, 512, 100, rng);
+        test_w4a8(384, 768, 300, rng);
+        test_w4a8(256, 1280, 129, rng);
+        return fails ? 1 : 0;
+    }
     test_gemm(256, 512, 1, rng);
     test_gemm(384, 1024, 5, rng);
     test_gemm(128, 2048, 16, rng);
@@ -1021,6 +1083,12 @@ int main() {
     test_gemm(512, 384, 64, rng);
     test_gemm(256, 512, 100, rng);
     test_gemm(384, 768, 300, rng);
+    test_w4a8(128, 2048, 1, rng);
+    test_w4a8(256, 640, 37, rng);
+    test_w4a8(512, 384, 64, rng);
+    test_w4a8(256, 512, 100, rng);
+    test_w4a8(384, 768, 300, rng);
+    test_w4a8(256, 1280, 129, rng);
     test_flash(16, 0, rng);
     test_flash(37, 5, rng);
     test_flash(200, 300, rng);

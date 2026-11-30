@@ -191,6 +191,14 @@ struct QwenStage {
         bool fp8 = false;               // E4M3 [m][n] + 128x128 block scales (bf16 flag also set)
         DeviceBuffer<uint8_t> w8;
         DeviceBuffer<float> ws;
+        // NVFP4 (W4A8): repacked e2m1 codes [m][n/2] (q_w4_repack), e4m3 scales [m][n/16], f32 global scale per 128 rows
+        bool fp4 = false;
+        DeviceBuffer<uint8_t> w4, s4;
+        DeviceBuffer<float> g4;
+        // row-wise concatenation of linears sharing the input (output rows [off, off + part.m) of each part); `own`
+        // holds parts built at load, `view` points at them (or, in sweep mode, at the layer's own linears)
+        std::vector<Linear> own;
+        std::vector<const Linear *> view;
         int rows() const { return bf16 ? m : lin.rows; }
         int in_dim() const { return bf16 ? n : lin.in; }
     };
@@ -202,6 +210,11 @@ struct QwenStage {
         // fp8 checkpoints: input-sharing linears fused row-wise (one W8A8 GEMM): q|k|v, qkv|z, gate|up
         Linear f_qkv, f_qkvz, f_gu;
         bool fused = false;
+        // NVFP4 sweep mode (QWEN_NVFP4_SIDE): the fp4 alternates of the linears above; set_fp4 swaps a tensor's
+        // active (in the l* slot, which f_* view) and alternate versions
+        Linear lq4, lk4, lv4, lo4, lgate4, lup4, ldown4, l_in_qkv4, l_in_z4, l_out4;
+        bool sweep = false;
+        unsigned fp4_mask = 0;
         std::vector<Linear> e_gate, e_up, e_down;       // MoE routed experts
         Linear sh_gate, sh_up, sh_down;                 // MoE shared expert
         DeviceBuffer<uint16_t> w_router;                // MoE router bf16 [E][H]
@@ -322,8 +335,118 @@ struct QwenStage {
             *p = Linear{};
         }
     }
+    static void fuse_fp4(Linear &dst, std::initializer_list<Linear *> parts) {
+        size_t wb = 0, sb = 0, gb = 0;
+        dst.fp4 = true;
+        dst.m = 0;
+        dst.n = (*parts.begin())->n;
+        for (Linear *p : parts) {
+            if (!p->fp4 || p->n != dst.n || p->m % 128) throw std::runtime_error("fuse_fp4: incompatible parts");
+            wb += p->w4.size();
+            sb += p->s4.size();
+            gb += p->g4.size();
+            dst.m += p->m;
+        }
+        dst.w4.resize(wb);
+        dst.s4.resize(sb);
+        dst.g4.resize(gb);
+        size_t ow = 0, os = 0, og = 0;
+        for (Linear *p : parts) {
+            HIP_CHECK(hipMemcpy(dst.w4.data() + ow, p->w4.data(), p->w4.bytes(), hipMemcpyDeviceToDevice));
+            HIP_CHECK(hipMemcpy(dst.s4.data() + os, p->s4.data(), p->s4.bytes(), hipMemcpyDeviceToDevice));
+            HIP_CHECK(hipMemcpy(dst.g4.data() + og, p->g4.data(), p->g4.bytes(), hipMemcpyDeviceToDevice));
+            ow += p->w4.size();
+            os += p->s4.size();
+            og += p->g4.size();
+            *p = Linear{};
+        }
+    }
+    // dst = the parts as ONE input-sharing linear. All fp8 / all fp4: one fused GEMM; mixed: runs of equal
+    // kind are fused, a run per launch (dst.own / dst.view). `borrow`: sweep mode, the parts stay in place and dst
+    // only views them.
+    static void fuse_any(Linear &dst, std::vector<Linear *> parts, bool borrow) {
+        dst = Linear{};
+        dst.n = parts[0]->n;
+        for (Linear *p : parts) dst.m += p->m;
+        if (borrow) {
+            for (Linear *p : parts) dst.view.push_back(p);
+            return;
+        }
+        bool all8 = true, all4 = true;
+        for (Linear *p : parts) {
+            all8 = all8 && p->fp8;
+            all4 = all4 && p->fp4;
+        }
+        const int m = dst.m;
+        if (all8) {
+            Linear d;
+            if (parts.size() == 3) fuse_fp8(d, {parts[0], parts[1], parts[2]});
+            else fuse_fp8(d, {parts[0], parts[1]});
+            dst = std::move(d);
+            return;
+        }
+        if (all4) {
+            Linear d;
+            if (parts.size() == 3) fuse_fp4(d, {parts[0], parts[1], parts[2]});
+            else fuse_fp4(d, {parts[0], parts[1]});
+            dst = std::move(d);
+            return;
+        }
+        // mixed kinds: merge adjacent runs
+        std::vector<Linear> runs;
+        for (size_t i = 0; i < parts.size();) {
+            size_t j = i + 1;
+            while (j < parts.size() && parts[j]->fp4 == parts[i]->fp4) ++j;
+            Linear r;
+            if (j - i == 1) r = std::move(*parts[i]);
+            else if (parts[i]->fp4) {
+                if (j - i == 3) fuse_fp4(r, {parts[i], parts[i + 1], parts[i + 2]});
+                else fuse_fp4(r, {parts[i], parts[i + 1]});
+            } else {
+                if (j - i == 3) fuse_fp8(r, {parts[i], parts[i + 1], parts[i + 2]});
+                else fuse_fp8(r, {parts[i], parts[i + 1]});
+            }
+            runs.push_back(std::move(r));
+            i = j;
+        }
+        dst.own = std::move(runs);
+        for (auto &r : dst.own) dst.view.push_back(&r);
+        dst.m = m;
+    }
     void load_linear(Linear &L, const QwenCheckpoint &ck, int layer, const std::string &name, int in,
                      int out, const Slice &sl = Slice{});  // trellis, fp8 or bf16; in/out: full dims
+    // NVFP4 tensors <base>weight_packed / weight_scale / weight_global_scale (src/nvfp4.cpp layout)
+    void load_fp4(Linear &L, const QwenCheckpoint &ck, const std::string &base, int in, int out, const Slice &sl);
+    // sweep groups (kind): 0 q 1 k 2 v 3 o | 4 delta qkv 5 z 6 out | 7 gate 8 up 9 down
+    enum { KQ, KK, KV, KO, KQKV, KZ, KOUT, KGATE, KUP, KDOWN, NKIND };
+    bool sweep_mode = false;
+    // true if the layer has the tensor kind; on/off applied (stage owns the layer)
+    bool set_fp4(int layer, int kind, bool on) {
+        if (layer < l_begin || layer >= l_end) return false;
+        LayerW &w = layers[size_t(layer)];
+        if (!w.sweep) return false;
+        Linear *a = nullptr, *b = nullptr;
+        switch (kind) {
+        case KQ: if (w.full) a = &w.lq, b = &w.lq4; break;
+        case KK: if (w.full) a = &w.lk, b = &w.lk4; break;
+        case KV: if (w.full) a = &w.lv, b = &w.lv4; break;
+        case KO: if (w.full) a = &w.lo, b = &w.lo4; break;
+        case KQKV: if (!w.full) a = &w.l_in_qkv, b = &w.l_in_qkv4; break;
+        case KZ: if (!w.full) a = &w.l_in_z, b = &w.l_in_z4; break;
+        case KOUT: if (!w.full) a = &w.l_out, b = &w.l_out4; break;
+        case KGATE: a = &w.lgate, b = &w.lgate4; break;
+        case KUP: a = &w.lup, b = &w.lup4; break;
+        case KDOWN: a = &w.ldown, b = &w.ldown4; break;
+        default: break;
+        }
+        if (!a) return false;
+        const bool is_on = (w.fp4_mask >> kind) & 1u;
+        if (is_on != on) {
+            std::swap(*a, *b);
+            w.fp4_mask ^= 1u << kind;
+        }
+        return true;
+    }
     // tensor parallel: rank tp_rank of tp_size holds a head / intermediate / vocab shard of every
     // layer (cfg = local dims, gcfg = checkpoint dims); row-parallel outputs are summed over ranks
     int tp_rank = 0, tp_size = 1;
@@ -359,6 +482,18 @@ struct QwenStage {
     void run_linear(const Linear &L, const uint16_t *x, int ldx, int rows, float *out, int ldy = 0);
     // W8A8 linear on activations already quantised into xq8 / xqs (q_norm_quant)
     void run_linear_q(const Linear &L, int rows, float *y, int ldy = 0) {
+        if (!L.view.empty()) {
+            int off = 0;
+            for (const Linear *p : L.view) {
+                run_linear_q(*p, rows, y + off, ldy ? ldy : L.m);
+                off += p->m;
+            }
+            return;
+        }
+        if (L.fp4) {
+            q_w4a8(L.w4.data(), L.s4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy ? ldy : L.m, gpart.data(), stream);
+            return;
+        }
         q_w8a8(L.w8.data(), L.ws.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy ? ldy : L.m, gpart.data(), stream);
     }
     void forward_chunk(const int *tokens_h, int rows, int slot, int pos0);
@@ -745,6 +880,8 @@ void QwenStage::load_linear(Linear &L, const QwenCheckpoint &ck, int layer, cons
         L.bf16 = false;
         L.m = out;
         L.n = in;
+    } else if (ck.index.count(base + "weight_packed")) {
+        load_fp4(L, ck, base, in, out, sl);
     } else if (ck.index.count(base + "weight_scale_inv")) {
         const SafeTensorFile &f = ck.tensor(base + "weight");
         if (f.dtype(base + "weight") != "F8_E4M3")
@@ -779,11 +916,69 @@ void QwenStage::load_linear(Linear &L, const QwenCheckpoint &ck, int layer, cons
     }
 }
 
+void QwenStage::load_fp4(Linear &L, const QwenCheckpoint &ck, const std::string &base, int in, int out,
+                         const Slice &sl) {
+    const SafeTensorFile &f = ck.tensor(base + "weight_packed");
+    if (f.dtype(base + "weight_packed") != "U8") throw std::runtime_error("expected U8 weight_packed for " + base);
+    auto shp = f.shape(base + "weight_packed");
+    if (shp.size() != 2 || int(shp[0]) != out || int(shp[1]) * 2 != in) throw std::runtime_error("nvfp4 dims mismatch for " + base);
+    const SafeTensorFile &fsc = ck.tensor(base + "weight_scale");
+    auto ssh = fsc.shape(base + "weight_scale");
+    if (fsc.dtype(base + "weight_scale") != "F8_E4M3" || ssh.size() != 2 || int(ssh[0]) != out || int(ssh[1]) * 16 != in)
+        throw std::runtime_error("nvfp4 scale dims mismatch for " + base);
+    const float gs = ck.tensor(base + "weight_global_scale").floats(base + "weight_global_scale")[0];
+    L.fp4 = true;
+    L.m = sl.nrows(out);
+    L.n = sl.ncols(in);
+    if (L.m % 128 || L.n % 128) throw std::runtime_error("nvfp4 shard not a multiple of 128: " + base);
+    auto raw = f.bytes(base + "weight_packed");
+    auto rsc = fsc.bytes(base + "weight_scale");
+    auto colscale = [&](int d) {  // the slice in units of d elements per byte
+        Slice o = sl;
+        if (sl.nc >= 0) {
+            if (sl.c0 % d || sl.nc % d) throw std::runtime_error("nvfp4 column shard not aligned: " + base);
+            o.c0 = sl.c0 / d;
+            o.nc = sl.nc / d;
+        }
+        return o;
+    };
+    DeviceBuffer<uint8_t> tmp;
+    const uint8_t *pk = reinterpret_cast<const uint8_t *>(raw.data());
+    const uint8_t *sp = reinterpret_cast<const uint8_t *>(rsc.data());
+    if (sl.whole()) {
+        tmp.upload(std::span<const uint8_t>(pk, raw.size()));
+        L.s4.upload(std::span<const uint8_t>(sp, rsc.size()));
+    } else {
+        tmp.upload(slice2d(pk, out, in / 2, colscale(2)));
+        L.s4.upload(slice2d(sp, out, in / 16, colscale(16)));
+    }
+    L.w4.resize(size_t(L.m) * L.n / 2);
+    q_w4_repack(tmp.data(), L.w4.data(), L.m, L.n, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    L.g4.upload(std::vector<float>(size_t(L.m / 128), gs));
+}
+
 // y[rows][out] = x[rows][ldx] . L^T (fp32 out, contiguous rows; trellis slice-summed or dense bf16
 // GEMM).
 void QwenStage::run_linear(const Linear &L, const uint16_t *x, int ldx, int rows, float *y, int ldy_override) {
     const int ldy = ldy_override ? ldy_override : L.m;
     static const bool legacy = std::getenv("QWEN_FP8_LEGACY") != nullptr;
+    if (!L.view.empty()) {
+        int off = 0;
+        for (const Linear *p : L.view) {
+            run_linear(*p, x, ldx, rows, y + off, ldy);
+            off += p->m;
+        }
+        return;
+    }
+    if (L.fp4) {
+        q_act_quant(x, ldx, rows, L.n, xq8.data(), xqs.data(), stream);
+        if (prefill_big)
+            q_w4a8_big(L.w4.data(), L.s4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy, stream);
+        else
+            q_w4a8(L.w4.data(), L.s4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy, gpart.data(), stream);
+        return;
+    }
     if (L.fp8 && !legacy && prefill_big) {
         q_act_quant(x, ldx, rows, L.n, xq8.data(), xqs.data(), stream);
         q_w8a8_big(L.w8.data(), L.ws.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy, stream);
@@ -824,6 +1019,11 @@ void QwenStage::load(const std::filesystem::path &dir) {
     auto rows1 = [](int a, int n) { Slice s; s.rows = {{a, n}}; return s; };
     auto cols1 = [](int a, int n) { Slice s; s.c0 = a; s.nc = n; return s; };
     if (tp_size > 1 && G.num_experts > 0) throw std::runtime_error("tensor parallel: MoE not supported");
+    std::unique_ptr<QwenCheckpoint> ck4;
+    if (const char *sd = std::getenv("QWEN_NVFP4_SIDE")) {
+        ck4 = std::make_unique<QwenCheckpoint>(sd);
+        sweep_mode = true;
+    }
     layer_prefix = "model.layers.";
     if (!ck.index.count("model.layers.0.input_layernorm.weight") &&
         ck.index.count("model.language_model.layers.0.input_layernorm.weight"))
@@ -913,12 +1113,32 @@ void QwenStage::load(const std::filesystem::path &dir) {
         }
         up16(w.ln_in, "input_layernorm.weight");
         up16(w.ln_post, "post_attention_layernorm.weight");
-        if (!w.moe && w.lgate.fp8 && w.ldown.fp8 && (w.full ? (w.lq.fp8 && w.lk.fp8 && w.lv.fp8 && w.lo.fp8)
-                                                            : (w.l_in_qkv.fp8 && w.l_in_z.fp8 && w.l_out.fp8))) {
+        if (ck4 && layer_prefix == "model.language_model.layers.") {  // sweep: fp4 alternates of every linear
+            auto ld4 = [&](Linear &L4, const char *name, int in, int out, const Slice &sl) {
+                load_fp4(L4, *ck4, p + name + ".", in, out, sl);
+            };
+            if (w.full) {
+                ld4(w.lq4, "self_attn.q_proj", H, G.nq * 2 * hd, rows1(r * hq * 2 * hd, hq * 2 * hd));
+                ld4(w.lk4, "self_attn.k_proj", H, G.nkv * hd, rows1(r * hk * hd, hk * hd));
+                ld4(w.lv4, "self_attn.v_proj", H, G.nkv * hd, rows1(r * hk * hd, hk * hd));
+                ld4(w.lo4, "self_attn.o_proj", G.nq * hd, H, cols1(r * hq * hd, hq * hd));
+            } else {
+                ld4(w.l_in_qkv4, "linear_attn.in_proj_qkv", H, G.conv_dim(), s_qkv);
+                ld4(w.l_in_z4, "linear_attn.in_proj_z", H, G.value_dim(), rows1(r * nvl * vd, nvl * vd));
+                ld4(w.l_out4, "linear_attn.out_proj", G.value_dim(), H, cols1(r * nvl * vd, nvl * vd));
+            }
+            ld4(w.lgate4, "mlp.gate_proj", H, G.inter, rows1(r * Fl, Fl));
+            ld4(w.lup4, "mlp.up_proj", H, G.inter, rows1(r * Fl, Fl));
+            ld4(w.ldown4, "mlp.down_proj", G.inter, H, cols1(r * Fl, Fl));
+            w.sweep = true;
+        }
+        auto isq = [](const Linear &l) { return l.fp8 || l.fp4; };
+        if (!w.moe && isq(w.lgate) && isq(w.ldown) && (w.full ? (isq(w.lq) && isq(w.lk) && isq(w.lv) && isq(w.lo))
+                                                              : (isq(w.l_in_qkv) && isq(w.l_in_z) && isq(w.l_out)))) {
             w.fused = true;
-            if (w.full) fuse_fp8(w.f_qkv, {&w.lq, &w.lk, &w.lv});
-            else fuse_fp8(w.f_qkvz, {&w.l_in_qkv, &w.l_in_z});
-            fuse_fp8(w.f_gu, {&w.lgate, &w.lup});
+            if (w.full) fuse_any(w.f_qkv, {&w.lq, &w.lk, &w.lv}, w.sweep);
+            else fuse_any(w.f_qkvz, {&w.l_in_qkv, &w.l_in_z}, w.sweep);
+            fuse_any(w.f_gu, {&w.lgate, &w.lup}, w.sweep);
         }
     };
     for (int L = l_begin; L < l_end; ++L) load_layer(L, layers[size_t(L)], cfg.is_full(L));
@@ -1020,15 +1240,23 @@ void QwenStage::load(const std::filesystem::path &dir) {
     partial.resize(max_slices * size_t(R) * Wz);
     {
         size_t wmax = 0, nmax = 0, pmax = 0;
+        std::function<void(const Linear *)> visit = [&](const Linear *gv) {
+            if (!gv->view.empty()) {
+                for (const Linear *p : gv->view) visit(p);
+                return;
+            }
+            if (gv->fp8 || gv->fp4) {
+                if (gv->fp8) wmax = std::max(wmax, size_t(gv->m) * gv->n);
+                nmax = std::max<size_t>(nmax, size_t(gv->n));
+                pmax = std::max(pmax, q_w8a8_small_scratch(gv->m, gv->n, 64));
+            }
+        };
         for (auto &w : layers)
             for (const Linear *gv : {&w.lq, &w.lk, &w.lv, &w.lo, &w.lgate, &w.lup, &w.ldown, &w.l_in_qkv,
                                      &w.l_in_z, &w.l_out, &w.f_qkv, &w.f_qkvz, &w.f_gu, &lm8, &mtp_fc, &mtpw.f_qkv,
-                                     &mtpw.f_gu, &mtpw.lo, &mtpw.ldown})
-                if (gv->fp8) {
-                    wmax = std::max(wmax, size_t(gv->m) * gv->n);
-                    nmax = std::max<size_t>(nmax, size_t(gv->n));
-                    pmax = std::max(pmax, q_w8a8_small_scratch(gv->m, gv->n, 64));
-                }
+                                     &mtpw.f_gu, &mtpw.lo, &mtpw.ldown, &w.lq4, &w.lk4, &w.lv4, &w.lo4, &w.lgate4,
+                                     &w.lup4, &w.ldown4, &w.l_in_qkv4, &w.l_in_z4, &w.l_out4})
+                visit(gv);
         if (R > 8 && std::getenv("QWEN_FP8_LEGACY")) wtmp.resize(wmax);
         if (nmax) {
             const size_t rr = size_t(std::max(R, 64));
@@ -2118,6 +2346,31 @@ struct QwenModel::Impl {
         if (cand) merge_cands(1, cand);
         return true;
     }
+    // teacher-forced scoring prefill: like seq_prefill, then the lm_head of EVERY row (<= 16 rows per call):
+    // cb(row0, nrows, logits[nrows][vocab]) with the row's logits (the distribution of the next token)
+    bool seq_score(int slot, const int *tokens, size_t n,
+                   const std::function<void(size_t, int, const float *)> &cb) {
+        const int p0 = seq_len[size_t(slot)];
+        if (!ensure_pages(slot, p0 + int(n))) return false;
+        for (size_t i = 0; i < n; i += size_t(chunk)) {
+            const int rows = int(std::min<size_t>(size_t(chunk), n - i));
+            for (auto &s : st) s->next0 = i + size_t(rows) < n ? tokens[i + size_t(rows)] : -1;
+            run_chunk(tokens + i, rows, slot, p0 + int(i));
+            for (int r0 = 0; r0 < rows; r0 += 16) {
+                const int nr = std::min(16, rows - r0);
+                lm_head_rows(r0, nr);
+                cb(i + size_t(r0), nr, logits_all.data());
+            }
+        }
+        seq_len[size_t(slot)] = p0 + int(n);
+        mtp_len[size_t(slot)] = p0 + int(n) - 1;
+        return true;
+    }
+    bool fp4_set(int layer, int kind, bool on) {
+        bool any = false;
+        for (auto &s : st) any = s->set_fp4(layer, kind, on) || any;
+        return any;
+    }
     // several sequences' prompt pieces in one forward pass (rows <= chunk); cand: [parts][K] for the
     // parts with want (packed in order); false: out of KV pages (nothing run)
     bool prefill_multi(const std::vector<QwenModel::PrefillPart> &parts, QwenCand *cand) {
@@ -2711,6 +2964,11 @@ void QwenModel::seq_free(int slot) { impl_->seq_free(slot); }
 bool QwenModel::seq_prefill(int slot, const int *tokens, size_t n, QwenCand *cand) {
     return impl_->seq_prefill(slot, tokens, n, cand);
 }
+bool QwenModel::seq_score(int slot, const int *tokens, size_t n,
+                          const std::function<void(size_t, int, const float *)> &cb) {
+    return impl_->seq_score(slot, tokens, n, cb);
+}
+bool QwenModel::fp4_set(int layer, int kind, bool on) { return impl_->fp4_set(layer, kind, on); }
 bool QwenModel::decode_batch(const int *slots, const int *tokens, int n, QwenCand *cand) {
     return impl_->decode_batch(slots, tokens, n, cand);
 }

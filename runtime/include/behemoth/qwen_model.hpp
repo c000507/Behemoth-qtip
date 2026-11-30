@@ -90,6 +90,12 @@ class QwenModel {
     // Appends n tokens (chunked prefill). cand: topk() candidates of the last token (sorted). false:
     // not enough KV pages (nothing done).
     bool seq_prefill(int slot, const int *tokens, size_t n, QwenCand *cand);
+    // Teacher-forced scoring prefill (fresh slot): cb(row0, nrows, logits[nrows][vocab]) for the logits of EVERY row,
+    // <= 16 rows per call (row r: distribution of the token after position r). false: not enough KV pages.
+    bool seq_score(int slot, const int *tokens, size_t n, const std::function<void(size_t, int, const float *)> &cb);
+    // NVFP4 sweep mode (env QWEN_NVFP4_SIDE = sidecar dir): switch a (layer, tensor kind) between its fp8 weights and the
+    // sidecar's NVFP4 weights. kind: 0 q 1 k 2 v 3 o | 4 delta qkv 5 z 6 out | 7 gate 8 up 9 down. false: no such tensor.
+    bool fp4_set(int layer, int kind, bool on);
     // One decode step for n sequences (token i appended to slots[i]); cand [n][topk()]. false: out
     // of KV pages (nothing done).
     bool decode_batch(const int *slots, const int *tokens, int n, QwenCand *cand);

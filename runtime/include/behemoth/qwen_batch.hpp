@@ -37,6 +37,18 @@ void q_w8a8_big(const uint8_t *w, const float *ws, int m, int n, const uint8_t *
 void q_w8a8(const uint8_t *w, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int rows,
             float *y, int ldy, float *partial, hipStream_t st);
 
+// ------------------------------------------------------------------ W4A8 GEMMs (NVFP4 weights, fp8 activations)
+// y[r][j] = gs[j/128] * sum_k (q[r][k] * xs[r][k/128]) * (e2m1[j][k] * e4m3 sc[j][k/16])
+// w4: repacked codes (q_w4_repack of the checkpoint's [m][n/2] bytes), sc: e4m3 bytes [m][n/16], gs: f32 [m/128]
+// (m, n multiples of 128). Decode-sized (rows <= 64) uses the q_w8a8 split-K rule (q_w8a8_small_scratch partials).
+void q_w4_repack(const uint8_t *packed, uint8_t *out, int m, int n, hipStream_t st);
+void q_w4a8_small(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
+                  int rows, float *y, int ldy, float *partial, hipStream_t st);
+void q_w4a8_big(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
+                int rows, float *y, int ldy, hipStream_t st);
+void q_w4a8(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
+            int rows, float *y, int ldy, float *partial, hipStream_t st);
+
 // bf16 weights [m][n] GEMV for any row count (weights shared through L2 across row groups);
 // deterministic per row (same order for every batch size).
 void q_bf16_gemv_any(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, float *y, int ldy,
