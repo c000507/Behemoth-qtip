@@ -604,3 +604,10 @@ attention/mlp inputs from rank 0, o/out/down inputs per rank = block-diagonal ov
 transcripts with real tool output, code, wiki, pg19, server-generated chat; disjoint from the sweep / held-out data). `qwen_nvfp4_gptq.py`
 (CPU, torch fp32): damped Cholesky inverse, column-by-column compensation on the e2m1 grid, e4m3 block scale refit on the compensated weights
 when each 16-column group starts, tensor scale fixed (+5 %), no act-order. H-weighted weight error is 27-63 % of RTN (weight MSE up 0.74 -> 1.0 %).
+
+### NVFP4 G37 (GPTQ, layers >= 37) through the real server path (phase 2)
+Decode / prefill / memory vs FP8 (same build, qwen_eval kbench / bench-tail, TP2, fp8 KV): decode B1 1k 34.3 vs 31.0 tok/s, MTP k3 67.2 vs 60.5;
+32k ctx B1 33.6 vs 30.4, MTP 67.8 vs 56.3; B16 1k 404 vs 369 agg (plain). Prefill W4A8 tile GEMM (128x128, TT4 = 4, 130 TF vs 190-215 TF
+fp8): cold 8k 2869 vs 2982 tok/s, 32k 2664 vs 2772, tails 512/2048 @32k 2148/2405 vs 2262/2496 (-4 %). VRAM after weights 14.02 vs 16.19 GB/GPU,
+KV pool (16 slots, 200k ctx, MTP, prefix cache, fp8 KV) 705k vs 583k tokens. Pitfall: QWEN_NVFP4_SIDE (sweep mode) must be unset when serving a
+mixed checkpoint (it loads every sidecar tensor as an extra alternate: +7.7 GB/GPU, unfused views).

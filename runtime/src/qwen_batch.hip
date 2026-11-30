@@ -715,7 +715,7 @@ void q_w4a8_small(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, 
 void q_w4a8_big(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
                 int rows, float *y, int ldy, hipStream_t st) {
     if (m % 128 || n % 128) throw std::runtime_error("q_w4a8_big: m, n % 128");
-    static const int tt = std::getenv("QWEN_BIG_TT4") ? std::atoi(std::getenv("QWEN_BIG_TT4")) : 2;
+    static const int tt = std::getenv("QWEN_BIG_TT4") ? std::atoi(std::getenv("QWEN_BIG_TT4")) : 4;
     if (tt == 4) {
         const dim3 grid(unsigned((rows + 127) / 128), unsigned(m / 128));
         w4a8_big_kernel<4><<<grid, 256, 0, st>>>(w4, sc, gs, m, n, x8, xs, rows, y, ldy);

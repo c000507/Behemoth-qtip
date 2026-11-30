@@ -1376,6 +1376,11 @@ void QwenStage::load(const std::filesystem::path &dir) {
         HIP_CHECK(hipStreamSynchronize(stream));
         lm_head_w = DeviceBuffer<uint16_t>{};
     }
+    if (std::getenv("QWEN_MEMDBG")) {
+        size_t fr = 0, tot = 0;
+        (void)hipMemGetInfo(&fr, &tot);
+        std::fprintf(stderr, "mem after weights (device %d, rank %d): used %.2f GB\n", device, tp_rank, double(tot - fr) / 1e9);
+    }
     // scratch
     const int R = chunk;
     const int FS = std::max(cfg.inter, cfg.shared_inter);
@@ -2417,6 +2422,7 @@ struct QwenModel::Impl {
                 HIP_CHECK(hipMemGetInfo(&fr, &tot));
                 minfree = std::min(minfree, fr);
             }
+            if (std::getenv("QWEN_MEMDBG")) std::fprintf(stderr, "KV sizing: min free GPU memory %.2f GB, reserve %.2f GB, page %zu B\n", double(minfree) / 1e9, reserve_gb, st[0]->page_bytes());
             const size_t reserve = size_t(reserve_gb * 1e9);
             const size_t sb = st[0]->slot_bytes(), pb = st[0]->page_bytes();
             size_t need_slots = sb * size_t(n_slots + (mtp ? mtp_seqs : 0) + n_snap);

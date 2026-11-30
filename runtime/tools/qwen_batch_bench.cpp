@@ -285,7 +285,10 @@ int main(int argc, char **argv) {
     hipEvent_t e0, e1;
     HIP_CHECK(hipEventCreate(&e0));
     HIP_CHECK(hipEventCreate(&e1));
+    int nshape = std::getenv("BENCH_W4_SHAPES") ? std::atoi(std::getenv("BENCH_W4_SHAPES")) : 99;
+    const bool w4only = std::getenv("BENCH_W4_ONLY") != nullptr;
     for (const Shape &sh : shapes) {
+        if (nshape-- <= 0) break;
         const int maxr = 4096;
         DeviceBuffer<uint8_t> w(size_t(sh.m) * sh.n), xq(size_t(maxr) * sh.n);
         DeviceBuffer<float> ws(size_t(sh.m / 128) * (sh.n / 128)), xs(size_t(maxr) * (sh.n / 128)), y(size_t(maxr) * sh.m),
@@ -308,10 +311,12 @@ int main(int argc, char **argv) {
             HIP_CHECK(hipEventElapsedTime(&ms, e0, e1));
             return double(ms) / it;
         };
+        if (!w4only) {
         double g1 = timeit([&] { q_fp8_gemv(w.data(), ws.data(), sh.m, sh.n, xb.data(), sh.n, 1, y.data(), sh.m, s); }, 20);
         double g8 = timeit([&] { q_fp8_gemv(w.data(), ws.data(), sh.m, sh.n, xb.data(), sh.n, 8, y.data(), sh.m, s); }, 20);
         std::printf("%-8s %6dx%-5d gemv r1 %.3f ms (%.0f GB/s)  r8 %.3f ms | splits %d\n", sh.name, sh.m, sh.n, g1,
                     wbytes / g1 / 1e6, g8, q_w8a8_splits(sh.m, sh.n));
+        }
         if (std::getenv("BENCH_W4")) {  // NVFP4 W4A8 on the same shape (weights = 0.5625 B/element incl. scales)
             DeviceBuffer<uint8_t> w4(size_t(sh.m) * sh.n / 2), sc4(size_t(sh.m) * sh.n / 16);
             DeviceBuffer<float> g4(size_t(sh.m / 128));
@@ -329,6 +334,7 @@ int main(int argc, char **argv) {
                 std::printf("   W4 big rows %4d: %.3f ms (%.1f TFLOPS)\n", r, t, 2.0 * double(sh.m) * sh.n * r / t / 1e9);
             }
         }
+        if (!w4only) {
         for (int r : {1, 8, 16, 24, 32, 40, 48, 56, 64}) {
             double t = timeit([&] { q_w8a8_small(w.data(), ws.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, part.data(), s); }, 20);
             std::printf("   small rows %3d: %.3f ms (%.0f GB/s, %.1f TFLOPS)\n", r, t, wbytes / t / 1e6,
@@ -339,6 +345,7 @@ int main(int argc, char **argv) {
             double tq = timeit([&] { q_act_quant(xb.data(), sh.n, r, sh.n, xq.data(), xs.data(), s); }, 5);
             std::printf("   big rows %4d: %.3f ms (%.1f TFLOPS)  act quant %.3f ms\n", r, t, 2.0 * wbytes * r / t / 1e9, tq);
         }
+            }
     }
     return 0;
 }
