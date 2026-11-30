@@ -50,9 +50,9 @@ def quant_col(w, s, gs):
     return torch.where(z, torch.zeros_like(q), q), torch.where(z, torch.zeros_like(code), code)
 
 
-def gptq_nvfp4(W, H, percdamp=0.01, bs=128, margin=1.05):
+def gptq_nvfp4(W, H, percdamp=0.01, bs=128, margin=1.05, amax=None):
     M, K = W.shape
-    amax = W.abs().max().item()
+    amax = W.abs().max().item() if amax is None else amax
     gs = amax * margin / 2688.0
     W = W.clone()
     H = H.clone()
@@ -134,18 +134,34 @@ def main():
             kind = {"q_proj": "q", "k_proj": "k", "v_proj": "v", "o_proj": "o", "in_proj_qkv": "qkv", "in_proj_z": "z",
                     "out_proj": "out", "gate_proj": "gate", "up_proj": "up", "down_proj": "down"}[kind]
             sl = SLOT[kind]
-            if sl not in Hs:
-                fn = os.path.join(a.hess, f"h_L{L}_{sl}.bin")
+            def load_h(fn):
                 with open(fn, "rb") as f:
                     K, ntok = torch.frombuffer(bytearray(f.read(16)), dtype=torch.int64).tolist()
                     H = torch.frombuffer(bytearray(f.read()), dtype=torch.float32).reshape(K, K)
-                Hs[sl] = (H / max(ntok, 1), ntok, fn)
-            H, ntok, _ = Hs[sl]
+                return H / max(ntok, 1), ntok, fn
+            if sl not in Hs:
+                # slots 0 / 2: one full Hessian (rank 0); slots 1 / 3: one per TP rank (block-diagonal over the K shards)
+                fns = [os.path.join(a.hess, f"h_L{L}_{sl}_r{r}.bin") for r in ((0,) if sl in (0, 2) else (0, 1))]
+                Hs[sl] = [load_h(fn) for fn in fns]
+            hl = Hs[sl]
             W = Q.load_dequant(ck, base)
-            assert W.shape[1] == H.shape[0], (base, W.shape, H.shape)
-            packed, sc, gs, Qd = gptq_nvfp4(W, H, a.percdamp)
+            ntok = hl[0][1]
+            Ksh = sum(h[0].shape[0] for h in hl)
+            assert W.shape[1] == Ksh, (base, W.shape, Ksh)
+            gs = None
+            packs, scs, qds = [], [], []
+            Wfull = W
+            amax = W.abs().max().item()
+            col = 0
+            for h in hl:
+                Kr = h[0].shape[0]
+                p_, s_, g_, q_ = gptq_nvfp4(W[:, col:col + Kr], h[0], a.percdamp, amax=amax)
+                packs.append(p_); scs.append(s_); qds.append(q_); gs = g_
+                col += Kr
+            packed = torch.cat(packs, 1); sc = torch.cat(scs, 1); Qd = torch.cat(qds, 1)
             _, _, _, Qr = Q.nvfp4_quantize(W, "mse")
-            lg, lr = h_loss(W, Qd, H), h_loss(W, Qr, H)
+            lg = sum(h_loss(W[:, c0:c0 + h[0].shape[0]], Qd[:, c0:c0 + h[0].shape[0]], h[0]) for h, c0 in zip(hl, [0] + [x[0].shape[0] for x in hl][:-1]))
+            lr = sum(h_loss(W[:, c0:c0 + h[0].shape[0]], Qr[:, c0:c0 + h[0].shape[0]], h[0]) for h, c0 in zip(hl, [0] + [x[0].shape[0] for x in hl][:-1]))
             stats[base] = dict(m=W.shape[0], n=W.shape[1], gptq_hloss=lg, rtn_hloss=lr, ratio=lg / max(lr, 1e-30),
                                rel_mse=((W - Qd) ** 2).sum().item() / (W ** 2).sum().item(), tokens=ntok)
             out[base + ".weight_packed"] = packed
@@ -158,8 +174,9 @@ def main():
         save_file(out, fp)
         json.dump(stats, open(os.path.join(a.dst, f"gptq_stats_{L}.json"), "w"))
         if not a.keep_h:
-            for sl, (_, _, fn) in Hs.items():
-                os.remove(fn)  # only the Hessian files this script read
+            for sl, lst in Hs.items():
+                for _, _, fn in lst:
+                    os.remove(fn)  # only the Hessian files this script read
         print(f"layer {L} done {time.time() - t0:.0f}s", flush=True)
 
 

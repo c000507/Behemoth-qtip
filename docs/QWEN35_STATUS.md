@@ -597,3 +597,10 @@ reference's top-512 + one lumped tail bin, top-1 agreement, ppl, per-window / pe
 scaling one tensor's outputs by 1.001, gives mean KLD ~0.0043 (L10) .. 0.0014 (L55) -> single-tensor NVFP4 sensitivities
 (0.0045 .. 0.0008, identical for a 5 M-param k_proj and an 89 M-param gate_proj) are this floor, not weight error; ranking
 tensors from one-at-a-time deltas is not possible. Sensitivity was therefore measured on cumulative paths (see NOTES).
+
+### NVFP4 GPTQ (phase 1b)
+`qwen_nvfp4_sweep --hess DIR --hess-layers a-b` captures H = sum x x^T (bf16 inputs of every linear group, hipBLASLt bf16 -> fp32, TP2:
+attention/mlp inputs from rank 0, o/out/down inputs per rank = block-diagonal over the K shards) over 62 x 2048-token windows (45 % tool-call
+transcripts with real tool output, code, wiki, pg19, server-generated chat; disjoint from the sweep / held-out data). `qwen_nvfp4_gptq.py`
+(CPU, torch fp32): damped Cholesky inverse, column-by-column compensation on the e2m1 grid, e4m3 block scale refit on the compensated weights
+when each 16-column group starts, tensor scale fixed (+5 %), no act-order. H-weighted weight error is 27-63 % of RTN (weight MSE up 0.74 -> 1.0 %).

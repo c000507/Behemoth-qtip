@@ -436,12 +436,17 @@ struct QwenStage {
         for (int l = std::max(l0, l_begin); l < std::min(l1, l_end); ++l) {
             LayerW &w = layers[size_t(l)];
             if (!w.fused) continue;
-            hcap->key[w.full ? &w.f_qkv : &w.f_qkvz] = {l, 0};
+            // TP: slots 0 / 2 (replicated inputs) from rank 0 only; slots 1 / 3 (K-sharded inputs) per rank = the block-diagonal
+            // (per-shard) Hessian, cross-shard terms are not captured
+            if (tp_rank == 0) {
+                hcap->key[w.full ? &w.f_qkv : &w.f_qkvz] = {l, 0};
+                hcap->key[&w.f_gu] = {l, 2};
+            }
             hcap->key[w.full ? &w.lo : &w.l_out] = {l, 1};
-            hcap->key[&w.f_gu] = {l, 2};
             hcap->key[&w.ldown] = {l, 3};
             const size_t Ks[4] = {size_t(cfg.hidden), size_t(w.full ? cfg.nq * cfg.hd : cfg.value_dim()), size_t(cfg.hidden), size_t(cfg.inter)};
             for (int s = 0; s < 4; ++s) {
+                if (tp_rank != 0 && (s == 0 || s == 2)) continue;
                 auto &b = hcap->H[{l, s}];
                 b.resize(Ks[s] * Ks[s]);
                 HIP_CHECK(hipMemset(b.data(), 0, b.bytes()));
@@ -463,7 +468,7 @@ struct QwenStage {
             std::vector<float> h(n2);
             HIP_CHECK(hipMemcpy(h.data(), kv.second.data(), n2 * 4, hipMemcpyDeviceToHost));
             const int64_t hdr[2] = {int64_t(std::llround(std::sqrt(double(n2)))), int64_t(hcap->tokens[kv.first])};
-            std::ofstream f(dir + "/h_L" + std::to_string(kv.first.first) + "_" + std::to_string(kv.first.second) + ".bin", std::ios::binary);
+            std::ofstream f(dir + "/h_L" + std::to_string(kv.first.first) + "_" + std::to_string(kv.first.second) + "_r" + std::to_string(tp_rank) + ".bin", std::ios::binary);
             f.write(reinterpret_cast<const char *>(hdr), sizeof hdr);
             f.write(reinterpret_cast<const char *>(h.data()), std::streamsize(n2 * 4));
         }
