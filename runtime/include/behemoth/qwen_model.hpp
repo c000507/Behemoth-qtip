@@ -96,6 +96,10 @@ class QwenModel {
     // NVFP4 sweep mode (env QWEN_NVFP4_SIDE = sidecar dir): switch a (layer, tensor kind) between its fp8 weights and the
     // sidecar's NVFP4 weights. kind: 0 q 1 k 2 v 3 o | 4 delta qkv 5 z 6 out | 7 gate 8 up 9 down. false: no such tensor.
     bool fp4_set(int layer, int kind, bool on);
+    // GPTQ calibration (non-TP): accumulate H = X^T X of the bf16 inputs of every linear group of layers [l0, l1) over the
+    // prefill passes run until hess_dump(dir), which writes dir/h_L<layer>_<slot>.bin (int64 K, int64 tokens, fp32 [K][K]) and frees them.
+    void hess_begin(int l0, int l1);
+    void hess_dump(const std::string &dir);
     // One decode step for n sequences (token i appended to slots[i]); cand [n][topk()]. false: out
     // of KV pages (nothing done).
     bool decode_batch(const int *slots, const int *tokens, int n, QwenCand *cand);

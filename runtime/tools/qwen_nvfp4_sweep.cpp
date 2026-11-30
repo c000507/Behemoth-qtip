@@ -91,7 +91,8 @@ int main(int argc, char **argv) {
     bool tp = false, write_ref = false, single = false;
     int chunk = 2048, skip = 8, K = TOPK;
     double max_seconds = 1e18;
-    std::string only_kinds, only_layers, dump_name, dump_file, cur_cfg;
+    std::string only_kinds, only_layers, dump_name, dump_file, cur_cfg, hess_dir, hess_layers;
+    int hess_pass = 6, hess_max_windows = 1 << 30;
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> std::string { return argv[++i]; };
         if (!std::strcmp(argv[i], "--model")) model = next();
@@ -107,6 +108,10 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--skip")) skip = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--chunk")) chunk = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--dump")) { dump_name = next(); dump_file = next(); }
+        else if (!std::strcmp(argv[i], "--hess")) hess_dir = next();
+        else if (!std::strcmp(argv[i], "--hess-layers")) hess_layers = next();
+        else if (!std::strcmp(argv[i], "--hess-pass")) hess_pass = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--hess-windows")) hess_max_windows = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--kinds")) only_kinds = next();    // comma list of kind names
         else if (!std::strcmp(argv[i], "--layers")) only_layers = next();  // a-b
         else { std::fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
@@ -149,6 +154,26 @@ int main(int argc, char **argv) {
         std::printf("loaded in %.1f s, vocab %d, %zu windows\n", now() - t_start, V, wins.size());
         std::fflush(stdout);
 
+        if (!hess_dir.empty()) {  // GPTQ calibration: Hessians of the bf16 linear inputs, a few layers per pass over the windows
+            int a = 0, b = NL - 1;
+            std::sscanf(hess_layers.c_str(), "%d-%d", &a, &b);
+            const int nwin = std::min<int>(int(wins.size()), hess_max_windows);
+            for (int l0 = a; l0 <= b; l0 += hess_pass) {
+                const int l1 = std::min(b + 1, l0 + hess_pass);
+                const double t0 = now();
+                m.hess_begin(l0, l1);
+                size_t ntok = 0;
+                for (int w = 0; w < nwin; ++w) {
+                    m.seq_start(0);
+                    if (!m.seq_prefill(0, wins[size_t(w)].toks.data(), wins[size_t(w)].toks.size(), nullptr)) throw std::runtime_error("out of pages");
+                    ntok += wins[size_t(w)].toks.size();
+                }
+                m.hess_dump(hess_dir);
+                std::printf("hessians layers %d-%d: %zu tokens, %.1f s\n", l0, l1 - 1, ntok, now() - t0);
+                std::fflush(stdout);
+            }
+            return 0;
+        }
         // reference: per window rows [skip, len-1): lse, nll, top-K ids + logits
         std::vector<std::vector<RefRow>> ref(wins.size());
         std::vector<std::vector<int>> ref_id(wins.size());

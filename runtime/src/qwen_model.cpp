@@ -28,6 +28,7 @@
 #include "behemoth/qtip_gpu.hpp"
 #include "behemoth/qwen_kernels.hpp"
 #include "behemoth/qwen_batch.hpp"
+#include "behemoth/qwen_hess.hpp"
 
 namespace behemoth {
 // Minimal safetensors-directory reader for the qwen path (behemoth::Checkpoint validates the
@@ -421,6 +422,53 @@ struct QwenStage {
     // sweep groups (kind): 0 q 1 k 2 v 3 o | 4 delta qkv 5 z 6 out | 7 gate 8 up 9 down
     enum { KQ, KK, KV, KO, KQKV, KZ, KOUT, KGATE, KUP, KDOWN, NKIND };
     bool sweep_mode = false;
+    // ---- GPTQ calibration: H = sum x x^T of the bf16 inputs of every linear group of the chosen layers
+    // slots per layer: 0 attention-block input (q|k|v or qkv|z), 1 o_proj / out_proj input, 2 mlp input (gate|up), 3 down input
+    struct HessCap {
+        std::map<const Linear *, std::pair<int, int>> key;  // linear -> (layer, slot)
+        std::map<std::pair<int, int>, DeviceBuffer<float>> H;
+        std::map<std::pair<int, int>, long> tokens;
+        HessGemm gemm;
+    };
+    std::unique_ptr<HessCap> hcap;
+    void hess_begin(int l0, int l1) {
+        hcap = std::make_unique<HessCap>();
+        for (int l = std::max(l0, l_begin); l < std::min(l1, l_end); ++l) {
+            LayerW &w = layers[size_t(l)];
+            if (!w.fused) continue;
+            hcap->key[w.full ? &w.f_qkv : &w.f_qkvz] = {l, 0};
+            hcap->key[w.full ? &w.lo : &w.l_out] = {l, 1};
+            hcap->key[&w.f_gu] = {l, 2};
+            hcap->key[&w.ldown] = {l, 3};
+            const size_t Ks[4] = {size_t(cfg.hidden), size_t(w.full ? cfg.nq * cfg.hd : cfg.value_dim()), size_t(cfg.hidden), size_t(cfg.inter)};
+            for (int s = 0; s < 4; ++s) {
+                auto &b = hcap->H[{l, s}];
+                b.resize(Ks[s] * Ks[s]);
+                HIP_CHECK(hipMemset(b.data(), 0, b.bytes()));
+                hcap->tokens[{l, s}] = 0;
+            }
+        }
+    }
+    void hess_hit(const Linear &L, const uint16_t *x, int ldx, int rows) {
+        auto it = hcap->key.find(&L);
+        if (it == hcap->key.end()) return;
+        hcap->gemm.acc(x, ldx, rows, L.n, hcap->H[it->second].data(), stream);
+        hcap->tokens[it->second] += rows;
+    }
+    void hess_dump(const std::string &dir) {
+        if (!hcap) return;
+        HIP_CHECK(hipStreamSynchronize(stream));
+        for (auto &kv : hcap->H) {
+            const size_t n2 = kv.second.size();
+            std::vector<float> h(n2);
+            HIP_CHECK(hipMemcpy(h.data(), kv.second.data(), n2 * 4, hipMemcpyDeviceToHost));
+            const int64_t hdr[2] = {int64_t(std::llround(std::sqrt(double(n2)))), int64_t(hcap->tokens[kv.first])};
+            std::ofstream f(dir + "/h_L" + std::to_string(kv.first.first) + "_" + std::to_string(kv.first.second) + ".bin", std::ios::binary);
+            f.write(reinterpret_cast<const char *>(hdr), sizeof hdr);
+            f.write(reinterpret_cast<const char *>(h.data()), std::streamsize(n2 * 4));
+        }
+        hcap.reset();
+    }
     // true if the layer has the tensor kind; on/off applied (stage owns the layer)
     bool set_fp4(int layer, int kind, bool on) {
         if (layer < l_begin || layer >= l_end) return false;
@@ -1076,6 +1124,7 @@ void QwenStage::load_fp4(Linear &L, const QwenCheckpoint &ck, const std::string 
 void QwenStage::run_linear(const Linear &L, const uint16_t *x, int ldx, int rows, float *y, int ldy_override) {
     const int ldy = ldy_override ? ldy_override : L.m;
     static const bool legacy = std::getenv("QWEN_FP8_LEGACY") != nullptr;
+    if (hcap) hess_hit(L, x, ldx, rows);
     if (!L.view.empty()) {
         int off = 0;
         for (const Linear *p : L.view) {
@@ -2499,6 +2548,18 @@ struct QwenModel::Impl {
         mtp_len[size_t(slot)] = p0 + int(n) - 1;
         return true;
     }
+    void hess_begin(int l0, int l1) {
+        for (auto &s : st) {
+            HIP_CHECK(hipSetDevice(s->device));
+            s->hess_begin(l0, l1);
+        }
+    }
+    void hess_dump(const std::string &dir) {
+        for (auto &s : st) {
+            HIP_CHECK(hipSetDevice(s->device));
+            s->hess_dump(dir);
+        }
+    }
     bool fp4_set(int layer, int kind, bool on) {
         bool any = false;
         for (auto &s : st) any = s->set_fp4(layer, kind, on) || any;
@@ -3102,6 +3163,8 @@ bool QwenModel::seq_score(int slot, const int *tokens, size_t n,
     return impl_->seq_score(slot, tokens, n, cb);
 }
 bool QwenModel::fp4_set(int layer, int kind, bool on) { return impl_->fp4_set(layer, kind, on); }
+void QwenModel::hess_begin(int l0, int l1) { impl_->hess_begin(l0, l1); }
+void QwenModel::hess_dump(const std::string &dir) { impl_->hess_dump(dir); }
 bool QwenModel::decode_batch(const int *slots, const int *tokens, int n, QwenCand *cand) {
     return impl_->decode_batch(slots, tokens, n, cand);
 }
