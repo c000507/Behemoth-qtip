@@ -51,9 +51,14 @@ static std::vector<int> load_tokens(const std::string &path, long start, long le
 
 struct Metrics {
     std::vector<float> kld;
+    double bk[7] = {0, 0, 0, 0, 0, 0, 0};  // kld sums by position bucket <32 <128 <512 <1024 <2048 <4096 >=4096
+    long bn[7] = {0, 0, 0, 0, 0, 0, 0};
     long rows = 0, top1 = 0;
     double nll = 0, nll_ref = 0, tail = 0;
-    void add(double k, bool t1, double n, double nr, double tl) {
+    void add(double k, bool t1, double n, double nr, double tl, long pos) {
+        const int b = pos < 32 ? 0 : pos < 128 ? 1 : pos < 512 ? 2 : pos < 1024 ? 3 : pos < 2048 ? 4 : pos < 4096 ? 5 : 6;
+        bk[b] += k;
+        ++bn[b];
         kld.push_back(float(k));
         ++rows;
         top1 += t1;
@@ -76,6 +81,7 @@ struct Metrics {
         j["ppl"] = std::exp(nll / std::max<long>(1, rows));
         j["ppl_ref"] = std::exp(nll_ref / std::max<long>(1, rows));
         j["tail"] = tail / std::max<long>(1, rows);
+        for (int b = 0; b < 7; ++b) j["kld_pos"][b] = bn[b] ? bk[b] / double(bn[b]) : 0.0;
         return j;
     }
 };
@@ -85,7 +91,7 @@ int main(int argc, char **argv) {
     bool tp = false, write_ref = false, single = false;
     int chunk = 2048, skip = 8, K = TOPK;
     double max_seconds = 1e18;
-    std::string only_kinds, only_layers;
+    std::string only_kinds, only_layers, dump_name, dump_file, cur_cfg;
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> std::string { return argv[++i]; };
         if (!std::strcmp(argv[i], "--model")) model = next();
@@ -100,6 +106,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--max-seconds")) max_seconds = std::atof(next().c_str());
         else if (!std::strcmp(argv[i], "--skip")) skip = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--chunk")) chunk = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--dump")) { dump_name = next(); dump_file = next(); }
         else if (!std::strcmp(argv[i], "--kinds")) only_kinds = next();    // comma list of kind names
         else if (!std::strcmp(argv[i], "--layers")) only_layers = next();  // a-b
         else { std::fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
@@ -179,6 +186,7 @@ int main(int argc, char **argv) {
                 const auto &tk = wins[w].toks;
                 m.seq_start(0);
                 Metrics &ms = mt[wins[w].split];
+                Metrics &mn = mt["n:" + wins[w].name + "@" + std::to_string(w)];
                 const long nr = nrows_of(w);
                 std::vector<double> rk(size_t(nr), 0.0), rn(size_t(nr), 0.0), rt(size_t(nr), 0.0);
                 std::vector<char> r1(size_t(nr), 0);
@@ -215,14 +223,18 @@ int main(int argc, char **argv) {
                                 return;
                             }
                             const double lr = ref[w][size_t(ri)].lse;
-                            double kl = 0, pm = 0;
+                            double kl = 0, pm = 0, qm = 0;
                             for (int k = 0; k < K; ++k) {
                                 const double lp = double(ref_lg[w][size_t(ri) * K + k]) - lr;
                                 const double lq = double(l[ref_id[w][size_t(ri) * K + k]]) - lse;
                                 const double p = std::exp(lp);
                                 kl += p * (lp - lq);
                                 pm += p;
+                                qm += std::exp(lq);
                             }
+                            // the rest of the vocabulary as one lumped bin: a lower bound of the exact KL, tight when the
+                            // tail follows the same shape (the top-K terms alone ignore the tail mass entirely)
+                            if (pm < 1.0 - 1e-12 && qm < 1.0 - 1e-12) kl += (1.0 - pm) * std::log((1.0 - pm) / (1.0 - qm));
                             rk[size_t(ri)] = kl;
                             rn[size_t(ri)] = nll;
                             rt[size_t(ri)] = 1.0 - pm;
@@ -232,10 +244,17 @@ int main(int argc, char **argv) {
                     for (auto &t : th) t.join();
                 };
                 if (!m.seq_score(0, tk.data(), tk.size(), cb)) throw std::runtime_error("seq_score: out of pages");
+                if (!dump_name.empty() && wins[w].name == dump_name && !write_ref && !cur_cfg.empty()) {
+                    std::ofstream df(dump_file, std::ios::app);
+                    for (long i = 0; i < nr; ++i)
+                        df << cur_cfg << ' ' << i + skip << ' ' << tk[size_t(i + skip + 1)] << ' ' << rk[size_t(i)] << ' '
+                           << int(r1[size_t(i)]) << ' ' << rn[size_t(i)] << ' ' << ref[w][size_t(i)].nll << "\n";
+                }
                 for (long i = 0; i < nr; ++i) {
                     const double nr_ = ref[w][size_t(i)].nll;
-                    ms.add(rk[size_t(i)], r1[size_t(i)], rn[size_t(i)], nr_, rt[size_t(i)]);
-                    mt["all"].add(rk[size_t(i)], r1[size_t(i)], rn[size_t(i)], nr_, rt[size_t(i)]);
+                    ms.add(rk[size_t(i)], r1[size_t(i)], rn[size_t(i)], nr_, rt[size_t(i)], i + skip);
+                    mn.add(rk[size_t(i)], r1[size_t(i)], rn[size_t(i)], nr_, rt[size_t(i)], i + skip);
+                    mt["all"].add(rk[size_t(i)], r1[size_t(i)], rn[size_t(i)], nr_, rt[size_t(i)], i + skip);
                 }
             }
         };
@@ -265,9 +284,18 @@ int main(int argc, char **argv) {
             j["secs"] = secs;
             for (auto &kv : mt) j["sets"][kv.first] = kv.second.summary();
             const json &a = j["sets"]["all"];
+            std::string per;
+            for (auto &kv : mt)
+                if (kv.first.rfind("n:", 0) == 0) {
+                    char b[96];
+                    std::snprintf(b, sizeof b, " %s %.4f", kv.first.c_str() + 2, kv.second.summary()["kld"].get<double>());
+                    per += b;
+                }
+            std::printf("    per window:%s\n", per.c_str());
             std::printf("%-28s kld %.6f p99 %.5f max %.4f top1 %.4f ppl %.4f (ref %.4f) tail %.1e  %.1fs\n", name.c_str(),
                         a["kld"].get<double>(), a["kld_p99"].get<double>(), a["kld_max"].get<double>(), a["top1"].get<double>(),
                         a["ppl"].get<double>(), a["ppl_ref"].get<double>(), a["tail"].get<double>(), secs);
+            std::printf("    kld by position <32 %.4f <128 %.4f <512 %.4f <1k %.4f <2k %.4f <4k %.4f >=4k %.4f\n", a["kld_pos"][0].get<double>(), a["kld_pos"][1].get<double>(), a["kld_pos"][2].get<double>(), a["kld_pos"][3].get<double>(), a["kld_pos"][4].get<double>(), a["kld_pos"][5].get<double>(), a["kld_pos"][6].get<double>());
             std::fflush(stdout);
             if (!out_file.empty()) {
                 std::ofstream o(out_file, std::ios::app);
@@ -365,6 +393,7 @@ int main(int argc, char **argv) {
                 }
                 std::vector<std::string> gl = c["groups"].get<std::vector<std::string>>();
                 apply(gl);
+                cur_cfg = name;
                 std::map<std::string, Metrics> mt;
                 const double t0 = now();
                 run_config(mt);

@@ -570,3 +570,30 @@ read with the existing stats message between steps (no GPU work, no extra locks)
 - runtime: qwen kernels + model + eval tool (see `git log qwen35`)
 - `6337a50` MoE: per-expert Hessians, quantize path, runtime MoE + bf16 fallback, tiny-MoE
   generator, HF-validated CPU MoE reference, trainer guard, 122B FP8 block-scale reading + plan
+
+
+## NVFP4 mixed quantisation of the 27B (phase 1: format, sweep, chosen config)
+
+Source: the FP8 checkpoint only (no bf16 original on the box): NVFP4 here is "NVFP4 of the dequantised FP8 weights"
+(`w8 * 128x128 block scale` in fp32 -> e2m1 / e4m3 per 16 / fp32 per tensor). `runtime/tools/qwen_nvfp4_quant.py`.
+
+**Format** (same tensors as `src/nvfp4.cpp`): `<base>.weight_packed` U8 [m][n/2] (element 2i in the low nibble, code =
+sign<<3 | index into {0,.5,1,1.5,2,3,4,6}), `<base>.weight_scale` F8_E4M3 [m][n/16], `<base>.weight_global_scale` F32 scalar
+(`w ~= level * scale * global`, global = amax / (448 * 6)). Block scale = MSE search over the e4m3 neighbours of amax/6 (rel
+weight MSE 0.74 % vs 0.90 % plain RTN, 0.75 % "4/6"); no clipping (max scale 448), scale rounding costs 1.5 % of the MSE.
+
+**Runtime**: `Linear.fp4` (+ `view` of row-concatenated parts: mixed fp8 / fp4 fused q|k|v, qkv|z, gate|up run one launch per
+run of equal kind), `q_w4_repack`, `q_w4a8_small` (decode, split-K like the fp8 kernel) / `q_w4a8_big` (prefill tile GEMM). The
+e2m1 codes are exact e4m3 values, so the fp8 WMMA (16x16x16, A = tokens, B = weights) runs on the unscaled codes; the e4m3 block
+scale (one per WMMA = 16 columns, per output feature = the lane's own column) is applied to the fp32 WMMA result, the 128-column
+activation scale once per K block, the global scale at the end. No fp32 tensor math. Tests: `qwen_batch_tests` (w4a8 vs double
+reference, 4e-8) and an in-model self-test (`QWEN_NVFP4_SELFTEST=<substr>`, real tensors, TP shards, small and big kernel).
+
+**Sweep tool** `qwen_nvfp4_sweep` (env `QWEN_NVFP4_SIDE=<sidecar dir>` loads every linear's NVFP4 version next to the FP8
+one; `fp4_set(layer, kind, on)` swaps them): teacher-forced prefill scoring of fixed windows, KLD(FP8 || cfg) over the
+reference's top-512 + one lumped tail bin, top-1 agreement, ppl, per-window / per-position breakdown (`--dump`).
+
+**Measurement floor**: the reference is the W8A8 model, whose dynamic fp8 activation rounding is chaotic: ANY change, even
+scaling one tensor's outputs by 1.001, gives mean KLD ~0.0043 (L10) .. 0.0014 (L55) -> single-tensor NVFP4 sensitivities
+(0.0045 .. 0.0008, identical for a 5 M-param k_proj and an 89 M-param gate_proj) are this floor, not weight error; ranking
+tensors from one-at-a-time deltas is not possible. Sensitivity was therefore measured on cumulative paths (see NOTES).

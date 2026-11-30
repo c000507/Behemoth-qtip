@@ -168,6 +168,70 @@ def cmd_index(a):
     print(len(wm), "tensors indexed")
 
 
+KIND_NAME = {"q": "self_attn.q_proj", "k": "self_attn.k_proj", "v": "self_attn.v_proj", "o": "self_attn.o_proj",
+             "qkv": "linear_attn.in_proj_qkv", "z": "linear_attn.in_proj_z", "out": "linear_attn.out_proj",
+             "gate": "mlp.gate_proj", "up": "mlp.up_proj", "down": "mlp.down_proj"}
+
+
+def cmd_merge(a):
+    """new checkpoint = the FP8 checkpoint with the plan's groups replaced by the sidecar's NVFP4 tensors.
+    Unchanged files are hard links (the source is never written)."""
+    plan = json.load(open(a.plan))
+    groups = plan["groups"] if isinstance(plan, dict) else plan
+    rep = {}
+    for g in groups:
+        L, k = g[1:].split(".")
+        rep[f"model.language_model.layers.{L}.{KIND_NAME[k]}"] = (int(L), k)
+    src_idx = json.load(open(os.path.join(a.src, "model.safetensors.index.json")))
+    side = Ckpt(a.sidecar)
+    os.makedirs(a.dst, exist_ok=True)
+    wm = dict(src_idx["weight_map"])
+    wm0 = dict(wm)
+    touched = {}
+    for b in rep:
+        for suf in (".weight", ".weight_scale_inv"):
+            touched.setdefault(wm[b + suf], []).append(b + suf)
+    for f in sorted(set(os.listdir(a.src))):
+        if f.endswith(".safetensors") and f in touched:
+            continue
+        dst = os.path.join(a.dst, f)
+        if os.path.isdir(os.path.join(a.src, f)):
+            continue
+        if os.path.lexists(dst):
+            os.remove(dst)  # unlink only: never write through a hard link (it would modify the source)
+        if f.endswith(".safetensors"):
+            os.link(os.path.join(a.src, f), dst)
+        else:
+            shutil.copy2(os.path.join(a.src, f), dst)  # small metadata files are copies, never links
+    for f, names in touched.items():
+        out = {}
+        with safe_open(os.path.join(a.src, f), "pt", device="cpu") as sf:
+            for k in sf.keys():
+                if k in names:
+                    continue
+                out[k] = sf.get_tensor(k)
+        for b in rep:
+            if wm0[b + ".weight"] == f:
+                for suf in (".weight_packed", ".weight_scale", ".weight_global_scale"):
+                    out[b + suf] = side.get(b + suf)
+                    wm[b + suf] = f
+        for n in names:
+            wm.pop(n)
+        dp = os.path.join(a.dst, f)
+        if os.path.lexists(dp):
+            os.remove(dp)
+        save_file(out, dp, metadata={"format": "pt"})
+        print("wrote", f, flush=True)
+    ip = os.path.join(a.dst, "model.safetensors.index.json")
+    if os.path.lexists(ip):
+        os.remove(ip)
+    json.dump({"metadata": src_idx.get("metadata", {}), "weight_map": wm}, open(ip, "w"))
+    json.dump({"groups": groups, "source": a.src, "sidecar": a.sidecar,
+               "note": "NVFP4 tensors quantised from the dequantised FP8 weights (no bf16 original); format in qwen_nvfp4_quant.py"},
+              open(os.path.join(a.dst, "nvfp4_manifest.json"), "w"), indent=1)
+    print("merged", len(rep), "tensors")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -176,9 +240,16 @@ def main():
     s.add_argument("--dst", required=True)
     s.add_argument("--scale-mode", default="rtn")
     s.add_argument("--layers", default=None)
+    m = sp.add_parser("merge")
+    m.add_argument("--src", required=True)
+    m.add_argument("--sidecar", required=True)
+    m.add_argument("--dst", required=True)
+    m.add_argument("--plan", required=True)
     i = sp.add_parser("index")
     i.add_argument("--dst", required=True)
     a = ap.parse_args()
+    if a.cmd == "merge":
+        cmd_merge(a)
     if a.cmd == "index":
         cmd_index(a)
     if a.cmd == "sidecar":

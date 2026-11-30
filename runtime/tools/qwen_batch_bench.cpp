@@ -312,6 +312,23 @@ int main(int argc, char **argv) {
         double g8 = timeit([&] { q_fp8_gemv(w.data(), ws.data(), sh.m, sh.n, xb.data(), sh.n, 8, y.data(), sh.m, s); }, 20);
         std::printf("%-8s %6dx%-5d gemv r1 %.3f ms (%.0f GB/s)  r8 %.3f ms | splits %d\n", sh.name, sh.m, sh.n, g1,
                     wbytes / g1 / 1e6, g8, q_w8a8_splits(sh.m, sh.n));
+        if (std::getenv("BENCH_W4")) {  // NVFP4 W4A8 on the same shape (weights = 0.5625 B/element incl. scales)
+            DeviceBuffer<uint8_t> w4(size_t(sh.m) * sh.n / 2), sc4(size_t(sh.m) * sh.n / 16);
+            DeviceBuffer<float> g4(size_t(sh.m / 128));
+            HIP_CHECK(hipMemset(w4.data(), 0x22, w4.bytes()));
+            HIP_CHECK(hipMemset(sc4.data(), 0x30, sc4.bytes()));
+            std::vector<float> g1v(g4.size(), 1.f);
+            g4.upload(g1v);
+            const double w4bytes = double(sh.m) * sh.n * 0.5625;
+            for (int r : {1, 8, 16, 24, 32, 40, 48, 56, 64}) {
+                double t = timeit([&] { q_w4a8_small(w4.data(), sc4.data(), g4.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, part.data(), s); }, 20);
+                std::printf("   W4 small rows %3d: %.3f ms (%.0f GB/s)\n", r, t, w4bytes / t / 1e6);
+            }
+            for (int r : {128, 512, 2048, 4096}) {
+                double t = timeit([&] { q_w4a8_big(w4.data(), sc4.data(), g4.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, s); }, 5);
+                std::printf("   W4 big rows %4d: %.3f ms (%.1f TFLOPS)\n", r, t, 2.0 * double(sh.m) * sh.n * r / t / 1e9);
+            }
+        }
         for (int r : {1, 8, 16, 24, 32, 40, 48, 56, 64}) {
             double t = timeit([&] { q_w8a8_small(w.data(), ws.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, part.data(), s); }, 20);
             std::printf("   small rows %3d: %.3f ms (%.0f GB/s, %.1f TFLOPS)\n", r, t, wbytes / t / 1e6,

@@ -337,7 +337,7 @@ struct QwenStage {
     }
     static void fuse_fp4(Linear &dst, std::initializer_list<Linear *> parts) {
         size_t wb = 0, sb = 0, gb = 0;
-        dst.fp4 = true;
+        dst.fp4 = dst.bf16 = true;
         dst.m = 0;
         dst.n = (*parts.begin())->n;
         for (Linear *p : parts) {
@@ -366,6 +366,7 @@ struct QwenStage {
     // only views them.
     static void fuse_any(Linear &dst, std::vector<Linear *> parts, bool borrow) {
         dst = Linear{};
+        dst.bf16 = true;
         dst.n = parts[0]->n;
         for (Linear *p : parts) dst.m += p->m;
         if (borrow) {
@@ -928,6 +929,7 @@ void QwenStage::load_fp4(Linear &L, const QwenCheckpoint &ck, const std::string 
         throw std::runtime_error("nvfp4 scale dims mismatch for " + base);
     const float gs = ck.tensor(base + "weight_global_scale").floats(base + "weight_global_scale")[0];
     L.fp4 = true;
+    L.bf16 = true;  // 'not a trellis linear' (the fp8 convention: both flags)
     L.m = sl.nrows(out);
     L.n = sl.ncols(in);
     if (L.m % 128 || L.n % 128) throw std::runtime_error("nvfp4 shard not a multiple of 128: " + base);
@@ -942,6 +944,55 @@ void QwenStage::load_fp4(Linear &L, const QwenCheckpoint &ck, const std::string 
         }
         return o;
     };
+    auto fake_match = [&]() {  // QWEN_NVFP4_FAKE = comma list of substrings of the tensor base name
+        const char *fk = std::getenv("QWEN_NVFP4_FAKE");
+        if (!fk) return false;
+        std::string f = fk;
+        for (size_t p0 = 0; p0 <= f.size();) {
+            size_t p1 = f.find(',', p0);
+            if (p1 == std::string::npos) p1 = f.size();
+            if (p1 > p0 && base.find(f.substr(p0, p1 - p0)) != std::string::npos) return true;
+            p0 = p1 + 1;
+        }
+        return false;
+    };
+    if (fake_match()) {
+        // fake-quant reference path (diagnostic): the dequantised NVFP4 weights re-quantised to fp8 128x128 blocks and run
+        // through the proven W8A8 kernels (adds fp8 weight rounding noise; independent of the W4A8 kernels)
+        static const float lv[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+        const uint8_t *rp = reinterpret_cast<const uint8_t *>(raw.data()), *rs = reinterpret_cast<const uint8_t *>(rsc.data());
+        std::vector<uint8_t> pks, scs;
+        if (sl.whole()) {
+            pks.assign(rp, rp + raw.size());
+            scs.assign(rs, rs + rsc.size());
+        } else {
+            pks = slice2d(rp, out, in / 2, colscale(2));
+            scs = slice2d(rs, out, in / 16, colscale(16));
+        }
+        auto e4 = [](uint8_t b) {
+            const int e = (b >> 3) & 15, mm = b & 7;
+            return e == 0 ? std::ldexp(float(mm) / 8.f, -6) : std::ldexp(1.f + float(mm) / 8.f, e - 7);
+        };
+        std::vector<uint16_t> bw(size_t(L.m) * L.n);
+        for (size_t i = 0; i < bw.size(); ++i) {
+            const uint8_t by = pks[i / 2];
+            const int code = (i & 1) ? by >> 4 : by & 15;
+            const float v = (code & 8 ? -1.f : 1.f) * lv[code & 7] * e4(scs[i / 16]) * gs;
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            u += 0x7fffu + ((u >> 16) & 1u);
+            bw[i] = uint16_t(u >> 16);
+        }
+        DeviceBuffer<uint16_t> dbw;
+        dbw.upload(bw);
+        L.fp4 = false;
+        L.fp8 = true;
+        L.w8.resize(size_t(L.m) * L.n);
+        L.ws.resize(size_t(L.m / 128) * (L.n / 128));
+        q_quant_weight_bf16(dbw.data(), L.m, L.n, L.w8.data(), L.ws.data(), stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        return;
+    }
     DeviceBuffer<uint8_t> tmp;
     const uint8_t *pk = reinterpret_cast<const uint8_t *>(raw.data());
     const uint8_t *sp = reinterpret_cast<const uint8_t *>(rsc.data());
@@ -956,6 +1007,68 @@ void QwenStage::load_fp4(Linear &L, const QwenCheckpoint &ck, const std::string 
     q_w4_repack(tmp.data(), L.w4.data(), L.m, L.n, stream);
     HIP_CHECK(hipStreamSynchronize(stream));
     L.g4.upload(std::vector<float>(size_t(L.m / 128), gs));
+    if (std::getenv("QWEN_NVFP4_SELFTEST") && base.find(std::getenv("QWEN_NVFP4_SELFTEST")) != std::string::npos) {
+        // load-time check of the repack + slice + kernels on the real tensor: 20 random rows vs a host double reference
+        const int R = 20;
+        std::vector<uint16_t> xh(size_t(64) * L.n);
+        uint32_t st = 12345;
+        for (auto &v : xh) {
+            st = st * 1664525u + 1013904223u;
+            const float f = (float(st >> 8) / 16777216.f - 0.5f) * 4.f;
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            v = uint16_t(u >> 16);
+        }
+        DeviceBuffer<uint16_t> dx;
+        dx.upload(xh);
+        DeviceBuffer<float> dy, dpar;
+        dy.resize(size_t(R) * L.m);
+        dpar.resize(std::max<size_t>(1, q_w8a8_small_scratch(L.m, L.n, 64)));
+        DeviceBuffer<uint8_t> q8(size_t(64) * L.n);
+        DeviceBuffer<float> qs(size_t(64) * (L.n / 128));
+        q_act_quant(dx.data(), L.n, 64, L.n, q8.data(), qs.data(), stream);
+        DeviceBuffer<float> dyb(size_t(R) * L.m);
+        q_w4a8_small(L.w4.data(), L.s4.data(), L.g4.data(), L.m, L.n, q8.data(), qs.data(), R, dy.data(), L.m, dpar.data(), stream);
+        q_w4a8_big(L.w4.data(), L.s4.data(), L.g4.data(), L.m, L.n, q8.data(), qs.data(), R, dyb.data(), L.m, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        auto yb = dyb.download();
+        auto y = dy.download();
+        auto q = q8.download();
+        auto xsv = qs.download();
+        // slice the checkpoint data like the loader (host copies)
+        std::vector<uint8_t> pks, scs;
+        if (sl.whole()) {
+            pks.assign(pk, pk + raw.size());
+            scs.assign(sp, sp + rsc.size());
+        } else {
+            pks = slice2d(pk, out, in / 2, colscale(2));
+            scs = slice2d(sp, out, in / 16, colscale(16));
+        }
+        auto e4 = [](uint8_t b) {
+            const int e = (b >> 3) & 15, m = b & 7;
+            return e == 0 ? std::ldexp(float(m) / 8.f, -6) : std::ldexp(1.f + float(m) / 8.f, e - 7);
+        };
+        static const float lv[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+        double worst = 0;
+        for (int j = 0; j < L.m; j += std::max(1, L.m / 64))
+            for (int r = 0; r < R; ++r) {
+                double ref = 0, mag = 0;
+                for (int k = 0; k < L.n; ++k) {
+                    const uint8_t by = pks[size_t(j) * L.n / 2 + size_t(k) / 2];
+                    const int code = (k & 1) ? by >> 4 : by & 15;
+                    const double wv = (code & 8 ? -1.0 : 1.0) * lv[code & 7] * e4(scs[size_t(j) * (L.n / 16) + size_t(k) / 16]) * gs;
+                    uint8_t xb = q[size_t(r) * L.n + size_t(k)];
+                    const double xv = (xb & 0x80 ? -1.0 : 1.0) * e4(xb & 0x7f) * xsv[size_t(r) * (L.n / 128) + size_t(k) / 128];
+                    ref += wv * xv;
+                    mag += std::fabs(wv * xv);
+                }
+                worst = std::max(worst, std::fabs(ref - y[size_t(r) * L.m + size_t(j)]) / (mag + 1e-30));
+            }
+        double wb = 0;
+        for (int j = 0; j < L.m; j += std::max(1, L.m / 64))
+            for (int r = 0; r < R; ++r) wb = std::max(wb, double(std::fabs(yb[size_t(r) * L.m + size_t(j)] - y[size_t(r) * L.m + size_t(j)])) / (std::fabs(y[size_t(r) * L.m + size_t(j)]) + 1e-6));
+        std::fprintf(stderr, "nvfp4 selftest %s (rank %d, m %d n %d): small-kernel max err/sum|wx| %.3g; big vs small max rel diff %.3g\n", base.c_str(), tp_rank, L.m, L.n, worst, wb);
+    }
 }
 
 // y[rows][out] = x[rows][ldx] . L^T (fp32 out, contiguous rows; trellis slice-summed or dense bf16
@@ -1131,6 +1244,26 @@ void QwenStage::load(const std::filesystem::path &dir) {
             ld4(w.lup4, "mlp.up_proj", H, G.inter, rows1(r * Fl, Fl));
             ld4(w.ldown4, "mlp.down_proj", G.inter, H, cols1(r * Fl, Fl));
             w.sweep = true;
+            if (const char *pe = std::getenv("QWEN_NVFP4_PERTURB")) {
+                // noise-floor diagnostic: the fp4 alternates become copies of the fp8 weights with every 128x128 block
+                // scale multiplied by (1 + eps) (outputs scaled by eps: a tiny, structure-free perturbation)
+                const float eps = float(std::atof(pe));
+                auto cp = [&](Linear &a, Linear &b) {
+                    if (!a.fp8) return;
+                    b = Linear{};
+                    b.fp8 = b.bf16 = true;
+                    b.m = a.m;
+                    b.n = a.n;
+                    b.w8.resize(a.w8.size());
+                    HIP_CHECK(hipMemcpy(b.w8.data(), a.w8.data(), a.w8.bytes(), hipMemcpyDeviceToDevice));
+                    auto sc = a.ws.download();
+                    for (auto &x : sc) x *= 1.0f + eps;
+                    b.ws.upload(sc);
+                };
+                cp(w.lq, w.lq4); cp(w.lk, w.lk4); cp(w.lv, w.lv4); cp(w.lo, w.lo4);
+                cp(w.l_in_qkv, w.l_in_qkv4); cp(w.l_in_z, w.l_in_z4); cp(w.l_out, w.l_out4);
+                cp(w.lgate, w.lgate4); cp(w.lup, w.lup4); cp(w.ldown, w.ldown4);
+            }
         }
         auto isq = [](const Linear &l) { return l.fp8 || l.fp4; };
         if (!w.moe && isq(w.lgate) && isq(w.ldown) && (w.full ? (isq(w.lq) && isq(w.lk) && isq(w.lv) && isq(w.lo))
