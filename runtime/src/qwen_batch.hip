@@ -1177,7 +1177,7 @@ __device__ __forceinline__ float xchg(float x) {
     else if constexpr (OFF == 2) return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4E, 0xF, 0xF, false));
     else return __shfl_xor(x, OFF, 32);
 }
-template <int NQ>
+template <int NQ, int DTT>
 __global__ __launch_bounds__(64) void dseqq_kernel(float *__restrict__ conv, const float *__restrict__ qkvz, long W,
                                                    float *__restrict__ S, int T, int conv_dim, int value_dim, int nk,
                                                    int nv) {
@@ -1188,10 +1188,10 @@ __global__ __launch_bounds__(64) void dseqq_kernel(float *__restrict__ conv, con
     float *Sh = S + long(hv) * 128 * 128 + long(qid) * RPT * 128 + col;
 #pragma unroll
     for (int i = 0; i < RPT; ++i) s[i] = Sh[long(i) * 128];
-    __shared__ float4 sq[DT][32], sk[DT][32];
-    __shared__ float sb[DT], sd[DT];
-    for (int t0 = 0; t0 < T; t0 += DT) {
-        const int nt = min(DT, T - t0);
+    __shared__ float4 sq[DTT][32], sk[DTT][32];
+    __shared__ float sb[DTT], sd[DTT];
+    for (int t0 = 0; t0 < T; t0 += DTT) {
+        const int nt = min(DTT, T - t0);
         __syncthreads();
         for (int i = threadIdx.x; i < nt * 64; i += 64) {
             const int tt = i >> 6, part = i & 63;
@@ -1280,9 +1280,10 @@ void q_delta_chunk2(float *qkvz, const uint16_t *conv_w, const uint16_t *dn_norm
     HIP_CHECK(hipGetLastError());
     static const bool bf = std::getenv("QWEN_DSTATE_BF16") != nullptr;
     const int nq = g_dseq_nq;
-    if (nq == 2 && !bf) dseqq_kernel<2><<<dim3(unsigned(nv), 4), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
-    else if (nq == 4 && !bf) dseqq_kernel<4><<<dim3(unsigned(nv), 8), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
-    else if (nq == 8 && !bf) dseqq_kernel<8><<<dim3(unsigned(nv), 16), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
+    if (nq == 2 && !bf) dseqq_kernel<2, 32><<<dim3(unsigned(nv), 4), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
+    else if (nq == 12 && !bf) dseqq_kernel<2, 16><<<dim3(unsigned(nv), 4), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
+    else if (nq == 4 && !bf) dseqq_kernel<4, 16><<<dim3(unsigned(nv), 8), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
+    else if (nq == 8 && !bf) dseqq_kernel<8, 16><<<dim3(unsigned(nv), 16), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
     else
     (bf ? dseq_kernel<true> : dseq_kernel<false>)<<<dim3(unsigned(nv), 4), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
     HIP_CHECK(hipGetLastError());
@@ -3048,6 +3049,32 @@ namespace behemoth {
 void q_ba_wmma(const uint16_t *w, int n, const uint16_t *x, int ldx, int rows, float *y, int ldy, hipStream_t st) {
     if (n % 16 || ldx % 8 || ldy % 4) throw std::runtime_error("q_ba_wmma: shape");
     ba_wmma_kernel<<<unsigned((rows + 63) / 64), 128, 0, st>>>(w, n, x, ldx, rows, y, ldy);
+    HIP_CHECK(hipGetLastError());
+}
+}  // namespace behemoth
+
+// peak probe: fp8 WMMA throughput with register operands only (no memory), 8 independent accumulators per wave
+namespace behemoth {
+namespace {
+__global__ __launch_bounds__(256) void wmma_peak_kernel(float *out, int iters) {
+    v8f acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t a0 = threadIdx.x * 0x01010101u, a1 = a0 ^ 0x22222222u, b0 = a0 + 0x03030303u, b1 = b0 ^ 0x11111111u;
+    for (int it = 0; it < iters; ++it) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = wmma8(a0, a1, b0, b1, acc[i]);
+    }
+    float sum = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sum += acc[i][j];
+    if (sum == 1.2345f) out[0] = sum;
+}
+}  // namespace
+void q_wmma_peak(float *out, int blocks, int iters, hipStream_t st) {
+    wmma_peak_kernel<<<blocks, 256, 0, st>>>(out, iters);
     HIP_CHECK(hipGetLastError());
 }
 }  // namespace behemoth

@@ -58,6 +58,7 @@ void q_w4a8(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n,
 
 // bf16 weights [m][n] GEMV for any row count (weights shared through L2 across row groups);
 // deterministic per row (same order for every batch size).
+void q_wmma_peak(float *out, int blocks, int iters, hipStream_t st);  // fp8 WMMA register-only throughput probe
 void q_ba_wmma(const uint16_t *w, int n, const uint16_t *x, int ldx, int rows, float *y, int ldy, hipStream_t st);  // 48-feature b|a, bf16 WMMA
 void q_bf16_gemv_any(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, float *y, int ldy,
                      hipStream_t st);

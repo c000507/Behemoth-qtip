@@ -300,7 +300,7 @@ int main(int argc, char **argv) {
         HIP_CHECK(hipEventCreate(&e1));
         std::vector<uint16_t> ref;
         std::vector<float> sref;
-        for (int nq : {1, 2, 4, 8}) {
+        for (int nq : {1, 12, 2}) {
             q_dseq_nq(nq);
             auto run = [&]() {
                 dq.upload(hq);
@@ -332,6 +332,27 @@ int main(int argc, char **argv) {
             float ms_t;
             HIP_CHECK(hipEventElapsedTime(&ms_t, e0, e1));
             std::printf("dseq nq %d T %d: %.3f ms per delta chunk (5 chained calls) | vs nq 1 (original kernel): max |out diff| %.3g, max |state diff| %.3g (max |state| %.3g)\n", nq, T, ms_t / 5, md, ms, mx);
+        }
+        return 0;
+    }
+    if (argc > 1 && !std::strcmp(argv[1], "wmma")) {  // fp8 WMMA peak probe (register operands)
+        DeviceBuffer<float> o(4);
+        hipStream_t st;
+        HIP_CHECK(hipStreamCreate(&st));
+        hipEvent_t e0, e1;
+        HIP_CHECK(hipEventCreate(&e0));
+        HIP_CHECK(hipEventCreate(&e1));
+        for (int bpc : {1, 2, 3, 4}) {  // blocks per CU (64 CUs)
+            const int blocks = 64 * bpc, iters = 4000;
+            q_wmma_peak(o.data(), blocks, 10, st);
+            HIP_CHECK(hipEventRecord(e0, st));
+            q_wmma_peak(o.data(), blocks, iters, st);
+            HIP_CHECK(hipEventRecord(e1, st));
+            HIP_CHECK(hipEventSynchronize(e1));
+            float ms;
+            HIP_CHECK(hipEventElapsedTime(&ms, e0, e1));
+            const double flop = double(blocks) * 8 /*waves*/ * iters * 8 /*acc*/ * 2.0 * 16 * 16 * 16;
+            std::printf("wmma fp8 peak probe: %d blocks/CU: %.3f ms, %.1f TFLOPS\n", bpc, ms, flop / ms / 1e9);
         }
         return 0;
     }

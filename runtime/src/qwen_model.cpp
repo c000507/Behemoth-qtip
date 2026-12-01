@@ -569,6 +569,8 @@ struct QwenStage {
         hipEvent_t ready{}, done{};
     };
     std::vector<ArRnd> arr;
+    hipStream_t side_s{};                 // DeltaNet scans of the split pass (overlap with the GEMMs of the next part)
+    std::vector<hipEvent_t> ev_a, ev_d;   // projections done -> scan, scan done -> out-projection (per part)
     int split_parts(int rows) const;
     void ar_round_start(ArRnd &r, int r0, int nr);
     void ar_round_finish(ArRnd &r);
@@ -1751,6 +1753,28 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
         }
     };
     // attention / DeltaNet half of the layer up to the o_proj / out_proj partial (zsend[0] rows of the part)
+    // DeltaNet layer in three steps (z / o_in rows of a part live at r0: the scan of one part may run on the side stream
+    // while the next part's projections run on the main stream)
+    auto delta_pre = [&](LayerW &w, const Part &pp, bool nq) {
+        const int nr = pp.nr;
+        const Linear &Lin = w.f_qkvz;
+        float *zb = z.data() + size_t(pp.r0) * Wz;
+        if (nq) q_w8a8_big(Lin.w8.data(), Lin.ws.data(), Lin.m, Lin.n, xq8.data(), xqs.data(), nr, zb, Wz, stream);
+        else run_linear(w.f_qkvz, h_norm.data(), H, nr, zb, Wz);
+        ba_proj(w, h_norm.data(), nr, zb + Wc + V, Wz);
+    };
+    auto delta_scan = [&](LayerW &w, const Part &pp, hipStream_t strm) {
+        float *zb = z.data() + size_t(pp.r0) * Wz;
+        for (const Seg &sg : pp.sg)
+            q_delta_chunk2(zb + size_t(sg.row0) * Wz, w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(),
+                           w.ring.data() + size_t(sent(sg.slot)) * c.conv_dim() * c.conv_k,
+                           reinterpret_cast<float *>(reinterpret_cast<char *>(w.dstate.data()) +
+                                                     size_t(sent(sg.slot)) * c.lin_nv * c.lin_kd * c.lin_vd *
+                                                         (std::getenv("QWEN_DSTATE_BF16") ? 2 : 4)),
+                           o_in.data() + size_t(pp.r0 + sg.row0) * V, z2.data(), sg.n, sg.pos0, Wc, V, c.lin_nk, nv, c.conv_k,
+                           c.eps, strm);
+    };
+    auto delta_out = [&](LayerW &w, const Part &pp) { part_linear(w.l_out, o_in.data() + size_t(pp.r0) * V, V, pp); };
     auto stage1 = [&](LayerW &w, const Part &pp) {
         const int nr = pp.nr;
         uint16_t *st = state.data() + size_t(pp.r0) * H;
@@ -1775,19 +1799,18 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
             }
             part_linear(w.lo, attn_out.data(), A, pp);
         } else {
-            if (nq) q_w8a8_big(Lin.w8.data(), Lin.ws.data(), Lin.m, Lin.n, xq8.data(), xqs.data(), nr, z.data(), Wz, stream);
-            else run_linear(w.f_qkvz, h_norm.data(), H, nr, z.data(), Wz);
-            ba_proj(w, h_norm.data(), nr, z.data() + Wc + V, Wz);
-            for (const Seg &sg : pp.sg)
-                q_delta_chunk2(z.data() + size_t(sg.row0) * Wz, w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(),
-                               w.ring.data() + size_t(sent(sg.slot)) * c.conv_dim() * c.conv_k,
-                               reinterpret_cast<float *>(reinterpret_cast<char *>(w.dstate.data()) +
-                                                         size_t(sent(sg.slot)) * c.lin_nv * c.lin_kd * c.lin_vd *
-                                                             (std::getenv("QWEN_DSTATE_BF16") ? 2 : 4)),
-                               o_in.data() + size_t(sg.row0) * V, z2.data(), sg.n, sg.pos0, Wc, V, c.lin_nk, nv, c.conv_k,
-                               c.eps, stream);
-            part_linear(w.l_out, o_in.data(), V, pp);
+            delta_pre(w, pp, nq);
+            delta_scan(w, pp, stream);
+            delta_out(w, pp);
         }
+    };
+    auto delta_norm = [&](LayerW &w, const Part &pp) -> bool {
+        uint16_t *st = state.data() + size_t(pp.r0) * H;
+        const Linear &Lin = w.f_qkvz;
+        const bool nq = nq_fused && Lin.fp8 && !Lin.fp4 && Lin.view.empty();
+        if (nq) q_norm_quant(st, pp.nr, H, w.ln_in.data(), c.eps, h_norm.data(), xq8.data(), xqs.data(), stream);
+        else q_zc_norm_to(h_norm.data(), st, pp.nr, H, w.ln_in.data(), c.eps, stream);
+        return nq;
     };
     auto stage2 = [&](LayerW &w, const Part &pp) {
         const int nr = pp.nr;
@@ -1800,8 +1823,40 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
     };
     const int np = int(pt.size());
     const unsigned h_start = ar_hseq;
+    // QWEN_PF_SIDE=1: DeltaNet scans on a side stream (overlap with the next part's GEMMs). Measured slower on this box (the scan
+    // blocks wait for CU slots behind the GEMM waves): off by default; read per pass
+    const char *se = std::getenv("QWEN_PF_SIDE");
+    const bool use_side = np >= 2 && se && se[0] == '1';
+    if (use_side && !side_s) {
+        HIP_CHECK(hipStreamCreateWithFlags(&side_s, hipStreamNonBlocking));
+        for (int i = 0; i < 4; ++i) {
+            hipEvent_t a, d;
+            HIP_CHECK(hipEventCreateWithFlags(&a, hipEventDisableTiming));
+            HIP_CHECK(hipEventCreateWithFlags(&d, hipEventDisableTiming));
+            ev_a.push_back(a);
+            ev_d.push_back(d);
+        }
+    }
     for (int L = l_begin; L < l_end; ++L) {
         LayerW &w = layers[size_t(L)];
+        if (!w.full && use_side) {
+            // DeltaNet layer: projections of all parts on the main stream, each part's scan on the side stream (state
+            // order: part 0, 1, ...), the out-projection of a part waits for its scan: the scans overlap the GEMMs
+            for (int h = 0; h < np; ++h) {
+                ar_round_finish(arr[size_t(h)]);
+                const bool nq = delta_norm(w, pt[size_t(h)]);
+                delta_pre(w, pt[size_t(h)], nq);
+                HIP_CHECK(hipEventRecord(ev_a[size_t(h)], stream));
+                HIP_CHECK(hipStreamWaitEvent(side_s, ev_a[size_t(h)], 0));
+                delta_scan(w, pt[size_t(h)], side_s);
+                HIP_CHECK(hipEventRecord(ev_d[size_t(h)], side_s));
+            }
+            for (int h = 0; h < np; ++h) {
+                HIP_CHECK(hipStreamWaitEvent(stream, ev_d[size_t(h)], 0));
+                delta_out(w, pt[size_t(h)]);
+                ar_round_start(arr[size_t(h)], pt[size_t(h)].r0, pt[size_t(h)].nr);
+            }
+        } else
         for (int h = 0; h < np; ++h) {
             ar_round_finish(arr[size_t(h)]);  // previous layer's MLP all-reduce of this part
             stage1(w, pt[size_t(h)]);

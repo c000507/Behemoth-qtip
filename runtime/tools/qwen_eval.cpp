@@ -171,6 +171,7 @@ int main(int argc, char **argv) {
     std::vector<SPpl> sppl;  // --serve-ppl (repeatable)
     std::vector<int> tail_ctxs, tail_rows, flash_impls{0};  // --bench-tail ctxs rows, --bench-flash impls
     std::vector<int> ar_pieces_l;                            // --bench-ar-pieces p,..: tail rows per QWEN_AR_PIECES
+    std::vector<int> parts_l;                                // --bench-parts p,..: tail rows per QWEN_PF_PARTS (split prefill pass)
     int tail_cold_max = 32768;
     int split_test = 0;  // --split-test N: N-token prefill with QWEN_PF_PARTS=1 vs 2 (bits of candidates + 32 decode steps)
     auto int_list = [](const std::string &v) {
@@ -224,6 +225,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--bench-tail")) { tail_ctxs = int_list(next()); tail_rows = int_list(next()); }
         else if (!std::strcmp(argv[i], "--bench-flash")) flash_impls = int_list(next());
         else if (!std::strcmp(argv[i], "--bench-ar-pieces")) ar_pieces_l = int_list(next());
+        else if (!std::strcmp(argv[i], "--bench-parts")) parts_l = int_list(next());
         else if (!std::strcmp(argv[i], "--split-test")) split_test = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--bench-tail-cold-max")) tail_cold_max = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--bench-steps")) bench_steps = std::atoi(next().c_str());
@@ -372,10 +374,16 @@ int main(int argc, char **argv) {
                     if (ii > 0) m.seq_free(src);
                 }
                 std::vector<int> apl = ar_pieces_l.empty() ? std::vector<int>{-1} : ar_pieces_l;
+                std::vector<int> ppl = parts_l.empty() ? std::vector<int>{-1} : parts_l;
                 for (int impl : flash_impls)
-                for (int ap : apl) {
+                for (int ap : apl)
+                for (int np : ppl) {
                     behemoth::q_flash_impl(impl);
                     if (ap >= 0) setenv("QWEN_AR_PIECES", std::to_string(ap).c_str(), 1);
+                    if (np != -1) {  // parts p (> 0: DeltaNet scans on the main stream, < 0: -p parts, scans on a side stream)
+                        setenv("QWEN_PF_PARTS", std::to_string(std::abs(np)).c_str(), 1);
+                        setenv("QWEN_PF_SIDE", np < 0 ? "1" : "0", 1);
+                    }
                     for (int R : tail_rows) {
                         double best = 1e9;
                         for (int rep = 0; rep < 3; ++rep) {
@@ -393,7 +401,7 @@ int main(int argc, char **argv) {
                             best = std::min(best, behemoth_now() - ts);
                             if (!nofork) m.seq_free(0);
                         }
-                        std::printf("tail impl %d ar_pieces %d ctx %6d rows %5d: %.1f ms, %.0f tok/s\n", impl, ap, bctx, R, best * 1e3, R / best);
+                        std::printf("tail impl %d ar_pieces %d parts %d ctx %6d rows %5d: %.1f ms, %.0f tok/s\n", impl, ap, np, bctx, R, best * 1e3, R / best);
                         std::fflush(stdout);
                     }
                 }
