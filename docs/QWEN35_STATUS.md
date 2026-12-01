@@ -530,6 +530,67 @@ path's bits; accepted).
   deploy (`QWEN_AR_DECODE_FP32=1` = old); the running server (md5 93f0621b) still has fp32 decode exchanges
   until the next restart with a new build.
 
+### Prefill round 2: split pass with overlapped all-reduce, GEMM spill fix, fused epilogues (2026-12-01, branch qwen27-prefill2)
+Result (`qwen_eval --bench-tail`, TP2 FP8, chunk 2048, same harness before / after): cold 8k 2981 -> 4903 tok/s (+64 %), cold 32k 2731 ->
+4254 (+56 %), cold 100k 2265 -> 3184 (+41 %); tail passes in ms (rows at ctx): 512 @ 8k 194 -> 150, 2048 @ 8k 712 -> 452, 512 @ 32k 232 -> 185,
+2048 @ 32k 839 -> 586, 512 @ 100k 319 -> 280, 2048 @ 100k 1128 -> 877. Live mixed load (`piggy_load.py --ctx 8000,16000,8000 --b 16000`,
+100 s): decode streams p50 53.2 -> 53.3 tok/s, p10 43.2 -> 49.0, 2000-token tail TTFT p50 1.59 -> 1.48 s (the time-budget scheduler spreads
+tails over decode steps, so TTFT gains are smaller than the raw pass gain), short prompts 150 tok 0.24 -> 0.17 s, warm-up of 3 cold prompts
+(33k tokens) 18.1 -> 12.4 s. G37 (NVFP4 mixed): cold 8k ~2.9k -> 4048 tok/s, split-test identical.
+
+Per-kernel profile (`rocprofv3 --kernel-trace`, `tools/qwen_pf_profile.py`, ms per GPU, TP2, one 2048-row pass at ctx 0 / the 512- and
+2048-row tails at ctx 8k; the main stream only, copy-stream waits reported separately):
+
+| ms | pass 2048 before | after | tail 512 before | after | tail 2048 before | after |
+|---|---|---|---|---|---|---|
+| span | 661.8 | 409.8 | 195.4 | 151.4 | 718.6 | 462.0 |
+| W8A8 GEMMs (qkv / z, o / out, gate|up, down) | 316.1 | 247.0 | 79.7 | 78.1 | 320.1 | 246.9 |
+| all-reduce on the compute stream (push / pull / add) | 142.1 | 17.1 | 31.3 | 3.5 | 143.4 | 17.2 |
+| all-reduce waits + DMA (copy stream, hidden) | 49.6 | 29.7 | - | 10.1 | 49.6 | 26.6 |
+| DeltaNet scan (`dseq`) | 66.9 | 67.0 | 16.3 | 16.4 | 68.8 | 68.0 |
+| DeltaNet conv / prep / norm | 15.8 | 16.9 | 3.7 | 5.4 | 16.2 | 17.1 |
+| act-quant (+ norm after: `q_norm_quant`) | 14.3 | 25.2 | 3.7 | 15.4 | 14.4 | 25.3 |
+| b|a projection | 14.2 | 4.4 | 3.6 | 3.7 | 14.6 | 4.6 |
+| norm / elementwise (zc-norm, q|k|v cast, gate*up, rope) | 37.1 | 6.9 | 9.7 | 2.9 | 37.4 | 6.9 |
+| flash attention (fp8) | 6.0 | 7.2 | 11.0 | 11.1 | 54.4 | 56.8 |
+| GPU idle (launch gaps, peer waits) | 49.3 | 18.2 | 32.2 | 14.8 | 49.1 | 19.2 |
+
+Roofline-ish: the pass is 49.9 TFLOP of linears per GPU (48.7 GFLOP / token / 2); the GEMMs now run at 202 TF (isolated kernel 205-208 TF;
+a register-only fp8 WMMA probe, `qwen_batch_bench wmma`, reaches 275-315 TF, i.e. the GEMM is at ~65-73 % of what the WMMA units sustain),
+and the whole pass is at 122 TF per GPU (before 75). 60 % of the pass is GEMM, 16 % the sequential DeltaNet scan (latency bound:
+~0.85 us per token per layer), the rest small kernels. At 100k context the flash attention is ~50 % of a 2048-row tail pass (877 ms of which
+~440 ms flash): that is the next lever for long-context turns.
+
+Changes (details):
+- **GEMM scratch spill** (`w8a8_big_kernel`, `w4a8_big_kernel`): the global -> register staging arrays were HIP `uint4` arrays under
+  conditional loads and lived in scratch (144 B / lane; 8 scratch loads + 16 stores per K block). Native `ext_vector_type` registers + an
+  unconditional (clamped) prefetch -> scratch 0, same bits; GEMM time per 2048-row pass 316 -> 226 ms before the other changes (W4A8 big: also
+  scratch 0, ~118 TF, VALU-bound by the per-16-column scale application, not faster).
+- **Split prefill pass** (`QwenStage::forward_layers_split`; every eligible TP2 fused-FP8 / mixed-fp4 prefill pass, `QWEN_PF_PARTS` default 2
+  from `QWEN_PF_SPLIT_MIN` = 512 rows, 1 part below, `QWEN_PF_PARTS_OFF=1` = old layer loop): the rows run as parts, software-pipelined (layer:
+  attention / scan half of part 0, 1, then MLP half of part 0, 1) so the all-reduce of one part overlaps the compute of the other. Segments are
+  clipped per part (pos0 / row0 adjusted, DeltaNet ring + state hand-off, KV pages as usual). The exchange is no longer a push kernel on the compute
+  stream (its zero-copy stores cost ~500 ms of kernel time per 8k): the GEMM epilogue writes the row-parallel partial as bf16 (`q_w8a8_big_bf16`
+  = bf16(acc), exactly what the old exchange rounded to), a copy stream does D2H DMA -> flag -> wait for the peer's flag -> H2D DMA (explicit round
+  numbers s = ar_hseq++, slot s % 4; `q_ar_flag_s` / `q_ar_wait_s`), `q_ar_add_bf16` adds both bf16 partials to the residual (same arithmetic and
+  rank order as `ar_pull_kernel`), the device exchange counter is advanced once per pass. Bits do not depend on the number of parts:
+  `qwen_eval --split-test N` (parts 1 / 2 / 4, candidates + 32 decode steps identical, also with the side stream and on G37), prefix-test x4
+  PASS (cold split vs chunk split, GPU / host restore, MTP).
+- **Fused epilogues / small kernels**: gate|up GEMM with silu(gate) * up in the epilogue (`q_w8a8_gateup`: a block covers 64 features of both
+  halves; bit-identical to GEMM + `q_gateup`; `QWEN_GU_FUSED=0` off), `q_norm_quant` instead of zc-norm + act-quant (`QWEN_NQ_FUSED=0` off; fp32 sum
+  order of the rms differs from the old prefill - same kernel the decode path uses), DeltaNet b|a on a bf16 WMMA kernel (`q_ba_wmma`: 285 -> 36 us
+  per 2048 rows, row-count invariant, max abs diff 1e-5 vs the GEMV; `QWEN_BA_WMMA=0` off), scan exchange through DPP quad permutes (identical
+  bits, -4 %; `QWEN_DSEQ_NQ=1` = original shuffle kernel).
+- Options kept but measured slower (off by default): `QWEN_DSEQ_NQ=4|8` threads per state column (1.5-1.9x slower), `QWEN_PF_SIDE=1` DeltaNet
+  scans on a side stream (548 vs 453 ms per 2048 tail: the scan blocks wait for CU slots behind the GEMM waves), `QWEN_PF_PARTS=3|4` (4 parts:
+  472 vs 453 ms; 512 rows in 4 parts 224 vs 152 ms). Negative GEMM experiments: double-buffered K ring (190 vs 205 TF), TT = 2 (189 TF).
+- Gates (build 4a9e703a, deployed 2026-12-01 16:38): qwen_batch_tests all passed (new: bf16-epilogue GEMM == bf16(fp32), fused gate|up ==
+  GEMM + q_gateup, ar add bf16 == `q_ar_add_local`, b|a WMMA vs double reference + row invariance), prefix-test x4 PASS + MTP k2 16/16 == plain
+  (alone + batched), batch test 16/16, serve-ppl wiki 6.4043 (6.4138 before), pg19 6.8457 (6.8540), 24k x8 3.6948 (3.7145), greedy prompts 2 / 3 / 4
+  identical, 0 / 1 diverge at token 47 / 21 (same near-ties as before), needles correct (divergence after the answer + im_end at 15 / 37 / 17 / 13),
+  feed test decoy rows bit-identical, qwen_tool_test 13/13 on the live server. Rollback: `cp bin/qwen_worker.pf2prev bin/qwen_worker;
+  NOCOPY=1 MTP=1 bash start_server.sh` (or `QWEN_PF_PARTS_OFF=1` keeps the build but uses the old layer loop).
+
 ### `/stats`: live scheduler state + rolling throughput (2026-11-26)
 `GET /stats` (or `/metrics`) returns `{"active": {...}, "throughput": {...}, "prefix_cache": {...}}` (the first two
 are also inside `prefix_cache`). Counters live in the worker main loop (one-second buckets of the last 64 s),
