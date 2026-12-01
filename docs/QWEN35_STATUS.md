@@ -672,3 +672,24 @@ Decode / prefill / memory vs FP8 (same build, qwen_eval kbench / bench-tail, TP2
 fp8): cold 8k 2869 vs 2982 tok/s, 32k 2664 vs 2772, tails 512/2048 @32k 2148/2405 vs 2262/2496 (-4 %). VRAM after weights 14.02 vs 16.19 GB/GPU,
 KV pool (16 slots, 200k ctx, MTP, prefix cache, fp8 KV) 705k vs 583k tokens. Pitfall: QWEN_NVFP4_SIDE (sweep mode) must be unset when serving a
 mixed checkpoint (it loads every sidecar tensor as an extra alternate: +7.7 GB/GPU, unfused views).
+
+### NVFP4 kernel optimisation (2026-12-01, branch qwen27-nvfp4-kernels)
+
+Profile (G37, TP2, per GPU). Decode B=1 GEMM = 84% of the FP8 step. Before: W4 decode kernel read 16 strided rows per wave
+instruction plus a separate 8-byte-per-row scale stream: 357-385 GB/s of weight bytes (FP8 kernel 450-570), so 0.65-0.9x of the FP8 time
+instead of 0.56x, and 1.0-1.27x (slower than FP8) at 24-64 rows (per-WMMA fp32 rescale = 8 FMA per WMMA, VALU-bound). Prefill W4A8: 118 TF
+vs W8A8 ~220 (same rescale cost, 8 FMA per 1 WMMA vs 8 per 8).
+Changes: (1) "tile16" repack: weights + scales of 16 rows x 128 columns in one contiguous 1152 B chunk (same bytes as before),
+(2) v2 kernels: e2m1 x e4m3 scale formed in the dequantisation as e4m3(c*s/8) (8-entry LUT per window, v_perm), the /8 folded into gs
+(rms weight error 2.1% |w| on top of the 9-10% quantisation error; bit-exact vs host round_e4m3 in the tests), so the WMMA loop is the W8A8 loop;
+decode kernel D[feature][token] with a lane owning 4 windows, dead token columns not loaded; (3) fp4 prefill gets the fused norm+quant,
+bf16 epilogue (out/down) and fused gate|up kernels FP8 already had; (4) W4 split rule target 64 blocks (own rule, scratch accounted).
+QWEN_W4_EXACT=1 = old numerics (exact per-window rescale, unfused paths, new layout). FP8 paths untouched (FP8 serve-ppl 6.4043 / 6.8457 identical).
+Micro (rotating weights, TP2 shards): decode W4/W8 time 0.45-0.52x at <=16 rows (gate|up 97 us, 530 GB/s), 0.5-0.7x at 64 rows; prefill 2048 rows 177-190 TF (W8A8 220-235).
+In-model decode (rocprof, us per call W4 before -> after / W8): gate|up 128 -> 87 / 196; down 64 -> 44 / 73; qkvz 63 -> 50 / 103; out 26 -> 21 / 31.
+Prefill G37 2048 rows/pass (ms per GPU): span 494 -> 419, GEMM 316 -> 254 (FP8 247), norm/ew 24 -> 7. Cold 8k 4043 -> 4734 tok/s (FP8 4903), 32k 3578 -> 4108 (FP8 4254),
+tails 8k 512/2048 171/540 -> 152/469 ms, 32k 209/681 -> 189/614 ms.
+Decode kbench G37 (agg tok/s, before = p2_decode_g37 / after; FP8): 1k B1 k0 34.3?/37.8 (31.0), B1 k3 67.2/76.3 (60.3), B4 k3 ~/254.7 (203.7), B16 k0 /432 (368); 32k B1 k0 /36.9 (30.4), B4 k3 /212.9 (165.1), B16 k3 /324.4 (253.8).
+Live loadtest G37 (own server, not prod): n=1 72.8, n=4 225.3, n=16 564.7 tok/s; tool test 13/13.
+Gates (G37): kernel tests all passed; prefix x4 PASS, MTP k2 16/16 alone+batched; batch test 16/16; serve-ppl wiki 6.4654 (6.4636), pg19 6.8931 (6.8969), 24k x4 4.0331 (4.1650);
+needle answers identical (divergence only after the answer, tokens 12-45), prompts 1/3/4 identical; feed test decoys bit-identical.

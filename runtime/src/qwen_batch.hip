@@ -987,10 +987,10 @@ void q_w4_repack(const uint8_t *packed, const uint8_t *scales, uint8_t *out, int
     w4_repack_kernel<<<unsigned((words + 255) / 256), 256, 0, st>>>(packed, scales, reinterpret_cast<uint32_t *>(out), m, n);
     HIP_CHECK(hipGetLastError());
 }
-// K splits of the W4A8 decode kernels: aim for >= target blocks (QWEN_W4_SPLITW, default 256 like the W8A8 rule)
+// K splits of the W4A8 decode kernels: aim for >= target blocks (QWEN_W4_SPLITW, default 64: swept 64..1024, see NOTES)
 int q_w4a8_splits(int m, int n) {
     const int fblocks = (m + 127) / 128, nkb = n / 128;
-    static const int target = std::getenv("QWEN_W4_SPLITW") ? std::atoi(std::getenv("QWEN_W4_SPLITW")) : 256;
+    static const int target = std::getenv("QWEN_W4_SPLITW") ? std::atoi(std::getenv("QWEN_W4_SPLITW")) : 64;
     int want = std::max(1, target / std::max(1, fblocks));
     want = std::min(want, std::max(1, nkb / 2));
     const int kbps = (nkb + want - 1) / want;
