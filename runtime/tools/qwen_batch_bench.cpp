@@ -417,7 +417,7 @@ int main(int argc, char **argv) {
         const int maxr = 4096;
         DeviceBuffer<uint8_t> w(size_t(sh.m) * sh.n), xq(size_t(maxr) * sh.n);
         DeviceBuffer<float> ws(size_t(sh.m / 128) * (sh.n / 128)), xs(size_t(maxr) * (sh.n / 128)), y(size_t(maxr) * sh.m),
-            part(std::max<size_t>(1, q_w8a8_small_scratch(sh.m, sh.n, 64)));
+            part(std::max<size_t>(1, std::max(q_w8a8_small_scratch(sh.m, sh.n, 64), q_w4a8_small_scratch(sh.m, sh.n, 64) * 4)));
         DeviceBuffer<uint16_t> xb(size_t(maxr) * sh.n);
         HIP_CHECK(hipMemset(w.data(), 0x22, w.bytes()));
         HIP_CHECK(hipMemset(xq.data(), 0x22, xq.bytes()));
@@ -463,20 +463,58 @@ int main(int argc, char **argv) {
                     wbytes / g1 / 1e6, g8, q_w8a8_splits(sh.m, sh.n));
         }
         if (std::getenv("BENCH_W4")) {  // NVFP4 W4A8 on the same shape (weights = 0.5625 B/element incl. scales)
-            DeviceBuffer<uint8_t> w4(size_t(sh.m) * sh.n / 2), sc4(size_t(sh.m) * sh.n / 16);
-            DeviceBuffer<float> g4(size_t(sh.m / 128));
-            HIP_CHECK(hipMemset(w4.data(), 0x22, w4.bytes()));
-            HIP_CHECK(hipMemset(sc4.data(), 0x30, sc4.bytes()));
-            std::vector<float> g1v(g4.size(), 1.f);
-            g4.upload(g1v);
+            // ROT weight copies, cycled per launch (the 64 MB infinity cache would otherwise serve repeated launches)
             const double w4bytes = double(sh.m) * sh.n * 0.5625;
-            for (int r : {1, 8, 16, 24, 32, 40, 48, 56, 64}) {
-                double t = timeit([&] { q_w4a8_small(w4.data(), sc4.data(), g4.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, part.data(), s); }, 20);
-                std::printf("   W4 small rows %3d: %.3f ms (%.0f GB/s)\n", r, t, w4bytes / t / 1e6);
+            const int ROT = std::getenv("BENCH_ROT") ? std::atoi(std::getenv("BENCH_ROT")) : std::max(1, std::min(8, int(400e6 / w4bytes)));
+            std::vector<DeviceBuffer<uint8_t>> w4(ROT), w8r(ROT);
+            std::vector<DeviceBuffer<float>> g4(ROT), ws8(ROT);
+            for (int i = 0; i < ROT; ++i) {
+                w4[i].resize(size_t(sh.m) * sh.n / 16 * 9);
+                g4[i].resize(size_t(sh.m / 128));
+                if (brand) {  // random codes, e4m3 scales in 0x28..0x4f (last 128 bytes of every 1152-byte chunk)
+                    std::vector<uint8_t> hw(w4[i].size());
+                    uint32_t xr = 99u + i;
+                    for (size_t k = 0; k < hw.size(); ++k) {
+                        xr = xr * 1664525u + 1013904223u;
+                        hw[k] = (k % 1152 >= 1024) ? uint8_t(0x28 + (xr >> 24) % 0x28) : uint8_t(xr >> 24);
+                    }
+                    HIP_CHECK(hipMemcpy(w4[i].data(), hw.data(), hw.size(), hipMemcpyHostToDevice));
+                } else {  // constant codes, scale 0x30
+                    std::vector<uint8_t> hw(w4[i].size(), uint8_t(0x22 + i));
+                    for (size_t k = 0; k < hw.size(); ++k) if (k % 1152 >= 1024) hw[k] = 0x30;
+                    HIP_CHECK(hipMemcpy(w4[i].data(), hw.data(), hw.size(), hipMemcpyHostToDevice));
+                }
+                std::vector<float> g1v(g4[i].size(), 1.f);
+                g4[i].upload(g1v);
+                w8r[i].resize(size_t(sh.m) * sh.n);
+                HIP_CHECK(hipMemset(w8r[i].data(), 0x22 + i, w8r[i].bytes()));
+                ws8[i].resize(ws.size());
+                ws8[i].upload(one);
+            }
+            auto timeit_rot = [&](auto fn, int it) {  // fn(i): launch with weight copy i
+                for (int i = 0; i < ROT; ++i) fn(i);
+                HIP_CHECK(hipEventRecord(e0, s));
+                for (int i = 0; i < it; ++i) fn(i % ROT);
+                HIP_CHECK(hipEventRecord(e1, s));
+                HIP_CHECK(hipEventSynchronize(e1));
+                float ms;
+                HIP_CHECK(hipEventElapsedTime(&ms, e0, e1));
+                return double(ms) / it;
+            };
+            std::printf("  (%d rotating weight copies)\n", ROT);
+            for (int r : {1, 4, 8, 16, 24, 32, 40, 48, 56, 64}) {
+                const double t4 = timeit_rot([&](int i) { q_w4a8_small(w4[i].data(), g4[i].data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, part.data(), s); }, 40);
+                const double te = timeit_rot([&](int i) { q_w4a8_small_exact(w4[i].data(), g4[i].data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, part.data(), s); }, 40);
+                const double t8 = timeit_rot([&](int i) { q_w8a8_small(w8r[i].data(), ws8[i].data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, part.data(), s); }, 40);
+                std::printf("   rows %3d: W8 %.3f ms (%.0f GB/s)  W4 v2 %.3f ms (%.0f GB/s, %.2fx of W8 time)  W4 exact %.3f ms (%.0f GB/s)\n", r, t8, wbytes / t8 / 1e6, t4, w4bytes / t4 / 1e6, t4 / t8, te, w4bytes / te / 1e6);
             }
             for (int r : {128, 512, 2048, 4096}) {
-                double t = timeit([&] { q_w4a8_big(w4.data(), sc4.data(), g4.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, s); }, 5);
-                std::printf("   W4 big rows %4d: %.3f ms (%.1f TFLOPS)\n", r, t, 2.0 * double(sh.m) * sh.n * r / t / 1e9);
+                const int it = 6;
+                const double t8 = timeit_rot([&](int i) { q_w8a8_big(w8r[i].data(), ws8[i].data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, s); }, it);
+                const double te = timeit_rot([&](int i) { q_w4a8_big_exact(w4[i].data(), g4[i].data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, s); }, it);
+                const double t2 = timeit_rot([&](int i) { q_w4a8_big(w4[i].data(), g4[i].data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, s); }, it);
+                const double fl = 2.0 * double(sh.m) * sh.n * r;
+                std::printf("   big rows %4d: W8A8 %.3f ms (%.1f TF)  W4A8 exact %.3f ms (%.1f TF)  W4A8 v2 %.3f ms (%.1f TF)\n", r, t8, fl / t8 / 1e9, te, fl / te / 1e9, t2, fl / t2 / 1e9);
             }
         }
         if (!w4only) {

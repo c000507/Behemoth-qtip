@@ -137,7 +137,19 @@ static void test_gemm(int m, int n, int rows, std::mt19937 &rng) {
 }
 
 
-// NVFP4 W4A8 GEMM vs a double CPU reference from the same quantised operands
+// round-to-nearest-even to OCP e4m3 (no saturation needed here)
+static double round_e4m3(double v) {
+    if (v == 0) return 0;
+    const double a = std::fabs(v);
+    int e;
+    std::frexp(a, &e);  // a = f * 2^e, f in [0.5, 1)
+    const int ex = std::max(e - 1, -6);
+    const double step = std::ldexp(1.0, ex - 3);
+    return std::copysign(std::nearbyint(a / step) * step, v);
+}
+// NVFP4 W4A8 GEMM vs a double CPU reference from the same quantised operands. rows <= 64: small kernel (exact product);
+// rows > 64: exact kernel (exact) + v2 kernel (e4m3-prescaled weights: reference with round_e4m3(c * s / 8) * 8) incl. its
+// bf16 / gate|up epilogues.
 static void test_w4a8(int m, int n, int rows, std::mt19937 &rng) {
     std::uniform_int_distribution<int> byte(0, 255);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -150,42 +162,91 @@ static void test_w4a8(int m, int n, int rows, std::mt19937 &rng) {
     std::vector<uint16_t> x(size_t(prow) * n);
     for (size_t i = 0; i < x.size(); ++i) x[i] = f2bf(nd(rng) * (1 + (i % 7)));
     DeviceBuffer<uint8_t> dpk, dw4, dsc, dq;
-    DeviceBuffer<float> dgs, dxs, dy, dp;
+    DeviceBuffer<float> dgs, dxs, dy, dp, dye;
     DeviceBuffer<uint16_t> dx;
     dpk.upload(pk);
     dsc.upload(sc);
     dgs.upload(gs);
     dx.upload(x);
-    dw4.resize(pk.size());
     dq.resize(size_t(prow) * n);
     dxs.resize(size_t(prow) * (n / 128));
     dy.resize(size_t(rows) * m);
-    dp.resize(std::max<size_t>(1, q_w8a8_small_scratch(m, n, 64)));
-    q_w4_repack(dpk.data(), dw4.data(), m, n, nullptr);
+    dye.resize(size_t(rows) * m);
+    dp.resize(std::max<size_t>(1, std::max(q_w8a8_small_scratch(m, n, 64), q_w4a8_small_scratch(m, n, 64))));
+    dw4.resize(size_t(m) * n / 16 * 9);
+    q_w4_repack(dpk.data(), dsc.data(), dw4.data(), m, n, nullptr);
     q_act_quant(dx.data(), n, prow, n, dq.data(), dxs.data(), nullptr);
-    if (rows <= 64) q_w4a8_small(dw4.data(), dsc.data(), dgs.data(), m, n, dq.data(), dxs.data(), rows, dy.data(), m, dp.data(), nullptr);
-    else q_w4a8_big(dw4.data(), dsc.data(), dgs.data(), m, n, dq.data(), dxs.data(), rows, dy.data(), m, nullptr);
+    if (rows <= 64) {
+        q_w4a8_small_exact(dw4.data(), dgs.data(), m, n, dq.data(), dxs.data(), rows, dy.data(), m, dp.data(), nullptr);
+        q_w4a8_small(dw4.data(), dgs.data(), m, n, dq.data(), dxs.data(), rows, dye.data(), m, dp.data(), nullptr);
+    } else {
+        q_w4a8_big_exact(dw4.data(), dgs.data(), m, n, dq.data(), dxs.data(), rows, dy.data(), m, nullptr);
+        q_w4a8_big(dw4.data(), dgs.data(), m, n, dq.data(), dxs.data(), rows, dye.data(), m, nullptr);
+    }
     HIP_CHECK(hipDeviceSynchronize());
     auto q = dq.download();
     auto xs = dxs.download();
     auto y = dy.download();
+    auto y2 = dye.download();
     static const float lv[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
-    double maxrel = 0;
+    double maxrel = 0, maxrel2 = 0, maxdiff = 0;
     for (int r = 0; r < rows; ++r)
         for (int j = 0; j < m; ++j) {
-            double ref = 0, mag = 0;
+            double ref = 0, ref2 = 0, mag = 0;
             for (int k = 0; k < n; ++k) {
                 const double a = double(e4m3(q[size_t(r) * n + k])) * xs[size_t(r) * (n / 128) + k / 128];
                 const uint8_t byt = pk[size_t(j) * n / 2 + k / 2];
                 const int code = (k & 1) ? byt >> 4 : byt & 15;
-                const double b = double(code & 8 ? -1 : 1) * lv[code & 7] * e4m3(sc[size_t(j) * (n / 16) + k / 16]) * gs[size_t(j / 128)];
+                const double sg = code & 8 ? -1 : 1, s = e4m3(sc[size_t(j) * (n / 16) + k / 16]), g = gs[size_t(j / 128)];
+                const double b = sg * lv[code & 7] * s * g;
                 ref += a * b;
                 mag += std::fabs(a * b);
+                ref2 += a * (round_e4m3(sg * lv[code & 7] * s / 8.0) * 8.0 * g);
             }
             maxrel = std::max(maxrel, std::fabs(ref - y[size_t(r) * m + j]) / (mag + 1e-30));
+            maxrel2 = std::max(maxrel2, std::fabs(ref2 - y2[size_t(r) * m + j]) / (mag + 1e-30));
+            maxdiff = std::max(maxdiff, std::fabs(ref - y2[size_t(r) * m + j]) / (mag + 1e-30));
         }
     CHECK(maxrel < 1e-5, "w4a8 m %d n %d rows %d: max err / sum|ab| %.3g", m, n, rows, maxrel);
     std::printf("w4a8 m %d n %d rows %d: err %.3g\n", m, n, rows, maxrel);
+    CHECK(maxrel2 < 1e-5, "w4a8 v2 m %d n %d rows %d: max err vs rounded-weight reference / sum|ab| %.3g", m, n, rows, maxrel2);
+    std::printf("w4a8 v2 m %d n %d rows %d: err vs rounded-weight ref %.3g (vs exact product %.3g)\n", m, n, rows, maxrel2, maxdiff);
+    if (rows > 1 && rows <= 64) {  // batch invariance: rows 0..r1 alone give the same bits (both kernels)
+        const int r1 = std::max(1, rows / 3);
+        DeviceBuffer<float> d1, d2;
+        d1.resize(size_t(r1) * m);
+        d2.resize(size_t(r1) * m);
+        q_w4a8_small_exact(dw4.data(), dgs.data(), m, n, dq.data(), dxs.data(), r1, d1.data(), m, dp.data(), nullptr);
+        q_w4a8_small(dw4.data(), dgs.data(), m, n, dq.data(), dxs.data(), r1, d2.data(), m, dp.data(), nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto a1 = d1.download(), a2 = d2.download();
+        CHECK(std::memcmp(a1.data(), y.data(), size_t(r1) * m * 4) == 0, "w4a8 exact small batch invariance rows %d vs %d", r1, rows);
+        CHECK(std::memcmp(a2.data(), y2.data(), size_t(r1) * m * 4) == 0, "w4a8 v2 small batch invariance rows %d vs %d", r1, rows);
+    }
+    if (rows > 64) {
+        DeviceBuffer<uint16_t> dyb;
+        dyb.resize(size_t(rows) * m);
+        q_w4a8_big_bf16(dw4.data(), dgs.data(), m, n, dq.data(), dxs.data(), rows, dyb.data(), m, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto yb = dyb.download();
+        size_t bad = 0;
+        for (size_t i = 0; i < yb.size(); ++i) bad += yb[i] != f2bf(y2[i]);
+        CHECK(bad == 0, "w4a8 bf16 epilogue m %d n %d rows %d: %zu elements differ from bf16(fp32)", m, n, rows, bad);
+        if (m % 256 == 0) {
+            const int F = m / 2;
+            DeviceBuffer<uint16_t> g1, g2;
+            DeviceBuffer<float> ones;
+            g1.resize(size_t(rows) * F);
+            g2.resize(size_t(rows) * F);
+            std::vector<float> o1(size_t(m), 1.f);
+            ones.upload(o1);
+            q_gateup(dye.data(), dye.data() + F, ones.data(), ones.data(), g1.data(), rows, F, m, nullptr);
+            q_w4a8_gateup(dw4.data(), dgs.data(), m, n, dq.data(), dxs.data(), rows, g2.data(), F, nullptr);
+            HIP_CHECK(hipDeviceSynchronize());
+            auto h1 = g1.download(), h2 = g2.download();
+            CHECK(std::memcmp(h1.data(), h2.data(), h1.size() * 2) == 0, "w4a8 fused gate|up m %d n %d rows %d differs from gemm + q_gateup", m, n, rows);
+        }
+    }
 }
 
 // flash prefill attention vs the scalar split-K kernel (same paged bf16 cache)
@@ -1161,11 +1222,14 @@ int main() {
     std::mt19937 rng(1234);
     if (std::getenv("QWEN_TEST_W4A8_ONLY")) {
         test_w4a8(128, 2048, 1, rng);
+        test_w4a8(128, 5120, 16, rng);
         test_w4a8(256, 640, 37, rng);
+        test_w4a8(256, 3072, 50, rng);
         test_w4a8(512, 384, 64, rng);
         test_w4a8(256, 512, 100, rng);
         test_w4a8(384, 768, 300, rng);
         test_w4a8(256, 1280, 129, rng);
+    test_w4a8(512, 4096, 140, rng);
         return fails ? 1 : 0;
     }
     test_gemm(256, 512, 1, rng);
@@ -1187,6 +1251,7 @@ int main() {
     test_w4a8(256, 512, 100, rng);
     test_w4a8(384, 768, 300, rng);
     test_w4a8(256, 1280, 129, rng);
+    test_w4a8(512, 4096, 140, rng);
     test_flash(16, 0, rng);
     test_flash(37, 5, rng);
     test_flash(200, 300, rng);

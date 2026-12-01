@@ -342,14 +342,17 @@ __global__ __launch_bounds__(256) void w8a8_big_kernel(const uint8_t *__restrict
 
 // ---------------------------------------------------------------- NVFP4 weights x fp8 activations (W4A8)
 // Weight = e2m1 value * e4m3 scale (per 16 columns along K) * fp32 gs (per 128 rows). e2m1 values are exact
-// e4m3 values, so the fp8 WMMA runs on the UNSCALED codes; the e4m3 scale of each 16-column window is applied
-// to the fp32 WMMA result (one WMMA = one 16-column window = one scale per feature), the activation block
-// scale (128 columns) once per K block, gs at the end. Operands: A = tokens, B = weights (D[token][feature]), so
-// the lane that loaded a feature's weights and scales also owns that feature's output column.
-// Repacked weight layout (q_w4_repack, from the checkpoint's [m][n/2] bytes, element 2i in the low nibble):
-// per row, per 128-column K block: [half h][window q][4 bytes]; byte j holds element j (low nibble) and
-// element 4+j (high nibble) of columns 16q + 8h .. +8. A lane (feature c, half h) streams 32 contiguous
-// bytes per K block; its WMMA operand for window q is the dequantised word q.
+// e4m3 values.
+// Repacked weight layout "tile16" (q_w4_repack, from the checkpoint's [m][n/2] bytes, element 2i in the low nibble, and its
+// [m][n/16] e4m3 scales): per tile of 16 rows and per 128-column K block one contiguous 1152-byte chunk,
+//   tile_chunk(t, kb) = w4 + (t * (n/128) + kb) * 1152
+//   [0, 1024):    weights, 16-byte pieces ((p * 2 + h) * 16 + c): row c of the tile, window half h, windows 4p..4p+3: one
+//                 32-bit word per window; byte j of a word holds element j (low nibble) and element 4+j (high nibble) of
+//                 columns 16 * window + 8h .. +8
+//   [1024, 1152): scales, row c: 8 bytes (windows 0..7) at 1024 + 8 c
+// A wave (16 rows) streams its tile's chunks back to back; a lane loads 16 B pieces that are consecutive across the wave
+// (512 B per instruction) instead of 16 strided rows per instruction.
+constexpr int W4_CHUNK = 1152;
 __device__ __forceinline__ void fp4x8_to_fp8(uint32_t w, uint32_t &a0, uint32_t &a1) {
     const uint32_t ev = w & 0x0f0f0f0fu, od = (w >> 4) & 0x0f0f0f0fu;
     // magnitude (3 bits) -> e4m3 byte {0, .5, 1, 1.5, 2, 3, 4, 6}; sign bit 3 -> bit 7
@@ -366,63 +369,74 @@ __device__ __forceinline__ void e4m3x8_to_f32(uint2 s, float *f) {
     f[6] = __builtin_amdgcn_cvt_f32_fp8(int(s.y), 2);
     f[7] = __builtin_amdgcn_cvt_f32_fp8(int(s.y), 3);
 }
-__global__ void w4_repack_kernel(const uint8_t *__restrict__ in, uint32_t *__restrict__ out, int m, int n) {
+// one thread per output 32-bit word of the chunks (288 words per chunk)
+__global__ void w4_repack_kernel(const uint8_t *__restrict__ in, const uint8_t *__restrict__ sc, uint32_t *__restrict__ out,
+                                 int m, int n) {
     const long idx = long(blockIdx.x) * blockDim.x + threadIdx.x;
     const int nkb = n / 128;
-    if (idx >= long(m) * nkb * 16) return;
-    const long row = idx / (nkb * 16);
-    const int rem = int(idx % (nkb * 16)), kb = rem / 16, hq = rem % 16, h = hq / 8, q = hq % 8;
+    const long nchunks = long(m / 16) * nkb;
+    if (idx >= nchunks * (W4_CHUNK / 4)) return;
+    const long chunk = idx / (W4_CHUNK / 4);
+    const int wi = int(idx % (W4_CHUNK / 4));
+    const int tile = int(chunk / nkb), kb = int(chunk % nkb);
     uint32_t w = 0;
-    for (int e = 0; e < 8; ++e) {
-        const long col = long(kb) * 128 + 16 * q + 8 * h + e;
-        const uint32_t byte = in[row * (n / 2) + col / 2];
-        const uint32_t nib = (col & 1) ? (byte >> 4) : (byte & 15);
-        const int j = e & 3, hi = e >> 2;
-        w |= nib << (8 * j + 4 * hi);
+    if (wi < 256) {
+        const int wq = wi & 3, c = (wi >> 2) & 15, ph = wi >> 6;  // ph = p * 2 + h
+        const int h = ph & 1, q = (ph >> 1) * 4 + wq;
+        const long row = long(tile) * 16 + c;
+        for (int e = 0; e < 8; ++e) {
+            const long col = long(kb) * 128 + 16 * q + 8 * h + e;
+            const uint32_t byte = in[row * (n / 2) + col / 2];
+            const uint32_t nib = (col & 1) ? (byte >> 4) : (byte & 15);
+            const int j = e & 3, hi = e >> 2;
+            w |= nib << (8 * j + 4 * hi);
+        }
+    } else {
+        const int s = wi - 256, c = s >> 1, hh = s & 1;
+        const long row = long(tile) * 16 + c;
+        for (int i = 0; i < 4; ++i) w |= uint32_t(sc[row * (n / 16) + long(kb) * 8 + 4 * hh + i]) << (8 * i);
     }
     out[idx] = w;
 }
+#define W4CHUNK(tile, kb) (w4 + (size_t(tile) * size_t(nkb) + size_t(kb)) * size_t(W4_CHUNK))
 
-// Decode-sized: block = 8 waves = 128 features (wave: 16 features), K split over gridDim.y (partials as in
-// w8a8_small_kernel). Tokens (A operand) straight from global.
+// ---- exact decode kernel: the e4m3 scale of each 16-column window is applied to the fp32 WMMA result (one WMMA = one
+// window), the activation block scale once per K block, gs at the end. A = tokens, B = weights (D[token][feature]).
+// Decode-sized: block = 8 waves = 128 features (wave: 16 features), K split over gridDim.y (partials as in w8a8_small).
 template <int MT>
-__global__ __launch_bounds__(256) void w4a8_small_kernel(const uint8_t *__restrict__ w4, const uint8_t *__restrict__ sc,
-                                                         const float *__restrict__ gs, int m, int n,
-                                                         const uint8_t *__restrict__ x, const float *__restrict__ xs,
-                                                         int rows, float *__restrict__ y, int ldy, long split_stride,
-                                                         int kbps) {
+__global__ __launch_bounds__(256) void w4a8_small_exact_kernel(const uint8_t *__restrict__ w4, const float *__restrict__ gs,
+                                                               int m, int n, const uint8_t *__restrict__ x,
+                                                               const float *__restrict__ xs, int rows,
+                                                               float *__restrict__ y, int ldy, long split_stride, int kbps) {
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
     const int nkb = n / 128;
-    const int f0 = int(blockIdx.x) * 128 + wave * 16;
+    const int tile = int(blockIdx.x) * 8 + wave, f0 = tile * 16;
     const int kb0 = int(blockIdx.y) * kbps, kb1 = min(nkb, kb0 + kbps);
-    const bool active = f0 < m;
-    const size_t row = size_t(active ? f0 + c : 0);
-    const uint8_t *wr = w4 + row * size_t(n / 2) + 32 * h;
-    const uint8_t *sr = sc + row * size_t(n / 16);
     const uint8_t *xr = x + size_t(c) * n + 8 * h;
     v8f acc[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) acc[t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
     const int kl = kb1 - 1;
+#define LD4(KB, W0, W1, SC)                                                                                    \
+    {                                                                                                          \
+        const uint8_t *cb_ = W4CHUNK(tile, KB);                                                                \
+        W0 = *reinterpret_cast<const uint4 *>(cb_ + (0 * 2 + h) * 256 + c * 16);                               \
+        W1 = *reinterpret_cast<const uint4 *>(cb_ + (1 * 2 + h) * 256 + c * 16);                               \
+        SC = *reinterpret_cast<const uint2 *>(cb_ + 1024 + c * 8);                                             \
+    }
     uint4 wc[2], wn[2];
     uint2 sc_c, sc_n;
-    wc[0] = *reinterpret_cast<const uint4 *>(wr + size_t(kb0) * 64);
-    wc[1] = *reinterpret_cast<const uint4 *>(wr + size_t(kb0) * 64 + 16);
-    sc_c = *reinterpret_cast<const uint2 *>(sr + size_t(kb0) * 8);
+    LD4(kb0, wc[0], wc[1], sc_c);
     {
         const int k1 = min(kb0 + 1, kl);
-        wn[0] = *reinterpret_cast<const uint4 *>(wr + size_t(k1) * 64);
-        wn[1] = *reinterpret_cast<const uint4 *>(wr + size_t(k1) * 64 + 16);
-        sc_n = *reinterpret_cast<const uint2 *>(sr + size_t(k1) * 8);
+        LD4(k1, wn[0], wn[1], sc_n);
     }
     for (int kb = kb0; kb < kb1; ++kb) {
         uint4 wn2[2];
         uint2 sc_n2;
         {
             const int kn = min(kb + 2, kl);
-            wn2[0] = *reinterpret_cast<const uint4 *>(wr + size_t(kn) * 64);
-            wn2[1] = *reinterpret_cast<const uint4 *>(wr + size_t(kn) * 64 + 16);
-            sc_n2 = *reinterpret_cast<const uint2 *>(sr + size_t(kn) * 8);
+            LD4(kn, wn2[0], wn2[1], sc_n2);
         }
         float sf[8];
         e4m3x8_to_f32(sc_c, sf);
@@ -453,7 +467,7 @@ __global__ __launch_bounds__(256) void w4a8_small_kernel(const uint8_t *__restri
         wn[1] = wn2[1];
         sc_n = sc_n2;
     }
-    if (!active) return;
+#undef LD4
     const float g = gs[f0 / 128];
     float *yo = y + long(blockIdx.y) * split_stride + f0 + c;
 #pragma unroll
@@ -465,13 +479,130 @@ __global__ __launch_bounds__(256) void w4a8_small_kernel(const uint8_t *__restri
         }
 }
 
-// Prefill-sized: tile 128 features x 32*TT tokens, 8 waves as 4 (32 features) x 2 (16*TT tokens). Weights are
+// ---- v2: the e2m1 x e4m3-scale product is formed in the dequantisation (one 8-entry e4m3 LUT per 16-column window:
+// e4m3(c * s / 8), c in {0,.5,1,1.5,2,3,4,6}; the /8 keeps 6 * 448 inside the e4m3 range and is undone with the fp32
+// result), so the WMMA loop has no per-window rescale: ONE fp32 rescale (activation block scale) per K block. The e4m3
+// rounding of the product is not exact for ~23% of the weights (codes 1.5/3/6 with an odd-mantissa scale): rms weight error
+// 2.1% of |w| on top of the 9-10% e2m1 quantisation error (QWEN_W4_EXACT=1: the exact kernels above).
+template <int J>
+__device__ __forceinline__ void w4_lut(uint32_t sw, uint32_t &lo, uint32_t &hi) {
+    const float s = __builtin_amdgcn_cvt_f32_fp8(int(sw), J);
+    int t = __builtin_amdgcn_cvt_pk_fp8_f32(0.f, s * 0.0625f, 0, false);
+    lo = uint32_t(__builtin_amdgcn_cvt_pk_fp8_f32(s * 0.125f, s * 0.1875f, t, true));
+    t = __builtin_amdgcn_cvt_pk_fp8_f32(s * 0.25f, s * 0.375f, 0, false);
+    hi = uint32_t(__builtin_amdgcn_cvt_pk_fp8_f32(s * 0.5f, s * 0.75f, t, true));
+}
+__device__ __forceinline__ uint32_t fp4x4_lut(uint32_t sel8, uint32_t sgn8, uint32_t lo, uint32_t hi) {
+    return __builtin_amdgcn_perm(hi, lo, sel8) | sgn8;
+}
+// 8 nibbles (byte j: element j low, element 4+j high) -> 8 prescaled e4m3 bytes (a0: elements 0..3, a1: 4..7)
+__device__ __forceinline__ void w4_deq8(uint32_t w, uint32_t lo, uint32_t hi, uint32_t &a0, uint32_t &a1) {
+    a0 = fp4x4_lut(w & 0x07070707u, (w << 4) & 0x80808080u, lo, hi);
+    a1 = fp4x4_lut((w >> 4) & 0x07070707u, w & 0x80808080u, lo, hi);
+}
+// 16 columns of a window (words w0: columns 0..7, w1: 8..15) -> 16 prescaled e4m3 bytes
+#define W4_DQ(Q, S, W0, W1, OUT)                       \
+    {                                                  \
+        uint32_t lo_, hi_, a0_, a1_, b0_, b1_;         \
+        w4_lut<Q>(S, lo_, hi_);                        \
+        w4_deq8(W0, lo_, hi_, a0_, a1_);               \
+        w4_deq8(W1, lo_, hi_, b0_, b1_);               \
+        OUT = u4v{a0_, a1_, b0_, b1_};                 \
+    }
+
+// Decode-sized v2: A = weights (16 features x 16 K slots), B = tokens: D[feature][token], so the lane that owns token c also
+// owns its activation scale (one load per K block and tile). Lane (c, h) dequantises windows 4h..4h+3 (64 weights of
+// feature c, 32 contiguous packed bytes + 4 scale bytes per K block); WMMA j consumes 8 consecutive columns of them
+// (columns 64h + 8j.. of the K block) against the same columns of the tokens, so each lane half contributes its own columns.
+template <int MT>
+__global__ __launch_bounds__(256) void w4a8_small_kernel(const uint8_t *__restrict__ w4, const float *__restrict__ gs, int m,
+                                                         int n, const uint8_t *__restrict__ x, const float *__restrict__ xs,
+                                                         int rows, float *__restrict__ y, int ldy, long split_stride,
+                                                         int kbps) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+    const int nkb = n / 128;
+    const int tile = int(blockIdx.x) * 8 + wave, f0 = tile * 16;
+    const int kb0 = int(blockIdx.y) * kbps, kb1 = min(nkb, kb0 + kbps);
+    const uint8_t *xr = x + size_t(c) * n + 64 * h;
+    const float *xsr = xs + size_t(c) * nkb;
+    v8f acc[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) acc[t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    const int kl = kb1 - 1;
+#define LD4(KB, W0, W1, SC)                                                                                    \
+    {                                                                                                          \
+        const uint8_t *cb_ = W4CHUNK(tile, KB);                                                                \
+        W0 = *reinterpret_cast<const u4v *>(cb_ + (h * 2 + 0) * 256 + c * 16);                                 \
+        W1 = *reinterpret_cast<const u4v *>(cb_ + (h * 2 + 1) * 256 + c * 16);                                 \
+        SC = *reinterpret_cast<const uint32_t *>(cb_ + 1024 + c * 8 + 4 * h);                                  \
+    }
+    u4v wc0, wc1, wn0, wn1;
+    uint32_t sc_c, sc_n;
+    LD4(kb0, wc0, wc1, sc_c);
+    {
+        const int k1 = min(kb0 + 1, kl);
+        LD4(k1, wn0, wn1, sc_n);
+    }
+    for (int kb = kb0; kb < kb1; ++kb) {
+        u4v wn20, wn21;
+        uint32_t sc_n2;
+        {
+            const int kn = min(kb + 2, kl);
+            LD4(kn, wn20, wn21, sc_n2);
+        }
+        // token columns past `rows` are not loaded (zeros): at 1..8 rows the activation traffic drops 16x..2x; their outputs are never stored
+        float xsv[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) xsv[t] = (16 * t + c < rows) ? xsr[size_t(16 * t) * nkb + kb] : 0.f;
+        v8f tmp[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) tmp[t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+        const uint32_t w0[4] = {wc0.x, wc0.y, wc0.z, wc0.w}, w1[4] = {wc1.x, wc1.y, wc1.z, wc1.w};
+#define OP(Q)                                                                                                       \
+    {                                                                                                               \
+        u4v d_;                                                                                                     \
+        W4_DQ(Q, sc_c, w0[Q], w1[Q], d_);                                                                           \
+        _Pragma("unroll") for (int t = 0; t < MT; ++t) {                                                            \
+            const u4v xa = (16 * t + c < rows)                                                                      \
+                               ? *reinterpret_cast<const u4v *>(xr + size_t(16 * t) * n + size_t(kb) * 128 + 16 * Q) \
+                               : u4v{0, 0, 0, 0};                                                                   \
+            tmp[t] = wmma8(d_.x, d_.y, xa.x, xa.y, tmp[t]);                                                         \
+            tmp[t] = wmma8(d_.z, d_.w, xa.z, xa.w, tmp[t]);                                                         \
+        }                                                                                                           \
+    }
+        OP(0) OP(1) OP(2) OP(3)
+#undef OP
+#pragma unroll
+        for (int t = 0; t < MT; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(tmp[t][i], xsv[t], acc[t][i]);
+        wc0 = wn0;
+        wc1 = wn1;
+        sc_c = sc_n;
+        wn0 = wn20;
+        wn1 = wn21;
+        sc_n = sc_n2;
+    }
+#undef LD4
+    const float g8 = 8.f * gs[f0 / 128];
+    float *yo = y + long(blockIdx.y) * split_stride + f0 + 8 * h;
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const int tok = 16 * t + c;
+        if (tok >= rows) continue;
+        float4 *p = reinterpret_cast<float4 *>(yo + size_t(tok) * ldy);
+        p[0] = make_float4(acc[t][0] * g8, acc[t][1] * g8, acc[t][2] * g8, acc[t][3] * g8);
+        p[1] = make_float4(acc[t][4] * g8, acc[t][5] * g8, acc[t][6] * g8, acc[t][7] * g8);
+    }
+}
+
+// Prefill-sized exact kernel: tile 128 features x 32*TT tokens, 8 waves as 4 (32 features) x 2 (16*TT tokens). Weights are
 // dequantised to e4m3 (unscaled) into LDS per 128-column K block, their 16-column scales kept beside them.
 template <int TT>
-__global__ __launch_bounds__(256) void w4a8_big_kernel(const uint8_t *__restrict__ w4, const uint8_t *__restrict__ sc,
-                                                       const float *__restrict__ gs, int m, int n,
-                                                       const uint8_t *__restrict__ x, const float *__restrict__ xs,
-                                                       int rows, float *__restrict__ y, int ldy) {
+__global__ __launch_bounds__(256) void w4a8_big_exact_kernel(const uint8_t *__restrict__ w4, const float *__restrict__ gs,
+                                                             int m, int n, const uint8_t *__restrict__ x,
+                                                             const float *__restrict__ xs, int rows, float *__restrict__ y,
+                                                             int ldy) {
     __shared__ __align__(16) uint8_t wt[128][XS_PAD], xt[32 * TT][XS_PAD];
     __shared__ __align__(8) uint8_t ssl[128][8];
     __shared__ float xss[32 * TT];
@@ -487,12 +618,13 @@ __global__ __launch_bounds__(256) void w4a8_big_kernel(const uint8_t *__restrict
     u4v rw[2], rx[TT];
     uint2 rs = make_uint2(0, 0);
     const int wr_ = threadIdx.x >> 1, wh = threadIdx.x & 1;  // weight staging: row, half
+    const int wtile = (fb + wr_) >> 4, wc_ = wr_ & 15, stile = (fb + int(threadIdx.x & 127)) >> 4, sc_ = threadIdx.x & 15;
 #define GLOAD4(kb)                                                                                                 \
     do {                                                                                                           \
-        const uint8_t *p_ = w4 + size_t(fb + wr_) * size_t(n / 2) + size_t(kb) * 64 + 32 * wh;                      \
+        const uint8_t *p_ = W4CHUNK(wtile, kb) + wh * 256 + wc_ * 16;                                              \
         rw[0] = *reinterpret_cast<const u4v *>(p_);                                                              \
-        rw[1] = *reinterpret_cast<const u4v *>(p_ + 16);                                                         \
-        if (threadIdx.x < 128) rs = *reinterpret_cast<const uint2 *>(sc + size_t(fb + threadIdx.x) * size_t(n / 16) + size_t(kb) * 8); \
+        rw[1] = *reinterpret_cast<const u4v *>(p_ + 512);                                                        \
+        if (threadIdx.x < 128) rs = *reinterpret_cast<const uint2 *>(W4CHUNK(stile, kb) + 1024 + sc_ * 8);         \
         _Pragma("unroll") for (int p = 0; p < TT; ++p) {                                                           \
             const int i = threadIdx.x + 256 * p, r = i >> 3, qq = i & 7;                                           \
             const int tr = min(tb + r, rows - 1);                                                                  \
@@ -564,6 +696,127 @@ __global__ __launch_bounds__(256) void w4a8_big_kernel(const uint8_t *__restrict
 #pragma unroll
             for (int a = 0; a < 2; ++a) y[size_t(tok) * ldy + fb + wf * 32 + 16 * a + c] = acc[a][t][i] * g;
         }
+}
+
+// Prefill v2 (W8A8-style main loop on the LDS tile of prescaled e4m3 weights, see above). Thread (row, wh) loads the 16 B of
+// windows 4wh..4wh+3 for both halves and their 4 scale bytes, so every window is dequantised by one thread (LUT built once).
+template <int TT, bool GU, bool OB>
+__global__ __launch_bounds__(256) void w4a8_big2_kernel(const uint8_t *__restrict__ w4, const float *__restrict__ gs, int m,
+                                                        int n, const uint8_t *__restrict__ x, const float *__restrict__ xs,
+                                                        int rows, float *__restrict__ y, int ldy,
+                                                        uint16_t *__restrict__ guo) {
+    __shared__ __align__(16) uint8_t wt[128][XS_PAD], xt[32 * TT][XS_PAD];
+    __shared__ float xss[32 * TT];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+    const int wf = wave & 3, wk = wave >> 2;
+    const int nkb = n / 128;
+    const int fb = int(blockIdx.y) * 128, tb = int(blockIdx.x) * 32 * TT;
+    const int F2 = m / 2, f0 = int(blockIdx.y) * 64;
+    v8f acc[2][TT];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[a][t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    const int sr_ = threadIdx.x >> 1, wh = threadIdx.x & 1;  // weight staging: tile row, window group
+    const int grow = WROW(sr_), wtile = grow >> 4, wc_ = grow & 15;
+    u4v rw0, rw1, rx[TT];
+    uint32_t rs;
+#define GLOAD4(kb)                                                                                                 \
+    do {                                                                                                           \
+        const uint8_t *p_ = W4CHUNK(wtile, kb);                                                                    \
+        rw0 = *reinterpret_cast<const u4v *>(p_ + (wh * 2 + 0) * 256 + wc_ * 16);                                  \
+        rw1 = *reinterpret_cast<const u4v *>(p_ + (wh * 2 + 1) * 256 + wc_ * 16);                                  \
+        rs = *reinterpret_cast<const uint32_t *>(p_ + 1024 + wc_ * 8 + 4 * wh);                                    \
+        _Pragma("unroll") for (int p = 0; p < TT; ++p) {                                                           \
+            const int i = threadIdx.x + 256 * p, r = i >> 3, qq = i & 7;                                           \
+            const int tr = min(tb + r, rows - 1);                                                                  \
+            rx[p] = *reinterpret_cast<const u4v *>(x + size_t(tr) * n + size_t(kb) * 128 + qq * 16);             \
+        }                                                                                                          \
+    } while (0)
+    GLOAD4(0);
+    for (int kb = 0; kb < nkb; ++kb) {
+        u4v dq[4];
+        {
+            const uint32_t w0[4] = {rw0.x, rw0.y, rw0.z, rw0.w}, w1[4] = {rw1.x, rw1.y, rw1.z, rw1.w};
+            W4_DQ(0, rs, w0[0], w1[0], dq[0]) W4_DQ(1, rs, w0[1], w1[1], dq[1]) W4_DQ(2, rs, w0[2], w1[2], dq[2])
+            W4_DQ(3, rs, w0[3], w1[3], dq[3])
+        }
+        __syncthreads();
+#pragma unroll
+        for (int q = 0; q < 4; ++q) *reinterpret_cast<u4v *>(&wt[sr_][64 * wh + 16 * q]) = dq[q];
+#pragma unroll
+        for (int p = 0; p < TT; ++p) {
+            const int i = threadIdx.x + 256 * p, r = i >> 3, qq = i & 7;
+            *reinterpret_cast<u4v *>(&xt[r][qq * 16]) = rx[p];
+        }
+        if (threadIdx.x < 32 * TT) xss[threadIdx.x] = xs[size_t(min(tb + int(threadIdx.x), rows - 1)) * nkb + kb];
+        __syncthreads();
+        GLOAD4(min(kb + 1, nkb - 1));
+        v8f tmp[2][TT];
+#pragma unroll
+        for (int a = 0; a < 2; ++a)
+#pragma unroll
+            for (int t = 0; t < TT; ++t) tmp[a][t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            u4v av[2], bv[TT];
+#pragma unroll
+            for (int a = 0; a < 2; ++a) av[a] = *reinterpret_cast<const u4v *>(&wt[wf * 32 + 16 * a + c][32 * j + 16 * h]);
+#pragma unroll
+            for (int t = 0; t < TT; ++t) bv[t] = *reinterpret_cast<const u4v *>(&xt[wk * 16 * TT + 16 * t + c][32 * j + 16 * h]);
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int t = 0; t < TT; ++t) {
+                    tmp[a][t] = wmma8(av[a].x, av[a].y, bv[t].x, bv[t].y, tmp[a][t]);
+                    tmp[a][t] = wmma8(av[a].z, av[a].w, bv[t].z, bv[t].w, tmp[a][t]);
+                }
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            const float xv = xss[wk * 16 * TT + 16 * t + c];
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[a][t][i] = fmaf(tmp[a][t][i], xv, acc[a][t][i]);
+        }
+    }
+#undef GLOAD4
+    // 8 * gs: the prescale; gate / up rows of the GU tile come from two tensors (two gs entries)
+    const float g8 = 8.f * gs[GU ? f0 / 128 : fb / 128], g8u = GU ? 8.f * gs[(F2 + f0) / 128] : g8;
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+        const int tok = tb + wk * 16 * TT + 16 * t + c;
+        if (tok >= rows) continue;
+        if (GU) {
+            uint32_t o[4];
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                const float g0 = bf2f(f2bf(acc[0][t][i] * g8)), u0 = bf2f(f2bf(acc[1][t][i] * g8u));
+                const float g1 = bf2f(f2bf(acc[0][t][i + 1] * g8)), u1 = bf2f(f2bf(acc[1][t][i + 1] * g8u));
+                o[i / 2] = uint32_t(f2bf(silu_gu(g0) * u0)) | (uint32_t(f2bf(silu_gu(g1) * u1)) << 16);
+            }
+            *reinterpret_cast<uint4 *>(guo + size_t(tok) * ldy + f0 + wf * 16 + 8 * h) = make_uint4(o[0], o[1], o[2], o[3]);
+            continue;
+        }
+        if (OB) {
+#pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                uint32_t o[4];
+#pragma unroll
+                for (int i = 0; i < 8; i += 2)
+                    o[i / 2] = uint32_t(f2bf(acc[a][t][i] * g8)) | (uint32_t(f2bf(acc[a][t][i + 1] * g8)) << 16);
+                *reinterpret_cast<uint4 *>(guo + size_t(tok) * ldy + fb + wf * 32 + 16 * a + 8 * h) = make_uint4(o[0], o[1], o[2], o[3]);
+            }
+            continue;
+        }
+#pragma unroll
+        for (int a = 0; a < 2; ++a) {
+            float4 *p = reinterpret_cast<float4 *>(y + size_t(tok) * ldy + fb + wf * 32 + 16 * a + 8 * h);
+            p[0] = make_float4(acc[a][t][0] * g8, acc[a][t][1] * g8, acc[a][t][2] * g8, acc[a][t][3] * g8);
+            p[1] = make_float4(acc[a][t][4] * g8, acc[a][t][5] * g8, acc[a][t][6] * g8, acc[a][t][7] * g8);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- bf16 GEMV, any row count
@@ -728,16 +981,33 @@ void q_w8a8(const uint8_t *w, const float *ws, int m, int n, const uint8_t *x8, 
     if (rows <= 64) q_w8a8_small(w, ws, m, n, x8, xs, rows, y, ldy, partial, st);
     else q_w8a8_big(w, ws, m, n, x8, xs, rows, y, ldy, st);
 }
-void q_w4_repack(const uint8_t *packed, uint8_t *out, int m, int n, hipStream_t st) {
-    if (n % 128) throw std::runtime_error("q_w4_repack: n % 128");
-    const long words = long(m) * (n / 128) * 16;
-    w4_repack_kernel<<<unsigned((words + 255) / 256), 256, 0, st>>>(packed, reinterpret_cast<uint32_t *>(out), m, n);
+void q_w4_repack(const uint8_t *packed, const uint8_t *scales, uint8_t *out, int m, int n, hipStream_t st) {
+    if (n % 128 || m % 128) throw std::runtime_error("q_w4_repack: m, n % 128");
+    const long words = long(m / 16) * (n / 128) * (W4_CHUNK / 4);
+    w4_repack_kernel<<<unsigned((words + 255) / 256), 256, 0, st>>>(packed, scales, reinterpret_cast<uint32_t *>(out), m, n);
     HIP_CHECK(hipGetLastError());
 }
-void q_w4a8_small(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
-                  int rows, float *y, int ldy, float *partial, hipStream_t st) {
+// K splits of the W4A8 decode kernels: aim for >= target blocks (QWEN_W4_SPLITW, default 256 like the W8A8 rule)
+int q_w4a8_splits(int m, int n) {
+    const int fblocks = (m + 127) / 128, nkb = n / 128;
+    static const int target = std::getenv("QWEN_W4_SPLITW") ? std::atoi(std::getenv("QWEN_W4_SPLITW")) : 256;
+    int want = std::max(1, target / std::max(1, fblocks));
+    want = std::min(want, std::max(1, nkb / 2));
+    const int kbps = (nkb + want - 1) / want;
+    return (nkb + kbps - 1) / kbps;
+}
+size_t q_w4a8_small_scratch(int m, int n, int rows) {
+    const int s = q_w4a8_splits(m, n);
+    return s > 1 ? size_t(s) * size_t(rows) * size_t(m) : 0;
+}
+static bool w4_exact() {
+    static const bool e = std::getenv("QWEN_W4_EXACT") && std::getenv("QWEN_W4_EXACT")[0] == '1';
+    return e;
+}
+static void w4a8_small_launch(bool exact, const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
+                              int rows, float *y, int ldy, float *partial, hipStream_t st) {
     if (m % 128 || n % 128 || rows > 64 || rows < 1) throw std::runtime_error("q_w4a8_small: shape");
-    const int nkb = n / 128, splits = q_w8a8_splits(m, n);
+    const int nkb = n / 128, splits = q_w4a8_splits(m, n);
     const int kbps = (nkb + splits - 1) / splits;
     const dim3 grid(unsigned(m / 128), unsigned(splits));
     float *out = splits > 1 ? partial : y;
@@ -745,7 +1015,9 @@ void q_w4a8_small(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, 
     const long ss = long(rows) * m;
     if (splits > 1 && !partial) throw std::runtime_error("q_w4a8_small: partial scratch required");
     const int mt = (rows + 15) / 16;
-#define QW4(MT) w4a8_small_kernel<MT><<<grid, 256, 0, st>>>(w4, sc, gs, m, n, x8, xs, rows, out, ldo, ss, kbps)
+#define QW4(MT)                                                                                                         \
+    if (exact) w4a8_small_exact_kernel<MT><<<grid, 256, 0, st>>>(w4, gs, m, n, x8, xs, rows, out, ldo, ss, kbps);       \
+    else w4a8_small_kernel<MT><<<grid, 256, 0, st>>>(w4, gs, m, n, x8, xs, rows, out, ldo, ss, kbps)
     switch (mt) {
     case 1: QW4(1); break;
     case 2: QW4(2); break;
@@ -760,23 +1032,47 @@ void q_w4a8_small(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, 
         HIP_CHECK(hipGetLastError());
     }
 }
-void q_w4a8_big(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
-                int rows, float *y, int ldy, hipStream_t st) {
+void q_w4a8_small(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows, float *y,
+                  int ldy, float *partial, hipStream_t st) {
+    w4a8_small_launch(w4_exact(), w4, gs, m, n, x8, xs, rows, y, ldy, partial, st);
+}
+void q_w4a8_small_exact(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows,
+                        float *y, int ldy, float *partial, hipStream_t st) {
+    w4a8_small_launch(true, w4, gs, m, n, x8, xs, rows, y, ldy, partial, st);
+}
+void q_w4a8_big_exact(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows, float *y,
+                      int ldy, hipStream_t st) {
     if (m % 128 || n % 128) throw std::runtime_error("q_w4a8_big: m, n % 128");
-    static const int tt = std::getenv("QWEN_BIG_TT4") ? std::atoi(std::getenv("QWEN_BIG_TT4")) : 4;
-    if (tt == 4) {
-        const dim3 grid(unsigned((rows + 127) / 128), unsigned(m / 128));
-        w4a8_big_kernel<4><<<grid, 256, 0, st>>>(w4, sc, gs, m, n, x8, xs, rows, y, ldy);
-    } else {
-        const dim3 grid(unsigned((rows + 63) / 64), unsigned(m / 128));
-        w4a8_big_kernel<2><<<grid, 256, 0, st>>>(w4, sc, gs, m, n, x8, xs, rows, y, ldy);
-    }
+    const dim3 grid(unsigned((rows + 127) / 128), unsigned(m / 128));
+    w4a8_big_exact_kernel<4><<<grid, 256, 0, st>>>(w4, gs, m, n, x8, xs, rows, y, ldy);
     HIP_CHECK(hipGetLastError());
 }
-void q_w4a8(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
-            int rows, float *y, int ldy, float *partial, hipStream_t st) {
-    if (rows <= 64) q_w4a8_small(w4, sc, gs, m, n, x8, xs, rows, y, ldy, partial, st);
-    else q_w4a8_big(w4, sc, gs, m, n, x8, xs, rows, y, ldy, st);
+void q_w4a8_big(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows, float *y,
+                int ldy, hipStream_t st) {
+    if (w4_exact()) return q_w4a8_big_exact(w4, gs, m, n, x8, xs, rows, y, ldy, st);
+    if (m % 128 || n % 128) throw std::runtime_error("q_w4a8_big: m, n % 128");
+    const dim3 grid(unsigned((rows + 127) / 128), unsigned(m / 128));
+    w4a8_big2_kernel<4, false, false><<<grid, 256, 0, st>>>(w4, gs, m, n, x8, xs, rows, y, ldy, nullptr);
+    HIP_CHECK(hipGetLastError());
+}
+void q_w4a8_big_bf16(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows,
+                     uint16_t *yb, int ldy, hipStream_t st) {
+    if (m % 128 || n % 128) throw std::runtime_error("q_w4a8_big_bf16: m, n % 128");
+    const dim3 grid(unsigned((rows + 127) / 128), unsigned(m / 128));
+    w4a8_big2_kernel<4, false, true><<<grid, 256, 0, st>>>(w4, gs, m, n, x8, xs, rows, nullptr, ldy, yb);
+    HIP_CHECK(hipGetLastError());
+}
+void q_w4a8_gateup(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows,
+                   uint16_t *gu, int ldo, hipStream_t st) {
+    if (m % 256 || n % 128) throw std::runtime_error("q_w4a8_gateup: m % 256, n % 128");
+    const dim3 grid(unsigned((rows + 127) / 128), unsigned(m / 128));
+    w4a8_big2_kernel<4, true, false><<<grid, 256, 0, st>>>(w4, gs, m, n, x8, xs, rows, nullptr, ldo, gu);
+    HIP_CHECK(hipGetLastError());
+}
+void q_w4a8(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows, float *y, int ldy,
+            float *partial, hipStream_t st) {
+    if (rows <= 64) q_w4a8_small(w4, gs, m, n, x8, xs, rows, y, ldy, partial, st);
+    else q_w4a8_big(w4, gs, m, n, x8, xs, rows, y, ldy, st);
 }
 void q_bf16_gemv_any(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, float *y, int ldy,
                      hipStream_t st) {

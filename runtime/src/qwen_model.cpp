@@ -196,9 +196,9 @@ struct QwenStage {
         bool fp8 = false;               // E4M3 [m][n] + 128x128 block scales (bf16 flag also set)
         DeviceBuffer<uint8_t> w8;
         DeviceBuffer<float> ws;
-        // NVFP4 (W4A8): repacked e2m1 codes [m][n/2] (q_w4_repack), e4m3 scales [m][n/16], f32 global scale per 128 rows
+        // NVFP4 (W4A8): tile16 repack of the e2m1 codes [m][n/2] and e4m3 scales [m][n/16] (q_w4_repack: m * n * 0.5625 bytes), f32 global scale per 128 rows
         bool fp4 = false;
-        DeviceBuffer<uint8_t> w4, s4;
+        DeviceBuffer<uint8_t> w4;
         DeviceBuffer<float> g4;
         // row-wise concatenation of linears sharing the input (output rows [off, off + part.m) of each part); `own`
         // holds parts built at load, `view` points at them (or, in sweep mode, at the layer's own linears)
@@ -341,27 +341,23 @@ struct QwenStage {
         }
     }
     static void fuse_fp4(Linear &dst, std::initializer_list<Linear *> parts) {
-        size_t wb = 0, sb = 0, gb = 0;
+        size_t wb = 0, gb = 0;
         dst.fp4 = dst.bf16 = true;
         dst.m = 0;
         dst.n = (*parts.begin())->n;
         for (Linear *p : parts) {
             if (!p->fp4 || p->n != dst.n || p->m % 128) throw std::runtime_error("fuse_fp4: incompatible parts");
             wb += p->w4.size();
-            sb += p->s4.size();
             gb += p->g4.size();
             dst.m += p->m;
         }
         dst.w4.resize(wb);
-        dst.s4.resize(sb);
         dst.g4.resize(gb);
-        size_t ow = 0, os = 0, og = 0;
+        size_t ow = 0, og = 0;
         for (Linear *p : parts) {
             HIP_CHECK(hipMemcpy(dst.w4.data() + ow, p->w4.data(), p->w4.bytes(), hipMemcpyDeviceToDevice));
-            HIP_CHECK(hipMemcpy(dst.s4.data() + os, p->s4.data(), p->s4.bytes(), hipMemcpyDeviceToDevice));
             HIP_CHECK(hipMemcpy(dst.g4.data() + og, p->g4.data(), p->g4.bytes(), hipMemcpyDeviceToDevice));
             ow += p->w4.size();
-            os += p->s4.size();
             og += p->g4.size();
             *p = Linear{};
         }
@@ -549,10 +545,21 @@ struct QwenStage {
             return;
         }
         if (L.fp4) {
-            q_w4a8(L.w4.data(), L.s4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy ? ldy : L.m, gpart.data(), stream);
+            q_w4a8(L.w4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy ? ldy : L.m, gpart.data(), stream);
             return;
         }
         q_w8a8(L.w8.data(), L.ws.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy ? ldy : L.m, gpart.data(), stream);
+    }
+    // prefill-sized GEMM on activations already quantised into xq8 / xqs, any non-view fp8 / fp4 linear (big kernels always)
+    void big_q(const Linear &L, int rows, float *y, int ldy) {
+        if (L.fp4) q_w4a8_big(L.w4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy, stream);
+        else q_w8a8_big(L.w8.data(), L.ws.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy, stream);
+    }
+    static bool w4_exact() { return std::getenv("QWEN_W4_EXACT") && std::getenv("QWEN_W4_EXACT")[0] == '1'; }
+    // fused norm + activation quantisation feeds a plain fp8 or fp4 linear (QWEN_W4_EXACT=1: fp4 as before, unfused)
+    static bool nq_ok(const Linear &L) {
+        static const bool on = !env_zero("QWEN_NQ_FUSED");
+        return on && L.view.empty() && (L.fp8 != L.fp4) && !(L.fp4 && w4_exact());
     }
     void forward_chunk(const int *tokens_h, int rows, int slot, int pos0);
     // multi-sequence prefill: rows [row0, row0 + n) belong to (slot, positions pos0..). Empty: one
@@ -592,7 +599,13 @@ struct QwenStage {
             q_w8a8_gateup(w.f_gu.w8.data(), w.f_gu.ws.data(), w.f_gu.m, w.f_gu.n, xq8.data(), xqs.data(), rows, gu.data(), F, stream);
             return;
         }
-        if (quantised) q_w8a8_big(w.f_gu.w8.data(), w.f_gu.ws.data(), w.f_gu.m, w.f_gu.n, xq8.data(), xqs.data(), rows, z.data(), w.f_gu.m, stream);
+        static const bool exact4 = w4_exact();
+        if (fused_gu && prefill_big && w.f_gu.fp4 && !exact4 && w.f_gu.view.empty() && w.f_gu.m == 2 * F && F % 128 == 0 && (2 * F) % 256 == 0) {
+            if (!quantised) q_act_quant(hn, H, rows, H, xq8.data(), xqs.data(), stream);
+            q_w4a8_gateup(w.f_gu.w4.data(), w.f_gu.g4.data(), w.f_gu.m, w.f_gu.n, xq8.data(), xqs.data(), rows, gu.data(), F, stream);
+            return;
+        }
+        if (quantised) big_q(w.f_gu, rows, z.data(), w.f_gu.m);
         else
         run_linear(w.f_gu, hn, H, rows, z.data());
         q_gateup(z.data(), z.data() + F, ones_f.data(), ones_f.data(), gu.data(), rows, F, 2 * F, stream);
@@ -1086,18 +1099,18 @@ void QwenStage::load_fp4(Linear &L, const QwenCheckpoint &ck, const std::string 
         HIP_CHECK(hipStreamSynchronize(stream));
         return;
     }
-    DeviceBuffer<uint8_t> tmp;
+    DeviceBuffer<uint8_t> tmp, tsc;
     const uint8_t *pk = reinterpret_cast<const uint8_t *>(raw.data());
     const uint8_t *sp = reinterpret_cast<const uint8_t *>(rsc.data());
     if (sl.whole()) {
         tmp.upload(std::span<const uint8_t>(pk, raw.size()));
-        L.s4.upload(std::span<const uint8_t>(sp, rsc.size()));
+        tsc.upload(std::span<const uint8_t>(sp, rsc.size()));
     } else {
         tmp.upload(slice2d(pk, out, in / 2, colscale(2)));
-        L.s4.upload(slice2d(sp, out, in / 16, colscale(16)));
+        tsc.upload(slice2d(sp, out, in / 16, colscale(16)));
     }
-    L.w4.resize(size_t(L.m) * L.n / 2);
-    q_w4_repack(tmp.data(), L.w4.data(), L.m, L.n, stream);
+    L.w4.resize(size_t(L.m) * L.n / 16 * 9);  // 16 rows x 128 columns = 1152 bytes per chunk
+    q_w4_repack(tmp.data(), tsc.data(), L.w4.data(), L.m, L.n, stream);
     HIP_CHECK(hipStreamSynchronize(stream));
     L.g4.upload(std::vector<float>(size_t(L.m / 128), gs));
     if (std::getenv("QWEN_NVFP4_SELFTEST") && base.find(std::getenv("QWEN_NVFP4_SELFTEST")) != std::string::npos) {
@@ -1116,13 +1129,13 @@ void QwenStage::load_fp4(Linear &L, const QwenCheckpoint &ck, const std::string 
         dx.upload(xh);
         DeviceBuffer<float> dy, dpar;
         dy.resize(size_t(R) * L.m);
-        dpar.resize(std::max<size_t>(1, q_w8a8_small_scratch(L.m, L.n, 64)));
+        dpar.resize(std::max<size_t>(1, std::max(q_w8a8_small_scratch(L.m, L.n, 64), q_w4a8_small_scratch(L.m, L.n, 64))));
         DeviceBuffer<uint8_t> q8(size_t(64) * L.n);
         DeviceBuffer<float> qs(size_t(64) * (L.n / 128));
         q_act_quant(dx.data(), L.n, 64, L.n, q8.data(), qs.data(), stream);
         DeviceBuffer<float> dyb(size_t(R) * L.m);
-        q_w4a8_small(L.w4.data(), L.s4.data(), L.g4.data(), L.m, L.n, q8.data(), qs.data(), R, dy.data(), L.m, dpar.data(), stream);
-        q_w4a8_big(L.w4.data(), L.s4.data(), L.g4.data(), L.m, L.n, q8.data(), qs.data(), R, dyb.data(), L.m, stream);
+        q_w4a8_small(L.w4.data(), L.g4.data(), L.m, L.n, q8.data(), qs.data(), R, dy.data(), L.m, dpar.data(), stream);
+        q_w4a8_big(L.w4.data(), L.g4.data(), L.m, L.n, q8.data(), qs.data(), R, dyb.data(), L.m, stream);
         HIP_CHECK(hipStreamSynchronize(stream));
         auto yb = dyb.download();
         auto y = dy.download();
@@ -1181,9 +1194,9 @@ void QwenStage::run_linear(const Linear &L, const uint16_t *x, int ldx, int rows
     if (L.fp4) {
         q_act_quant(x, ldx, rows, L.n, xq8.data(), xqs.data(), stream);
         if (prefill_big)
-            q_w4a8_big(L.w4.data(), L.s4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy, stream);
+            q_w4a8_big(L.w4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy, stream);
         else
-            q_w4a8(L.w4.data(), L.s4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy, gpart.data(), stream);
+            q_w4a8(L.w4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), rows, y, ldy, gpart.data(), stream);
         return;
     }
     if (L.fp8 && !legacy && prefill_big) {
@@ -1480,7 +1493,7 @@ void QwenStage::load(const std::filesystem::path &dir) {
             if (gv->fp8 || gv->fp4) {
                 if (gv->fp8) wmax = std::max(wmax, size_t(gv->m) * gv->n);
                 nmax = std::max<size_t>(nmax, size_t(gv->n));
-                pmax = std::max(pmax, q_w8a8_small_scratch(gv->m, gv->n, 64));
+                pmax = std::max(pmax, std::max(q_w8a8_small_scratch(gv->m, gv->n, 64), q_w4a8_small_scratch(gv->m, gv->n, 64)));
             }
         };
         for (auto &w : layers)
@@ -1747,6 +1760,9 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
         if (L.fp8 && !L.fp4 && L.view.empty() && L.m == H) {
             q_act_quant(x, ldx, pp.nr, L.n, xq8.data(), xqs.data(), stream);
             q_w8a8_big_bf16(L.w8.data(), L.ws.data(), L.m, L.n, xq8.data(), xqs.data(), pp.nr, pb, L.m, stream);
+        } else if (L.fp4 && !L.fp8 && L.view.empty() && L.m == H && !w4_exact()) {
+            q_act_quant(x, ldx, pp.nr, L.n, xq8.data(), xqs.data(), stream);
+            q_w4a8_big_bf16(L.w4.data(), L.g4.data(), L.m, L.n, xq8.data(), xqs.data(), pp.nr, pb, L.m, stream);
         } else {
             run_linear(L, x, ldx, pp.nr, zsend[1].data());
             q_f32_to_bf16(zsend[1].data(), pb, long(pp.nr) * H, stream);
@@ -1759,7 +1775,7 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
         const int nr = pp.nr;
         const Linear &Lin = w.f_qkvz;
         float *zb = z.data() + size_t(pp.r0) * Wz;
-        if (nq) q_w8a8_big(Lin.w8.data(), Lin.ws.data(), Lin.m, Lin.n, xq8.data(), xqs.data(), nr, zb, Wz, stream);
+        if (nq) big_q(Lin, nr, zb, Wz);
         else run_linear(w.f_qkvz, h_norm.data(), H, nr, zb, Wz);
         ba_proj(w, h_norm.data(), nr, zb + Wc + V, Wz);
     };
@@ -1779,11 +1795,11 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
         const int nr = pp.nr;
         uint16_t *st = state.data() + size_t(pp.r0) * H;
         const Linear &Lin = w.full ? w.f_qkv : w.f_qkvz;
-        const bool nq = nq_fused && Lin.fp8 && !Lin.fp4 && Lin.view.empty();  // norm + fp8 quantisation in one pass
+        const bool nq = nq_ok(Lin);  // norm + fp8 quantisation in one pass (fp8 / fp4 weights)
         if (nq) q_norm_quant(st, nr, H, w.ln_in.data(), c.eps, h_norm.data(), xq8.data(), xqs.data(), stream);
         else q_zc_norm_to(h_norm.data(), st, nr, H, w.ln_in.data(), c.eps, stream);
         if (w.full) {
-            if (nq) q_w8a8_big(Lin.w8.data(), Lin.ws.data(), Lin.m, Lin.n, xq8.data(), xqs.data(), nr, z.data(), Lin.m, stream);
+            if (nq) big_q(Lin, nr, z.data(), Lin.m);
             else run_linear(w.f_qkv, h_norm.data(), H, nr, z.data());
             q_sv_cast(z.data(), ones_f.data(), q.data(), nr, Wq, Wf, stream);
             q_sv_cast(z.data() + Wq, ones_f.data(), k.data(), nr, Wk, Wf, stream);
@@ -1807,7 +1823,7 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
     auto delta_norm = [&](LayerW &w, const Part &pp) -> bool {
         uint16_t *st = state.data() + size_t(pp.r0) * H;
         const Linear &Lin = w.f_qkvz;
-        const bool nq = nq_fused && Lin.fp8 && !Lin.fp4 && Lin.view.empty();
+        const bool nq = nq_ok(Lin);
         if (nq) q_norm_quant(st, pp.nr, H, w.ln_in.data(), c.eps, h_norm.data(), xq8.data(), xqs.data(), stream);
         else q_zc_norm_to(h_norm.data(), st, pp.nr, H, w.ln_in.data(), c.eps, stream);
         return nq;
@@ -1815,7 +1831,7 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
     auto stage2 = [&](LayerW &w, const Part &pp) {
         const int nr = pp.nr;
         uint16_t *st = state.data() + size_t(pp.r0) * H;
-        const bool nq = nq_fused && w.f_gu.fp8 && !w.f_gu.fp4 && w.f_gu.view.empty();
+        const bool nq = nq_ok(w.f_gu);
         if (nq) q_norm_quant(st, nr, H, w.ln_post.data(), c.eps, h_norm.data(), xq8.data(), xqs.data(), stream);
         else q_zc_norm_to(h_norm.data(), st, nr, H, w.ln_post.data(), c.eps, stream);
         gate_up(w, nr, h_norm.data(), nq);

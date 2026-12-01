@@ -46,15 +46,30 @@ void q_w8a8(const uint8_t *w, const float *ws, int m, int n, const uint8_t *x8, 
 
 // ------------------------------------------------------------------ W4A8 GEMMs (NVFP4 weights, fp8 activations)
 // y[r][j] = gs[j/128] * sum_k (q[r][k] * xs[r][k/128]) * (e2m1[j][k] * e4m3 sc[j][k/16])
-// w4: repacked codes (q_w4_repack of the checkpoint's [m][n/2] bytes), sc: e4m3 bytes [m][n/16], gs: f32 [m/128]
-// (m, n multiples of 128). Decode-sized (rows <= 64) uses the q_w8a8 split-K rule (q_w8a8_small_scratch partials).
-void q_w4_repack(const uint8_t *packed, uint8_t *out, int m, int n, hipStream_t st);
-void q_w4a8_small(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
-                  int rows, float *y, int ldy, float *partial, hipStream_t st);
-void q_w4a8_big(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
-                int rows, float *y, int ldy, hipStream_t st);
-void q_w4a8(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n, const uint8_t *x8, const float *xs,
-            int rows, float *y, int ldy, float *partial, hipStream_t st);
+// w4: "tile16" repack (q_w4_repack of the checkpoint's [m][n/2] bytes + [m][n/16] e4m3 scales: weights and scales of 16 rows x
+// 128 columns in one contiguous 1152-byte chunk, m * n * 0.5625 bytes in all), gs: f32 [m/128] (m, n multiples of 128).
+// Decode-sized (rows <= 64) uses the q_w8a8 split-K rule (q_w8a8_small_scratch partials).
+// Default kernels (v2): the e2m1 x e4m3-scale product is rounded to e4m3 in the dequantisation (e4m3(c * s / 8), rms weight error
+// 2.1% of |w|, bit-exact against round_e4m3 on the host); QWEN_W4_EXACT=1 (and the _exact entry points): per-window fp32 rescale
+// of the WMMA result, product exact.
+int q_w4a8_splits(int m, int n);  // K splits of the decode kernels (partials: q_w4a8_small_scratch floats; may exceed the q_w8a8 rule)
+size_t q_w4a8_small_scratch(int m, int n, int rows);
+void q_w4_repack(const uint8_t *packed, const uint8_t *scales, uint8_t *out, int m, int n, hipStream_t st);
+void q_w4a8_small(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows, float *y,
+                  int ldy, float *partial, hipStream_t st);
+void q_w4a8_big(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows, float *y,
+                int ldy, hipStream_t st);
+void q_w4a8(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows, float *y, int ldy,
+            float *partial, hipStream_t st);
+void q_w4a8_small_exact(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows,
+                        float *y, int ldy, float *partial, hipStream_t st);
+void q_w4a8_big_exact(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows, float *y,
+                      int ldy, hipStream_t st);
+// v2 epilogues (prefill): bf16(acc) output / silu(gate) * up (m % 256), like the W8A8 ones
+void q_w4a8_big_bf16(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows,
+                     uint16_t *yb, int ldy, hipStream_t st);
+void q_w4a8_gateup(const uint8_t *w4, const float *gs, int m, int n, const uint8_t *x8, const float *xs, int rows,
+                   uint16_t *gu, int ldo, hipStream_t st);
 
 // bf16 weights [m][n] GEMV for any row count (weights shared through L2 across row groups);
 // deterministic per row (same order for every batch size).
