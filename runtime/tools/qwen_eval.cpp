@@ -292,13 +292,14 @@ int main(int argc, char **argv) {
                         std::min<long>(m.max_seqs(), pages / ((8192 + 63) / 64)),
                         std::min<long>(m.max_seqs(), pages / ((32768 + 63) / 64)));
             const int K = m.topk();
-            if (split_test > 0) {
+            if (split_test > 0) {  // QWEN_PF_PARTS = 1 / 2 / 4 (needs --serve-seqs >= 3): candidates and 32 decode steps identical
                 auto bt = bench_file.empty() ? std::vector<int>{} : load_tokens(bench_file);
                 std::vector<int> toks(size_t(split_test) + 64);
                 for (size_t i = 0; i < toks.size(); ++i) toks[i] = bt.empty() ? 1000 + int(i * 7919 % 100000) : bt[i % bt.size()];
-                std::vector<std::vector<behemoth::QwenCand>> cs(2, std::vector<behemoth::QwenCand>(static_cast<size_t>(K)));
-                const char *modes[2] = {"1", "2"};
-                for (int v = 0; v < 2; ++v) {
+                const char *modes[3] = {"1", "2", "4"};
+                const int NV = std::min(3, m.max_seqs());
+                std::vector<std::vector<behemoth::QwenCand>> cs(size_t(NV), std::vector<behemoth::QwenCand>(static_cast<size_t>(K)));
+                for (int v = 0; v < NV; ++v) {
                     setenv("QWEN_PF_PARTS", modes[v], 1);
                     m.seq_start(v);
                     for (int p = 0; p < split_test;) {
@@ -311,23 +312,25 @@ int main(int argc, char **argv) {
                 }
                 unsetenv("QWEN_PF_PARTS");
                 int bad = 0;
-                for (int i = 0; i < K; ++i)
-                    if (cs[0][size_t(i)].id != cs[1][size_t(i)].id || std::memcmp(&cs[0][size_t(i)].logit, &cs[1][size_t(i)].logit, 4)) ++bad;
-                std::printf("split-test %d: prefill cands %s (top1 %d %.6f vs %d %.6f)\n", split_test, bad ? "DIFFER" : "identical", cs[0][0].id,
-                            cs[0][0].logit, cs[1][0].id, cs[1][0].logit);
+                for (int v = 1; v < NV; ++v)
+                    for (int i = 0; i < K; ++i)
+                        if (cs[0][size_t(i)].id != cs[size_t(v)][size_t(i)].id || std::memcmp(&cs[0][size_t(i)].logit, &cs[size_t(v)][size_t(i)].logit, 4)) ++bad;
+                std::printf("split-test %d: prefill cands of parts 1/2/4 %s (top1 %d %.6f)\n", split_test, bad ? "DIFFER" : "identical", cs[0][0].id,
+                            cs[0][0].logit);
                 int tok = cs[0][0].id, dbad = 0;
                 for (int st = 0; st < 32; ++st) {
-                    const int sl[2] = {0, 1}, tk[2] = {tok, tok};
-                    std::vector<behemoth::QwenCand> dc(static_cast<size_t>(2 * K));
-                    if (!m.decode_batch(sl, tk, 2, dc.data())) throw std::runtime_error("split-test: decode out of pages");
-                    for (int i = 0; i < K; ++i)
-                        if (dc[size_t(i)].id != dc[size_t(K + i)].id || std::memcmp(&dc[size_t(i)].logit, &dc[size_t(K + i)].logit, 4)) ++dbad;
+                    std::vector<int> sl(static_cast<size_t>(NV)), tk(static_cast<size_t>(NV), tok);
+                    for (int v = 0; v < NV; ++v) sl[size_t(v)] = v;
+                    std::vector<behemoth::QwenCand> dc(static_cast<size_t>(NV * K));
+                    if (!m.decode_batch(sl.data(), tk.data(), NV, dc.data())) throw std::runtime_error("split-test: decode out of pages");
+                    for (int v = 1; v < NV; ++v)
+                        for (int i = 0; i < K; ++i)
+                            if (dc[size_t(i)].id != dc[size_t(v * K + i)].id || std::memcmp(&dc[size_t(i)].logit, &dc[size_t(v * K + i)].logit, 4)) ++dbad;
                     tok = dc[0].id;
                 }
                 std::printf("split-test %d: 32 decode steps %s\n", split_test, dbad ? "DIFFER" : "identical");
                 std::fflush(stdout);
-                m.seq_free(0);
-                m.seq_free(1);
+                for (int v = 0; v < NV; ++v) m.seq_free(v);
             }
             // --bench-tail ctxs rows: serving prefill (prefill_multi, one part) of a cold ctx-token prompt (timed
             // per chunk), then tails of R rows at that context (forked copies, best of 3); per flash impl

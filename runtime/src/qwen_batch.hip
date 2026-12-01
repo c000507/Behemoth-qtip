@@ -1170,6 +1170,13 @@ __global__ __launch_bounds__(64) void dseq_kernel(float *__restrict__ conv, cons
 // dseq with NQ threads per state column (rows 128 / NQ each): more waves than the 2-thread kernel (which leaves most SIMDs
 // idle: 192 waves), shorter dependency chains per token. Block 64 threads = 64 / NQ columns; grid (nv, 2 * NQ). The dot
 // products meet through xor shuffles (commutative adds: every lane of a column gets the same bits). fp32 state.
+// xor-exchange within a lane group without the LDS crossbar (__shfl_xor = ds_bpermute): DPP quad permutes (VALU, a few cycles)
+template <int OFF>
+__device__ __forceinline__ float xchg(float x) {
+    if constexpr (OFF == 1) return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xB1, 0xF, 0xF, false));
+    else if constexpr (OFF == 2) return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4E, 0xF, 0xF, false));
+    else return __shfl_xor(x, OFF, 32);
+}
 template <int NQ>
 __global__ __launch_bounds__(64) void dseqq_kernel(float *__restrict__ conv, const float *__restrict__ qkvz, long W,
                                                    float *__restrict__ S, int T, int conv_dim, int value_dim, int nk,
@@ -1215,8 +1222,9 @@ __global__ __launch_bounds__(64) void dseqq_kernel(float *__restrict__ conv, con
                 m3 = fmaf(s[4 * i + 3], k4.w, m3);
             }
             float mem = (m0 + m1) + (m2 + m3);
-#pragma unroll
-            for (int off = 1; off < NQ; off <<= 1) mem += __shfl_xor(mem, off, 32);
+            if constexpr (NQ >= 2) mem += xchg<1>(mem);
+            if constexpr (NQ >= 4) mem += xchg<2>(mem);
+            if constexpr (NQ >= 8) mem += xchg<4>(mem);
             const float delta = (vv - mem) * beta;
             float o0 = 0, o1 = 0, o2 = 0, o3 = 0;
 #pragma unroll
@@ -1232,8 +1240,9 @@ __global__ __launch_bounds__(64) void dseqq_kernel(float *__restrict__ conv, con
                 o3 = fmaf(s[4 * i + 3], q4.w, o3);
             }
             float o = (o0 + o1) + (o2 + o3);
-#pragma unroll
-            for (int off = 1; off < NQ; off <<= 1) o += __shfl_xor(o, off, 32);
+            if constexpr (NQ >= 2) o += xchg<1>(o);
+            if constexpr (NQ >= 4) o += xchg<2>(o);
+            if constexpr (NQ >= 8) o += xchg<4>(o);
             if (qid == 0) *vp = o;
         }
     }
@@ -1256,7 +1265,7 @@ __global__ __launch_bounds__(128) void dnorm_kernel(const float *conv, const flo
 }
 }  // namespace
 
-static int g_dseq_nq = std::getenv("QWEN_DSEQ_NQ") ? std::atoi(std::getenv("QWEN_DSEQ_NQ")) : 2;
+static int g_dseq_nq = std::getenv("QWEN_DSEQ_NQ") ? std::atoi(std::getenv("QWEN_DSEQ_NQ")) : 2;  // 1: the original shuffle kernel
 void q_dseq_nq(int nq) { g_dseq_nq = nq; }
 void q_delta_chunk2(float *qkvz, const uint16_t *conv_w, const uint16_t *dn_norm, const float *a_dt, float *ring,
                     float *S, uint16_t *out, float *conv, int T, int pos0, int conv_dim, int value_dim, int nk, int nv,
@@ -1271,7 +1280,8 @@ void q_delta_chunk2(float *qkvz, const uint16_t *conv_w, const uint16_t *dn_norm
     HIP_CHECK(hipGetLastError());
     static const bool bf = std::getenv("QWEN_DSTATE_BF16") != nullptr;
     const int nq = g_dseq_nq;
-    if (nq == 4 && !bf) dseqq_kernel<4><<<dim3(unsigned(nv), 8), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
+    if (nq == 2 && !bf) dseqq_kernel<2><<<dim3(unsigned(nv), 4), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
+    else if (nq == 4 && !bf) dseqq_kernel<4><<<dim3(unsigned(nv), 8), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
     else if (nq == 8 && !bf) dseqq_kernel<8><<<dim3(unsigned(nv), 16), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
     else
     (bf ? dseq_kernel<true> : dseq_kernel<false>)<<<dim3(unsigned(nv), 4), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);

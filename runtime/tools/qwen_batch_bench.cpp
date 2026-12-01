@@ -300,7 +300,7 @@ int main(int argc, char **argv) {
         HIP_CHECK(hipEventCreate(&e1));
         std::vector<uint16_t> ref;
         std::vector<float> sref;
-        for (int nq : {2, 4, 8}) {
+        for (int nq : {1, 2, 4, 8}) {
             q_dseq_nq(nq);
             auto run = [&]() {
                 dq.upload(hq);
@@ -316,7 +316,7 @@ int main(int argc, char **argv) {
             HIP_CHECK(hipMemcpy(o.data(), dout.data(), dout.bytes(), hipMemcpyDeviceToHost));
             HIP_CHECK(hipMemcpy(so.data(), ds.data(), ds.bytes(), hipMemcpyDeviceToHost));
             double md = 0, ms = 0, mx = 0;
-            if (nq == 2) {
+            if (nq == 1) {
                 ref = o;
                 sref = so;
             } else {
@@ -331,7 +331,7 @@ int main(int argc, char **argv) {
             HIP_CHECK(hipEventSynchronize(e1));
             float ms_t;
             HIP_CHECK(hipEventElapsedTime(&ms_t, e0, e1));
-            std::printf("dseq nq %d T %d: %.3f ms per delta chunk (5 chained calls) | vs nq 2: max |out diff| %.3g, max |state diff| %.3g (max |state| %.3g)\n", nq, T, ms_t / 5, md, ms, mx);
+            std::printf("dseq nq %d T %d: %.3f ms per delta chunk (5 chained calls) | vs nq 1 (original kernel): max |out diff| %.3g, max |state diff| %.3g (max |state| %.3g)\n", nq, T, ms_t / 5, md, ms, mx);
         }
         return 0;
     }

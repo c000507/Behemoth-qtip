@@ -102,6 +102,30 @@ static void test_gemm(int m, int n, int rows, std::mt19937 &rng) {
             maxrel = std::max(maxrel, std::fabs(ref - y[size_t(r) * m + j]) / (mag + 1e-30));
         }
     CHECK(maxrel < 1e-5, "gemm m %d n %d rows %d: max err / sum|ab| %.3g", m, n, rows, maxrel);
+    if (rows > 64) {  // bf16 epilogue: bf16(acc) of the fp32 result, bit for bit
+        DeviceBuffer<uint16_t> dyb;
+        dyb.resize(size_t(rows) * m);
+        q_w8a8_big_bf16(dw.data(), dws.data(), m, n, dq.data(), dxs.data(), rows, dyb.data(), m, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto yb = dyb.download();
+        size_t bad = 0;
+        for (size_t i = 0; i < yb.size(); ++i) bad += yb[i] != f2bf(y[i]);
+        CHECK(bad == 0, "bf16-epilogue gemm m %d n %d rows %d: %zu elements differ from bf16(fp32)", m, n, rows, bad);
+    }
+    if (rows > 64 && m % 256 == 0) {  // fused gate|up epilogue == GEMM + q_gateup, bit for bit
+        const int F = m / 2;
+        DeviceBuffer<uint16_t> g1, g2;
+        DeviceBuffer<float> ones;
+        g1.resize(size_t(rows) * F);
+        g2.resize(size_t(rows) * F);
+        std::vector<float> o1(size_t(m), 1.f);
+        ones.upload(o1);
+        q_gateup(dy.data(), dy.data() + F, ones.data(), ones.data(), g1.data(), rows, F, m, nullptr);
+        q_w8a8_gateup(dw.data(), dws.data(), m, n, dq.data(), dxs.data(), rows, g2.data(), F, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto h1 = g1.download(), h2 = g2.download();
+        CHECK(std::memcmp(h1.data(), h2.data(), h1.size() * 2) == 0, "fused gate|up gemm m %d n %d rows %d differs from gemm + q_gateup", m, n, rows);
+    }
     std::printf("gemm m %d n %d rows %d: err %.3g, quant err ratio %.3f\n", m, n, rows, maxrel, qerr);
     if (rows > 1 && rows <= 64) {  // batch invariance: rows 0..r1 alone give the same bits
         const int r1 = std::max(1, rows / 3);
@@ -1060,6 +1084,74 @@ static void test_kv_pack(std::mt19937 &rng) {
     CHECK(ok, "kv page pack / unpack round trip");
     std::printf("kv page pack/unpack round trip: %s\n", ok ? "ok" : "MISMATCH");
 }
+// bf16 all-reduce add of the split prefill pass == the fp32-partial kernel (q_ar_add_local, bf16 mode); b|a WMMA vs double ref
+static void test_ar_add_bf16(int rank, std::mt19937 &rng) {
+    const long n = 8 * 1237;
+    std::normal_distribution<float> nd(0.f, 3.f);
+    std::vector<uint16_t> st(static_cast<size_t>(n)), own(static_cast<size_t>(n)), peer(static_cast<size_t>(n));
+    std::vector<float> ownf(static_cast<size_t>(n));
+    for (long i = 0; i < n; ++i) {
+        st[size_t(i)] = f2bf(nd(rng));
+        ownf[size_t(i)] = bf2f(f2bf(nd(rng)));
+        own[size_t(i)] = f2bf(ownf[size_t(i)]);
+        peer[size_t(i)] = f2bf(nd(rng));
+    }
+    DeviceBuffer<uint16_t> ds1, ds2, dpeer, down;
+    DeviceBuffer<float> downf;
+    DeviceBuffer<unsigned> ctr;
+    ds1.upload(st);
+    ds2.upload(st);
+    dpeer.upload(peer);
+    down.upload(own);
+    downf.upload(ownf);
+    std::vector<unsigned> c0(4, 0);
+    ctr.upload(c0);
+    q_ar_add_bf16(ds1.data(), down.data(), dpeer.data(), n, rank, nullptr);
+    q_ar_add_local(ds2.data(), downf.data(), dpeer.data(), true, n, rank, ctr.data(), ctr.data() + 2, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    auto a = ds1.download(), b = ds2.download();
+    CHECK(std::memcmp(a.data(), b.data(), size_t(n) * 2) == 0, "ar add bf16 (rank %d) differs from q_ar_add_local", rank);
+    std::printf("ar add bf16 rank %d: identical to q_ar_add_local\n", rank);
+}
+
+static void test_ba_wmma(int rows, std::mt19937 &rng) {
+    const int n = 5120, m = 48, ldy = 8240;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> x(size_t(rows) * n), w(size_t(m) * n);
+    for (auto &v : x) v = f2bf(nd(rng));
+    for (auto &v : w) v = f2bf(0.05f * nd(rng));
+    DeviceBuffer<uint16_t> dx, dw;
+    DeviceBuffer<float> dy;
+    dx.upload(x);
+    dw.upload(w);
+    dy.resize(size_t(rows) * ldy);
+    q_ba_wmma(dw.data(), n, dx.data(), n, rows, dy.data(), ldy, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    auto y = dy.download();
+    double maxrel = 0;
+    for (int r = 0; r < rows; ++r)
+        for (int f = 0; f < m; ++f) {
+            double ref = 0, mag = 0;
+            for (int k = 0; k < n; ++k) {
+                const double t = double(bf2f(x[size_t(r) * n + k])) * bf2f(w[size_t(f) * n + k]);
+                ref += t;
+                mag += std::fabs(t);
+            }
+            maxrel = std::max(maxrel, std::fabs(ref - y[size_t(r) * ldy + f]) / (mag + 1e-30));
+        }
+    CHECK(maxrel < 1e-5, "b|a wmma rows %d: max err / sum|xw| %.3g", rows, maxrel);
+    // row-count invariance: the first r1 rows alone give the same bits
+    const int r1 = std::max(1, rows / 3);
+    DeviceBuffer<float> dy2;
+    dy2.resize(size_t(r1) * ldy);
+    q_ba_wmma(dw.data(), n, dx.data(), n, r1, dy2.data(), ldy, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    auto y2 = dy2.download();
+    for (int r = 0; r < r1; ++r)
+        CHECK(std::memcmp(&y2[size_t(r) * ldy], &y[size_t(r) * ldy], m * 4) == 0, "b|a wmma row %d differs when run with %d rows", r, r1);
+    std::printf("b|a wmma rows %d: err %.3g, row-count invariant\n", rows, maxrel);
+}
+
 int main() {
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) {
@@ -1077,6 +1169,12 @@ int main() {
         return fails ? 1 : 0;
     }
     test_gemm(256, 512, 1, rng);
+    test_gemm(512, 384, 300, rng);
+    test_gemm(1024, 256, 129, rng);
+    test_ar_add_bf16(0, rng);
+    test_ar_add_bf16(1, rng);
+    test_ba_wmma(300, rng);
+    test_ba_wmma(5, rng);
     test_gemm(384, 1024, 5, rng);
     test_gemm(128, 2048, 16, rng);
     test_gemm(256, 640, 37, rng);
