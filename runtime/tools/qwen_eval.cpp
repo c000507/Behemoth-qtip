@@ -172,6 +172,7 @@ int main(int argc, char **argv) {
     std::vector<int> tail_ctxs, tail_rows, flash_impls{0};  // --bench-tail ctxs rows, --bench-flash impls
     std::vector<int> ar_pieces_l;                            // --bench-ar-pieces p,..: tail rows per QWEN_AR_PIECES
     int tail_cold_max = 32768;
+    int split_test = 0;  // --split-test N: N-token prefill with QWEN_PF_PARTS=1 vs 2 (bits of candidates + 32 decode steps)
     auto int_list = [](const std::string &v) {
         std::vector<int> r;
         for (size_t p = 0; p < v.size();) {
@@ -223,6 +224,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--bench-tail")) { tail_ctxs = int_list(next()); tail_rows = int_list(next()); }
         else if (!std::strcmp(argv[i], "--bench-flash")) flash_impls = int_list(next());
         else if (!std::strcmp(argv[i], "--bench-ar-pieces")) ar_pieces_l = int_list(next());
+        else if (!std::strcmp(argv[i], "--split-test")) split_test = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--bench-tail-cold-max")) tail_cold_max = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--bench-steps")) bench_steps = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--feed-test")) {  // repeatable: N P0 F FILE
@@ -290,6 +292,43 @@ int main(int argc, char **argv) {
                         std::min<long>(m.max_seqs(), pages / ((8192 + 63) / 64)),
                         std::min<long>(m.max_seqs(), pages / ((32768 + 63) / 64)));
             const int K = m.topk();
+            if (split_test > 0) {
+                auto bt = bench_file.empty() ? std::vector<int>{} : load_tokens(bench_file);
+                std::vector<int> toks(size_t(split_test) + 64);
+                for (size_t i = 0; i < toks.size(); ++i) toks[i] = bt.empty() ? 1000 + int(i * 7919 % 100000) : bt[i % bt.size()];
+                std::vector<std::vector<behemoth::QwenCand>> cs(2, std::vector<behemoth::QwenCand>(static_cast<size_t>(K)));
+                const char *modes[2] = {"1", "2"};
+                for (int v = 0; v < 2; ++v) {
+                    setenv("QWEN_PF_PARTS", modes[v], 1);
+                    m.seq_start(v);
+                    for (int p = 0; p < split_test;) {
+                        const int n = std::min(m.chunk(), split_test - p);
+                        std::vector<behemoth::QwenModel::PrefillPart> parts{{v, toks.data() + p, size_t(n), p + n == split_test,
+                                                                              p + n == split_test ? -1 : toks[size_t(p + n)]}};
+                        if (!m.prefill_multi(parts, cs[size_t(v)].data())) throw std::runtime_error("split-test: out of pages");
+                        p += n;
+                    }
+                }
+                unsetenv("QWEN_PF_PARTS");
+                int bad = 0;
+                for (int i = 0; i < K; ++i)
+                    if (cs[0][size_t(i)].id != cs[1][size_t(i)].id || std::memcmp(&cs[0][size_t(i)].logit, &cs[1][size_t(i)].logit, 4)) ++bad;
+                std::printf("split-test %d: prefill cands %s (top1 %d %.6f vs %d %.6f)\n", split_test, bad ? "DIFFER" : "identical", cs[0][0].id,
+                            cs[0][0].logit, cs[1][0].id, cs[1][0].logit);
+                int tok = cs[0][0].id, dbad = 0;
+                for (int st = 0; st < 32; ++st) {
+                    const int sl[2] = {0, 1}, tk[2] = {tok, tok};
+                    std::vector<behemoth::QwenCand> dc(static_cast<size_t>(2 * K));
+                    if (!m.decode_batch(sl, tk, 2, dc.data())) throw std::runtime_error("split-test: decode out of pages");
+                    for (int i = 0; i < K; ++i)
+                        if (dc[size_t(i)].id != dc[size_t(K + i)].id || std::memcmp(&dc[size_t(i)].logit, &dc[size_t(K + i)].logit, 4)) ++dbad;
+                    tok = dc[0].id;
+                }
+                std::printf("split-test %d: 32 decode steps %s\n", split_test, dbad ? "DIFFER" : "identical");
+                std::fflush(stdout);
+                m.seq_free(0);
+                m.seq_free(1);
+            }
             // --bench-tail ctxs rows: serving prefill (prefill_multi, one part) of a cold ctx-token prompt (timed
             // per chunk), then tails of R rows at that context (forked copies, best of 3); per flash impl
             // (--bench-flash 0,1: v2 / v1)
@@ -337,17 +376,19 @@ int main(int argc, char **argv) {
                     for (int R : tail_rows) {
                         double best = 1e9;
                         for (int rep = 0; rep < 3; ++rep) {
-                            m.seq_fork(src, 0);
+                            const bool nofork = std::getenv("QWEN_BENCH_NOFORK") != nullptr;  // profiling: tails run on the source slot
+                            const int tslot = nofork ? src : 0;
+                            if (!nofork) m.seq_fork(src, 0);
                             for (int d : devs) {  // the fork's copies are not part of the timing
                                 (void)hipSetDevice(d);
                                 (void)hipDeviceSynchronize();
                             }
                             usleep(20000);  // gap: separates the passes in a kernel trace
-                            std::vector<behemoth::QwenModel::PrefillPart> parts{{0, toks.data() + bctx, size_t(R), true, -1}};
+                            std::vector<behemoth::QwenModel::PrefillPart> parts{{tslot, toks.data() + bctx, size_t(R), true, -1}};
                             const double ts = behemoth_now();
                             if (!m.prefill_multi(parts, c0.data())) throw std::runtime_error("bench-tail: out of pages");
                             best = std::min(best, behemoth_now() - ts);
-                            m.seq_free(0);
+                            if (!nofork) m.seq_free(0);
                         }
                         std::printf("tail impl %d ar_pieces %d ctx %6d rows %5d: %.1f ms, %.0f tok/s\n", impl, ap, bctx, R, best * 1e3, R / best);
                         std::fflush(stdout);

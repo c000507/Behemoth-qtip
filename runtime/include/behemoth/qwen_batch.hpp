@@ -31,6 +31,13 @@ void q_w8a8_small(const uint8_t *w, const float *ws, int m, int n, const uint8_t
                   float *y, int ldy, float *partial, hipStream_t st);
 // Same, but the partials are only written (no reduction): for q_splitk_reduce_push consumers.
 // Prefill-sized GEMM (128x128 tiles); x8/xs: rows readable rows.
+void q_w8a8_gateup(const uint8_t *w, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int rows,
+                   uint16_t *gu, int ldo, hipStream_t st);  // fused [gate|up] GEMM + silu(gate) * up epilogue (bf16 out)
+void q_w8a8_big_bf16(const uint8_t *w, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int rows,
+                     uint16_t *yb, int ldy, hipStream_t st);  // q_w8a8_big with bf16(acc) output
+void q_ar_seq_add(unsigned *seq, unsigned k, hipStream_t st);  // *seq += k (device exchange counter)
+void q_f32_to_bf16(const float *x, uint16_t *y, long n, hipStream_t st);  // y = bf16(x), x not modified
+void q_ar_add_bf16(uint16_t *state, const uint16_t *own, const uint16_t *peer, long n, int rank, hipStream_t st);
 void q_w8a8_big(const uint8_t *w, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int rows,
                 float *y, int ldy, hipStream_t st);
 // Picks small (rows <= 64) or big.
@@ -51,6 +58,7 @@ void q_w4a8(const uint8_t *w4, const uint8_t *sc, const float *gs, int m, int n,
 
 // bf16 weights [m][n] GEMV for any row count (weights shared through L2 across row groups);
 // deterministic per row (same order for every batch size).
+void q_ba_wmma(const uint16_t *w, int n, const uint16_t *x, int ldx, int rows, float *y, int ldy, hipStream_t st);  // 48-feature b|a, bf16 WMMA
 void q_bf16_gemv_any(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, float *y, int ldy,
                      hipStream_t st);
 // fp32 -> fp8 128x128 block quantisation of a bf16 [m][n] matrix (load time; m padded to 128 rows of
@@ -82,11 +90,15 @@ void q_ar_flag(unsigned *hflag, const unsigned *seq, int nslot, hipStream_t st);
 void q_ar_push_piece(const float *part, long off, long n, void *hbase, long slot_bytes, unsigned *hflag,
                      const unsigned *seq, unsigned *ctr, int nslot, int piece, hipStream_t st);
 void q_ar_wait(const unsigned *peer_flag, const unsigned *seq, int nslot, hipStream_t st);
+// same with an explicit round number s (slot s % nslot, flag value s + 1): rounds overlapped with compute
+void q_ar_flag_s(unsigned *hflag, unsigned s, int nslot, hipStream_t st);
+void q_ar_wait_s(const unsigned *peer_flag, unsigned s, int nslot, hipStream_t st);
 void q_ar_add_local(uint16_t *state, const float *own, const void *peer_dev, bool bf16, long n, int rank, unsigned *seq,
                     unsigned *ctr, hipStream_t st);
 
 // Whole-chunk Gated DeltaNet v2 (kd == vd == 128), same math / contract as q_delta_chunk; modifies
 // the qkvz b|a columns in place (beta / decay). conv scratch f32 [T][conv_dim].
+void q_dseq_nq(int nq);  // threads per state column of the prefill DeltaNet scan (2 | 4 | 8); default env QWEN_DSEQ_NQ
 void q_delta_chunk2(float *qkvz, const uint16_t *conv_w, const uint16_t *dn_norm, const float *a_dt, float *ring,
                     float *S, uint16_t *out, float *conv, int T, int pos0, int conv_dim, int value_dim, int nk, int nv,
                     int K, float eps, hipStream_t st);

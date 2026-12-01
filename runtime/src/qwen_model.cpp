@@ -557,6 +557,37 @@ struct QwenStage {
         int slot, pos0, row0, n;
     };
     std::vector<Seg> segs;
+    // split prefill pass (prefill_big, TP2): the rows run as parts, software-pipelined so that the all-reduce of one
+    // part (bf16 round kernel, D2H DMA, flag, peer H2D DMA on ar_cs) overlaps the compute of the other parts
+    struct ArRnd {
+        int r0 = 0, nr = 0;
+        bool pend = false;
+        hipEvent_t ready{}, done{};
+    };
+    std::vector<ArRnd> arr;
+    int split_parts(int rows) const;
+    void ar_round_start(ArRnd &r, int r0, int nr);
+    void ar_round_finish(ArRnd &r);
+    void forward_layers_split(int rows, const std::vector<Seg> &sv, int parts);
+    // gu[rows][F] = silu(gate) * up of the (already norm'ed) hidden rows: one fused W8A8 GEMM with the epilogue
+    // (QWEN_GU_FUSED=1, fp8 fused gate|up weight) or GEMM + q_gateup (identical bits)
+    // DeltaNet b|a rows of a prefill pass: bf16 WMMA kernel (QWEN_BA_WMMA=1) or the row-count invariant GEMV
+    void ba_proj(LayerW &w, const uint16_t *hn, int rows, float *y, int ldy) {
+        static const bool wmma = std::getenv("QWEN_BA_WMMA") != nullptr;
+        if (wmma && cfg.lin_nv == 24) q_ba_wmma(w.w_ba.data(), cfg.hidden, hn, cfg.hidden, rows, y, ldy, stream);
+        else q_bf16_gemv_any(w.w_ba.data(), 2 * cfg.lin_nv, cfg.hidden, hn, cfg.hidden, rows, y, ldy, stream);
+    }
+    void gate_up(LayerW &w, int rows, const uint16_t *hn) {
+        static const bool fused_gu = std::getenv("QWEN_GU_FUSED") != nullptr;
+        const int F = cfg.inter, H = cfg.hidden;
+        if (fused_gu && prefill_big && w.f_gu.fp8 && w.f_gu.view.empty() && w.f_gu.m == 2 * F && F % 128 == 0) {
+            q_act_quant(hn, H, rows, H, xq8.data(), xqs.data(), stream);
+            q_w8a8_gateup(w.f_gu.w8.data(), w.f_gu.ws.data(), w.f_gu.m, w.f_gu.n, xq8.data(), xqs.data(), rows, gu.data(), F, stream);
+            return;
+        }
+        run_linear(w.f_gu, hn, H, rows, z.data());
+        q_gateup(z.data(), z.data() + F, ones_f.data(), ones_f.data(), gu.data(), rows, F, 2 * F, stream);
+    }
     void mtp_prefill_rows(const int *tokens_h, int rows, const std::vector<Seg> &sv);
     bool prefill_big = false;  // serving prefill: always the 128x128-tile GEMM + bf16 all-reduce (row-count invariant)
     // ---- sequence pools: KV in 64-token pages (pool rows [n_pages * 64]), DeltaNet ring / state per slot
@@ -1621,6 +1652,153 @@ void QwenStage::moe_block(LayerW &w, int rows) {
     q_moe_residual_add(state.data(), y_moe.data(), rows, H, stream);
 }
 
+int QwenStage::split_parts(int rows) const {
+    if (tp_size != 2 || !tp_peer || !prefill_big || hcap) return 1;
+    const char *pe = std::getenv("QWEN_PF_PARTS");
+    const int want = pe ? std::atoi(pe) : 2;
+    const char *me = std::getenv("QWEN_PF_SPLIT_MIN");
+    const int minrows = me ? std::atoi(me) : 1024;
+    if (want < 2 || rows < minrows || rows < 256) return 1;
+    if (cfg.hd != 256 || cfg.lin_kd != 128 || cfg.lin_vd != 128) return 1;
+    static const bool off = std::getenv("QWEN_AR_FP32") || std::getenv("QWEN_ATTN_SPLIT") || std::getenv("QWEN_RT_DBG") ||
+                            std::getenv("QWEN_DUMP_LAYERS") || std::getenv("QWEN_DELTA_V1") || std::getenv("QWEN_DELTA_STEP") ||
+                            std::getenv("QWEN_FP8_LEGACY") || std::getenv("QWEN_PF_PARTS_OFF");
+    if (off) return 1;
+    for (int L = l_begin; L < l_end; ++L)
+        if (!layers[size_t(L)].fused || layers[size_t(L)].moe) return 1;
+    return std::min({want, 4, rows / 128});
+}
+
+void QwenStage::ar_round_start(ArRnd &r, int r0, int nr) {
+    const int H = cfg.hidden;
+    if (!ar_cs) {
+        HIP_CHECK(hipStreamCreateWithFlags(&ar_cs, hipStreamNonBlocking));
+        HIP_CHECK(hipEventCreateWithFlags(&ar_ev_go, hipEventDisableTiming));
+        HIP_CHECK(hipEventCreateWithFlags(&ar_ev_done, hipEventDisableTiming));
+    }
+    if (!r.ready) {
+        HIP_CHECK(hipEventCreateWithFlags(&r.ready, hipEventDisableTiming));
+        HIP_CHECK(hipEventCreateWithFlags(&r.done, hipEventDisableTiming));
+    }
+    const long n = long(nr) * H, off = long(r0) * H * 2;
+    const char *stage = reinterpret_cast<const char *>(zsend[0].data()) + off;  // bf16 partial (GEMM epilogue)
+    const unsigned s = ar_hseq++;  // explicit round number: several rounds are in flight
+    const long slot = long(s % unsigned(AR_SLOTS));
+    HIP_CHECK(hipEventRecord(r.ready, stream));
+    HIP_CHECK(hipStreamWaitEvent(ar_cs, r.ready, 0));
+    HIP_CHECK(hipMemcpyAsync(ar_host + slot * ar_slot_bytes + off, stage, size_t(n) * 2, hipMemcpyDeviceToHost, ar_cs));
+    q_ar_flag_s(ar_flags, s, AR_SLOTS, ar_cs);
+    q_ar_wait_s(tp_peer->ar_flags, s, AR_SLOTS, ar_cs);
+    HIP_CHECK(hipMemcpyAsync(reinterpret_cast<char *>(zrecv.data()) + off, tp_peer->ar_host + slot * ar_slot_bytes + off,
+                             size_t(n) * 2, hipMemcpyHostToDevice, ar_cs));
+    HIP_CHECK(hipEventRecord(r.done, ar_cs));
+    r.r0 = r0;
+    r.nr = nr;
+    r.pend = true;
+}
+
+void QwenStage::ar_round_finish(ArRnd &r) {
+    if (!r.pend) return;
+    const int H = cfg.hidden;
+    HIP_CHECK(hipStreamWaitEvent(stream, r.done, 0));
+    const long off = long(r.r0) * H;
+    q_ar_add_bf16(state.data() + off, reinterpret_cast<const uint16_t *>(zsend[0].data()) + off,
+                  reinterpret_cast<const uint16_t *>(zrecv.data()) + off, long(r.nr) * H, tp_rank, stream);
+    r.pend = false;
+}
+
+void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int parts) {
+    const QwenRuntimeConfig &c = cfg;
+    const int H = c.hidden, A = c.nq * c.hd, V = c.value_dim(), F = c.inter;
+    struct Part {
+        int r0, nr;
+        std::vector<Seg> sg;
+    };
+    std::vector<Part> pt;
+    const int per = ((rows + parts - 1) / parts + 127) / 128 * 128;  // GEMM row tile
+    for (int r0 = 0; r0 < rows; r0 += per) {
+        Part p{r0, std::min(per, rows - r0), {}};
+        for (const Seg &sg : sv) {
+            const int lo = std::max(sg.row0, p.r0), hi = std::min(sg.row0 + sg.n, p.r0 + p.nr);
+            if (hi > lo) p.sg.push_back({sg.slot, sg.pos0 + (lo - sg.row0), lo - p.r0, hi - lo});
+        }
+        pt.push_back(std::move(p));
+    }
+    if (arr.size() < pt.size()) arr.resize(pt.size());
+    const int Wq = c.nq * 2 * c.hd, Wk = c.nkv * c.hd, Wf = Wq + 2 * Wk;
+    const int Wc = c.conv_dim(), nv = c.lin_nv, Wz = Wc + V + 2 * nv;
+    // row-parallel linear -> bf16 partial of the part (zsend[0] viewed as [rows][H] bf16): the W8A8 GEMM writes bf16(acc)
+    // directly (the all-reduce rounds both partials to bf16 anyway); other kinds: fp32 GEMM + conversion
+    auto part_linear = [&](const Linear &L, const uint16_t *x, int ldx, const Part &pp) {
+        uint16_t *pb = reinterpret_cast<uint16_t *>(zsend[0].data()) + size_t(pp.r0) * H;
+        if (L.fp8 && !L.fp4 && L.view.empty() && L.m == H) {
+            q_act_quant(x, ldx, pp.nr, L.n, xq8.data(), xqs.data(), stream);
+            q_w8a8_big_bf16(L.w8.data(), L.ws.data(), L.m, L.n, xq8.data(), xqs.data(), pp.nr, pb, L.m, stream);
+        } else {
+            run_linear(L, x, ldx, pp.nr, zsend[1].data());
+            q_f32_to_bf16(zsend[1].data(), pb, long(pp.nr) * H, stream);
+        }
+    };
+    // attention / DeltaNet half of the layer up to the o_proj / out_proj partial (zsend[0] rows of the part)
+    auto stage1 = [&](LayerW &w, const Part &pp) {
+        const int nr = pp.nr;
+        uint16_t *st = state.data() + size_t(pp.r0) * H;
+        q_zc_norm_to(h_norm.data(), st, nr, H, w.ln_in.data(), c.eps, stream);
+        if (w.full) {
+            run_linear(w.f_qkv, h_norm.data(), H, nr, z.data());
+            q_sv_cast(z.data(), ones_f.data(), q.data(), nr, Wq, Wf, stream);
+            q_sv_cast(z.data() + Wq, ones_f.data(), k.data(), nr, Wk, Wf, stream);
+            q_sv_cast(z.data() + Wq + Wk, ones_f.data(), v.data(), nr, Wk, Wf, stream);
+            for (const Seg &sg : pp.sg) {
+                const int *spt = ptab_d.data() + size_t(sg.slot) * maxpages;
+                q_qk_norm_rope(q.data() + size_t(sg.row0) * Wq, k.data() + size_t(sg.row0) * Wk,
+                               v.data() + size_t(sg.row0) * Wk, gate.data() + size_t(sg.row0) * A, kvc(w), sg.n, sg.pos0, c.nq,
+                               c.nkv, c.hd, c.rot_dim, c.theta, w.q_norm.data(), w.k_norm.data(), c.eps, stream, spt);
+                q_flash_prefill(q.data() + size_t(sg.row0) * Wq, kvc(w), gate.data() + size_t(sg.row0) * A,
+                                attn_out.data() + size_t(sg.row0) * A, sg.n, sg.pos0, c.nq, c.nkv, c.hd,
+                                1.0f / std::sqrt(float(c.hd)), spt, attn_part.data(), attn_part.size(), stream);
+            }
+            part_linear(w.lo, attn_out.data(), A, pp);
+        } else {
+            run_linear(w.f_qkvz, h_norm.data(), H, nr, z.data(), Wz);
+            ba_proj(w, h_norm.data(), nr, z.data() + Wc + V, Wz);
+            for (const Seg &sg : pp.sg)
+                q_delta_chunk2(z.data() + size_t(sg.row0) * Wz, w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(),
+                               w.ring.data() + size_t(sent(sg.slot)) * c.conv_dim() * c.conv_k,
+                               reinterpret_cast<float *>(reinterpret_cast<char *>(w.dstate.data()) +
+                                                         size_t(sent(sg.slot)) * c.lin_nv * c.lin_kd * c.lin_vd *
+                                                             (std::getenv("QWEN_DSTATE_BF16") ? 2 : 4)),
+                               o_in.data() + size_t(sg.row0) * V, z2.data(), sg.n, sg.pos0, Wc, V, c.lin_nk, nv, c.conv_k,
+                               c.eps, stream);
+            part_linear(w.l_out, o_in.data(), V, pp);
+        }
+    };
+    auto stage2 = [&](LayerW &w, const Part &pp) {
+        const int nr = pp.nr;
+        uint16_t *st = state.data() + size_t(pp.r0) * H;
+        q_zc_norm_to(h_norm.data(), st, nr, H, w.ln_post.data(), c.eps, stream);
+        gate_up(w, nr, h_norm.data());
+        part_linear(w.ldown, gu.data(), F, pp);
+    };
+    const int np = int(pt.size());
+    const unsigned h_start = ar_hseq;
+    for (int L = l_begin; L < l_end; ++L) {
+        LayerW &w = layers[size_t(L)];
+        for (int h = 0; h < np; ++h) {
+            ar_round_finish(arr[size_t(h)]);  // previous layer's MLP all-reduce of this part
+            stage1(w, pt[size_t(h)]);
+            ar_round_start(arr[size_t(h)], pt[size_t(h)].r0, pt[size_t(h)].nr);
+        }
+        for (int h = 0; h < np; ++h) {
+            ar_round_finish(arr[size_t(h)]);
+            stage2(w, pt[size_t(h)]);
+            ar_round_start(arr[size_t(h)], pt[size_t(h)].r0, pt[size_t(h)].nr);
+        }
+    }
+    for (int h = 0; h < np; ++h) ar_round_finish(arr[size_t(h)]);
+    q_ar_seq_add(ar_ctr.data(), ar_hseq - h_start, stream);  // these rounds did not advance the device exchange counter
+}
+
 void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0) {
     const QwenRuntimeConfig &c = cfg;
     const int H = c.hidden, A = c.nq * c.hd, V = c.value_dim(), F = c.inter;
@@ -1666,6 +1844,9 @@ void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0)
     const auto ht0 = std::chrono::steady_clock::now();
     auto hms = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count(); };
     std::string htl;
+    const int sp_parts = split_parts(rows);
+    if (sp_parts > 1) forward_layers_split(rows, sv, sp_parts);
+    else
     for (int L = l_begin; L < l_end; ++L) {
         if (pf_timing && L % 16 == 0) htl += " L" + std::to_string(L) + "@" + std::to_string(int(hms() * 10) / 10.0).substr(0, 6);
         LayerW &w = layers[size_t(L)];
@@ -1765,7 +1946,7 @@ void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0)
                 q_zc_norm_to(h_norm.data(), state.data(), rows, H, w.ln_in.data(), c.eps, stream);
             }
             if (prefill_big) {  // row-count invariant (serving: packed prompts == alone)
-                q_bf16_gemv_any(w.w_ba.data(), 2 * nv, H, h_norm.data(), H, rows, z.data() + Wq + V, Wz, stream);
+                ba_proj(w, h_norm.data(), rows, z.data() + Wq + V, Wz);
             } else if (rows <= 8) {  // b|a rows are contiguous [2nv][H] -> one GEMV into cols Wq+V..
                 q_bf16_gemv(w.w_ba.data(), 2 * nv, H, h_norm.data(), H, rows, z.data() + Wq + V, Wz, stream);
             } else {
@@ -1836,8 +2017,7 @@ void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0)
             q_sv_add(z.data(), w.ldown.sv.data(), state.data(), rows, H, H, H, stream);
         } else if (w.fused) {
             q_zc_norm_to(h_norm.data(), state.data(), rows, H, w.ln_post.data(), c.eps, stream);
-            run_linear(w.f_gu, h_norm.data(), H, rows, z.data());
-            q_gateup(z.data(), z.data() + F, ones_f.data(), ones_f.data(), gu.data(), rows, F, 2 * F, stream);
+            gate_up(w, rows, h_norm.data());
             float *zr = rr_buf(z.data(), rows);
             run_linear(w.ldown, gu.data(), F, rows, zr);
             residual_reduce(zr, rows);

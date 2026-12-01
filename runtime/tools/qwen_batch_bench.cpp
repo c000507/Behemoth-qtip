@@ -1,6 +1,7 @@
 // Micro-benchmark of the W8A8 GEMMs (src/qwen_batch.hip) vs the fp8 GEMV, on TP2 shard shapes.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -273,6 +274,109 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (argc > 1 && !std::strcmp(argv[1], "dseq")) {  // prefill DeltaNet chunk (q_delta_chunk2): scan variants, T rows
+        const int T = argc > 2 ? std::atoi(argv[2]) : 2048, nk = 8, nv = 24, K = 4, conv_dim = 2 * nk * 128 + nv * 128, V = nv * 128;
+        const long W = long(conv_dim) + V + 2 * nv;
+        std::vector<float> hq(size_t(T) * W), hring(size_t(conv_dim) * K), hs(size_t(nv) * 128 * 128), hadt(2 * nv);
+        uint32_t x = 99u;
+        auto rnd = [&]() { x = x * 1664525u + 1013904223u; return (float(x >> 8) / 8388608.0f - 1.0f); };
+        for (auto &v : hq) v = rnd();
+        for (auto &v : hring) v = rnd();
+        for (auto &v : hs) v = 0.05f * rnd();
+        for (int i = 0; i < nv; ++i) hadt[size_t(i)] = -1.0f + 0.3f * rnd(), hadt[size_t(nv + i)] = 0.1f * rnd();
+        std::vector<uint16_t> hcw(size_t(conv_dim) * K), hnn(128);
+        auto tobf = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); };
+        for (auto &v : hcw) v = tobf(0.3f * rnd());
+        for (auto &v : hnn) v = tobf(0.1f * rnd());
+        DeviceBuffer<float> dq(hq.size()), dring(hring.size()), ds(hs.size()), dadt(hadt.size()), dconv(size_t(T) * conv_dim);
+        DeviceBuffer<uint16_t> dcw(hcw.size()), dnn(128), dout(size_t(T) * V);
+        dcw.upload(hcw);
+        dnn.upload(hnn);
+        dadt.upload(hadt);
+        hipStream_t st;
+        HIP_CHECK(hipStreamCreate(&st));
+        hipEvent_t e0, e1;
+        HIP_CHECK(hipEventCreate(&e0));
+        HIP_CHECK(hipEventCreate(&e1));
+        std::vector<uint16_t> ref;
+        std::vector<float> sref;
+        for (int nq : {2, 4, 8}) {
+            q_dseq_nq(nq);
+            auto run = [&]() {
+                dq.upload(hq);
+                dring.upload(hring);
+                ds.upload(hs);
+                q_delta_chunk2(dq.data(), dcw.data(), dnn.data(), dadt.data(), dring.data(), ds.data(), dout.data(), dconv.data(), T, 0,
+                               conv_dim, V, nk, nv, K, 1e-6f, st);
+            };
+            run();
+            HIP_CHECK(hipStreamSynchronize(st));
+            std::vector<uint16_t> o(dout.size());
+            std::vector<float> so(ds.size());
+            HIP_CHECK(hipMemcpy(o.data(), dout.data(), dout.bytes(), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(so.data(), ds.data(), ds.bytes(), hipMemcpyDeviceToHost));
+            double md = 0, ms = 0, mx = 0;
+            if (nq == 2) {
+                ref = o;
+                sref = so;
+            } else {
+                auto bf2 = [](uint16_t b) { uint32_t u = uint32_t(b) << 16; float f; std::memcpy(&f, &u, 4); return f; };
+                for (size_t i = 0; i < o.size(); ++i) md = std::max(md, double(std::fabs(bf2(o[i]) - bf2(ref[i]))));
+                for (size_t i = 0; i < so.size(); ++i) ms = std::max(ms, double(std::fabs(so[i] - sref[i])));
+            }
+            for (size_t i = 0; i < so.size(); ++i) mx = std::max(mx, double(std::fabs(so[i])));
+            HIP_CHECK(hipEventRecord(e0, st));
+            for (int i = 0; i < 5; ++i) q_delta_chunk2(dq.data(), dcw.data(), dnn.data(), dadt.data(), dring.data(), ds.data(), dout.data(), dconv.data(), T, 0, conv_dim, V, nk, nv, K, 1e-6f, st);
+            HIP_CHECK(hipEventRecord(e1, st));
+            HIP_CHECK(hipEventSynchronize(e1));
+            float ms_t;
+            HIP_CHECK(hipEventElapsedTime(&ms_t, e0, e1));
+            std::printf("dseq nq %d T %d: %.3f ms per delta chunk (5 chained calls) | vs nq 2: max |out diff| %.3g, max |state diff| %.3g (max |state| %.3g)\n", nq, T, ms_t / 5, md, ms, mx);
+        }
+        return 0;
+    }
+    if (argc > 1 && !std::strcmp(argv[1], "ba")) {  // DeltaNet b|a projection: WMMA vs row-invariant GEMV
+        const int n = 5120, m = 48, ldy = 8240;
+        for (int rows : {2048, 1024, 512, 77, 1}) {
+            std::vector<uint16_t> hx(size_t(rows) * n), hw(size_t(m) * n);
+            uint32_t x = 5u;
+            auto tobf = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); };
+            for (auto &v : hx) { x = x * 1664525u + 1013904223u; v = tobf((float(x >> 8) / 8388608.0f - 1.0f)); }
+            for (auto &v : hw) { x = x * 1664525u + 1013904223u; v = tobf(0.05f * (float(x >> 8) / 8388608.0f - 1.0f)); }
+            DeviceBuffer<uint16_t> dx(hx.size()), dw(hw.size());
+            DeviceBuffer<float> y1(size_t(rows) * ldy), y2(size_t(rows) * ldy);
+            dx.upload(hx);
+            dw.upload(hw);
+            hipStream_t st;
+            HIP_CHECK(hipStreamCreate(&st));
+            hipEvent_t e0, e1;
+            HIP_CHECK(hipEventCreate(&e0));
+            HIP_CHECK(hipEventCreate(&e1));
+            auto timeit = [&](auto fn) {
+                fn();
+                HIP_CHECK(hipEventRecord(e0, st));
+                for (int i = 0; i < 20; ++i) fn();
+                HIP_CHECK(hipEventRecord(e1, st));
+                HIP_CHECK(hipEventSynchronize(e1));
+                float ms;
+                HIP_CHECK(hipEventElapsedTime(&ms, e0, e1));
+                return ms / 20;
+            };
+            const double t1 = timeit([&] { q_bf16_gemv_any(dw.data(), m, n, dx.data(), n, rows, y1.data(), ldy, st); });
+            const double t2 = timeit([&] { q_ba_wmma(dw.data(), n, dx.data(), n, rows, y2.data(), ldy, st); });
+            std::vector<float> h1(y1.size()), h2(y2.size());
+            HIP_CHECK(hipMemcpy(h1.data(), y1.data(), y1.bytes(), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h2.data(), y2.data(), y2.bytes(), hipMemcpyDeviceToHost));
+            double md = 0, mx = 0;
+            for (int r = 0; r < rows; ++r)
+                for (int f = 0; f < m; ++f) {
+                    md = std::max(md, double(std::fabs(h1[size_t(r) * ldy + f] - h2[size_t(r) * ldy + f])));
+                    mx = std::max(mx, double(std::fabs(h1[size_t(r) * ldy + f])));
+                }
+            std::printf("ba rows %5d: gemv %.3f ms, wmma %.3f ms, max |diff| %.3g (max |y| %.3g)\n", rows, t1, t2, md, mx);
+        }
+        return 0;
+    }
     if (argc > 1 && !std::strcmp(argv[1], "ar")) {
         ar_bench();
         return 0;
@@ -286,7 +390,7 @@ int main(int argc, char **argv) {
     HIP_CHECK(hipEventCreate(&e0));
     HIP_CHECK(hipEventCreate(&e1));
     int nshape = std::getenv("BENCH_W4_SHAPES") ? std::atoi(std::getenv("BENCH_W4_SHAPES")) : 99;
-    const bool w4only = std::getenv("BENCH_W4_ONLY") != nullptr;
+    const bool w4only = std::getenv("BENCH_W4_ONLY") != nullptr, big_only = std::getenv("BENCH_BIG_ONLY") != nullptr;
     for (const Shape &sh : shapes) {
         if (nshape-- <= 0) break;
         const int maxr = 4096;
@@ -296,8 +400,28 @@ int main(int argc, char **argv) {
         DeviceBuffer<uint16_t> xb(size_t(maxr) * sh.n);
         HIP_CHECK(hipMemset(w.data(), 0x22, w.bytes()));
         HIP_CHECK(hipMemset(xq.data(), 0x22, xq.bytes()));
+        if (std::getenv("BENCH_RANDOM")) {  // random e4m3 operands (constant data runs cooler / at higher clocks)
+            auto fill = [&](DeviceBuffer<uint8_t> &b) {
+                std::vector<uint8_t> h(b.size());
+                uint32_t x = 12345u;
+                for (auto &v : h) {
+                    x = x * 1664525u + 1013904223u;
+                    v = uint8_t(x >> 24);
+                    if ((v & 0x7f) == 0x7f) v ^= 0x40;
+                }
+                HIP_CHECK(hipMemcpy(b.data(), h.data(), h.size(), hipMemcpyHostToDevice));
+            };
+            fill(w);
+            fill(xq);
+        }
+        const bool brand = std::getenv("BENCH_RANDOM") != nullptr;
         HIP_CHECK(hipMemset(xb.data(), 0x22, xb.bytes()));
         std::vector<float> one(ws.size(), 1.f), onex(xs.size(), 1.f);
+        if (brand) {  // varied scales (exercise the per-block / per-token scaling)
+            uint32_t x = 777u;
+            for (auto &v : one) { x = x * 1664525u + 1013904223u; v = 0.0005f * (1.0f + float(x >> 24) / 128.0f); }
+            for (auto &v : onex) { x = x * 1664525u + 1013904223u; v = 0.0005f * (1.0f + float(x >> 24) / 128.0f); }
+        }
         ws.upload(one);
         xs.upload(onex);
         const double wbytes = double(sh.m) * sh.n;
@@ -311,7 +435,7 @@ int main(int argc, char **argv) {
             HIP_CHECK(hipEventElapsedTime(&ms, e0, e1));
             return double(ms) / it;
         };
-        if (!w4only) {
+        if (!w4only && !big_only) {
         double g1 = timeit([&] { q_fp8_gemv(w.data(), ws.data(), sh.m, sh.n, xb.data(), sh.n, 1, y.data(), sh.m, s); }, 20);
         double g8 = timeit([&] { q_fp8_gemv(w.data(), ws.data(), sh.m, sh.n, xb.data(), sh.n, 8, y.data(), sh.m, s); }, 20);
         std::printf("%-8s %6dx%-5d gemv r1 %.3f ms (%.0f GB/s)  r8 %.3f ms | splits %d\n", sh.name, sh.m, sh.n, g1,
@@ -336,14 +460,55 @@ int main(int argc, char **argv) {
         }
         if (!w4only) {
         for (int r : {1, 8, 16, 24, 32, 40, 48, 56, 64}) {
+            if (big_only) break;
             double t = timeit([&] { q_w8a8_small(w.data(), ws.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, part.data(), s); }, 20);
             std::printf("   small rows %3d: %.3f ms (%.0f GB/s, %.1f TFLOPS)\n", r, t, wbytes / t / 1e6,
                         2.0 * wbytes * r / t / 1e9);
         }
         for (int r : {128, 512, 2048, 4096}) {
-            double t = timeit([&] { q_w8a8_big(w.data(), ws.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, s); }, 5);
+            const int it = std::getenv("BENCH_ITERS") ? std::atoi(std::getenv("BENCH_ITERS")) : 5;
+            double t = timeit([&] { q_w8a8_big(w.data(), ws.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, s); }, it);
+            std::vector<float> ref(size_t(r) * sh.m);
+            HIP_CHECK(hipMemcpy(ref.data(), y.data(), ref.size() * 4, hipMemcpyDeviceToHost));
+            DeviceBuffer<uint16_t> yb(size_t(r) * sh.m);
+            double tb = timeit([&] { q_w8a8_big_bf16(w.data(), ws.data(), sh.m, sh.n, xq.data(), xs.data(), r, yb.data(), sh.m, s); }, it);
+            std::vector<uint16_t> hb(yb.size());
+            HIP_CHECK(hipMemcpy(hb.data(), yb.data(), yb.bytes(), hipMemcpyDeviceToHost));
+            size_t bad = 0;
+            for (size_t i = 0; i < hb.size(); ++i) {  // bf16(fp32 result): round to nearest even like f2bf
+                uint32_t u;
+                std::memcpy(&u, &ref[i], 4);
+                if ((u & 0x7fffffffu) > 0x7f800000u) continue;
+                u += 0x7fffu + ((u >> 16) & 1u);
+                bad += uint16_t(u >> 16) != hb[i];
+            }
             double tq = timeit([&] { q_act_quant(xb.data(), sh.n, r, sh.n, xq.data(), xs.data(), s); }, 5);
-            std::printf("   big rows %4d: %.3f ms (%.1f TFLOPS)  act quant %.3f ms\n", r, t, 2.0 * wbytes * r / t / 1e9, tq);
+            std::printf("   big rows %4d: %.3f ms (%.1f TFLOPS)  bf16 out %.3f ms (%zu mismatches vs bf16(fp32))  act quant %.3f ms\n", r, t,
+                        2.0 * wbytes * r / t / 1e9, tb, bad, tq);
+        }
+        if (std::strcmp(sh.name, "gateup") == 0 && brand) {  // fused gate|up epilogue vs GEMM + q_gateup
+            const int F = sh.m / 2;
+            for (int r : {2048, 4096}) {
+                DeviceBuffer<uint16_t> gref(size_t(r) * F), gfu(size_t(r) * F);
+                DeviceBuffer<float> ones(size_t(sh.m));
+                std::vector<float> o1(ones.size(), 1.f);
+                ones.upload(o1);
+                q_w8a8_big(w.data(), ws.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, s);
+                q_gateup(y.data(), y.data() + F, ones.data(), ones.data(), gref.data(), r, F, sh.m, s);
+                std::vector<uint16_t> href(gref.size());
+                HIP_CHECK(hipMemcpy(href.data(), gref.data(), gref.bytes(), hipMemcpyDeviceToHost));
+                for (int v = 0; v < 1; ++v) {
+                    double t = timeit([&] { q_w8a8_gateup(w.data(), ws.data(), sh.m, sh.n, xq.data(), xs.data(), r, gfu.data(), F, s); }, 10);
+                    std::vector<uint16_t> hg(gfu.size());
+                    HIP_CHECK(hipMemcpy(hg.data(), gfu.data(), gfu.bytes(), hipMemcpyDeviceToHost));
+                    double tsep = timeit([&] {
+                        q_w8a8_big(w.data(), ws.data(), sh.m, sh.n, xq.data(), xs.data(), r, y.data(), sh.m, s);
+                        q_gateup(y.data(), y.data() + F, ones.data(), ones.data(), gref.data(), r, F, sh.m, s);
+                    }, 10);
+                    std::printf("   gateup fused v%d rows %4d: %.3f ms vs GEMM+q_gateup %.3f ms  [%s]\n", v, r, t, tsep,
+                                std::memcmp(href.data(), hg.data(), hg.size() * 2) == 0 ? "bits identical" : "DIFFERS");
+                }
+            }
         }
             }
     }
