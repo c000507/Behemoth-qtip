@@ -300,7 +300,7 @@ int main(int argc, char **argv) {
         HIP_CHECK(hipEventCreate(&e1));
         std::vector<uint16_t> ref;
         std::vector<float> sref;
-        for (int nq : {1, 12, 2}) {
+        for (int nq : {1, 12, 2, 99}) {
             q_dseq_nq(nq);
             auto run = [&]() {
                 dq.upload(hq);
@@ -332,6 +332,37 @@ int main(int argc, char **argv) {
             float ms_t;
             HIP_CHECK(hipEventElapsedTime(&ms_t, e0, e1));
             std::printf("dseq nq %d T %d: %.3f ms per delta chunk (5 chained calls) | vs nq 1 (original kernel): max |out diff| %.3g, max |state diff| %.3g (max |state| %.3g)\n", nq, T, ms_t / 5, md, ms, mx);
+            if (nq == 99) {  // split invariance: T rows in one call vs [0, s) + [s, T) (state / ring carried)
+                auto runsplit = [&](int s0) {
+                    dq.upload(hq);
+                    dring.upload(hring);
+                    ds.upload(hs);
+                    if (s0 <= 0 || s0 >= T) {
+                        q_delta_chunk2(dq.data(), dcw.data(), dnn.data(), dadt.data(), dring.data(), ds.data(), dout.data(), dconv.data(), T, 0,
+                                       conv_dim, V, nk, nv, K, 1e-6f, st);
+                    } else {
+                        q_delta_chunk2(dq.data(), dcw.data(), dnn.data(), dadt.data(), dring.data(), ds.data(), dout.data(), dconv.data(), s0, 0,
+                                       conv_dim, V, nk, nv, K, 1e-6f, st);
+                        q_delta_chunk2(dq.data() + size_t(s0) * W, dcw.data(), dnn.data(), dadt.data(), dring.data(), ds.data(),
+                                       dout.data() + size_t(s0) * V, dconv.data(), T - s0, s0, conv_dim, V, nk, nv, K, 1e-6f, st);
+                    }
+                    HIP_CHECK(hipStreamSynchronize(st));
+                    std::vector<uint16_t> o2(dout.size());
+                    std::vector<float> s2(ds.size());
+                    HIP_CHECK(hipMemcpy(o2.data(), dout.data(), dout.bytes(), hipMemcpyDeviceToHost));
+                    HIP_CHECK(hipMemcpy(s2.data(), ds.data(), ds.bytes(), hipMemcpyDeviceToHost));
+                    return std::make_pair(o2, s2);
+                };
+                const auto whole = runsplit(0);
+                for (int s0 : {1024, 64, 1000, 777}) {
+                    const auto sp = runsplit(s0);
+                    size_t no = 0, ns = 0;
+                    for (size_t i = 0; i < whole.first.size(); ++i) no += whole.first[i] != sp.first[i];
+                    for (size_t i = 0; i < whole.second.size(); ++i) ns += whole.second[i] != sp.second[i];
+                    std::printf("  split at %d (%s): out words differing %zu / %zu, state words differing %zu / %zu\n", s0,
+                                s0 % 64 ? "unaligned" : "aligned", no, whole.first.size(), ns, whole.second.size());
+                }
+            }
         }
         return 0;
     }

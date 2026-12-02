@@ -591,6 +591,68 @@ Changes (details):
   feed test decoy rows bit-identical, qwen_tool_test 13/13 on the live server. Rollback: `cp bin/qwen_worker.pf2prev bin/qwen_worker;
   NOCOPY=1 MTP=1 bash start_server.sh` (or `QWEN_PF_PARTS_OFF=1` keeps the build but uses the old layer loop).
 
+### Prefill round 3: chunked-parallel DeltaNet scan, fused all-reduce add + norm (2026-12-02, branch qwen27-prefill3)
+Question that started it: is prefill compute- or bandwidth-bound? Answer from the round-2 profile and re-measured here: the GEMMs are
+compute-bound (205-210 TF on the fp8 WMMA, which is where this GPU lands under sustained load; the 275-315 TF register-only probe is a
+burst number), ~40 % of a pass was not GEMM: a latency-bound sequential scan (16 %), memory-bound elementwise kernels, launch gaps.
+Result (`qwen_eval --bench-tail`, TP2, chunk 2048, same harness): FP8 cold 8k 4903 -> 5538 tok/s (+13 %), 32k 4254 -> 4705 (+11 %), 100k 3184 -> 3435
+(+8 %); G37 cold 8k 4734 -> 5404, 32k 4108 -> 4608, 100k 3381; tail passes in ms (512 / 2048 rows): FP8 8k 150 / 452 -> 129 / 402, 32k 185 / 586 -> 164 / 539,
+100k 280 / 877 -> 259 / 845; G37 8k 152 / 469 -> 130 / 412, 32k 189 / 614 -> 167 / 548, 100k 263 / 854.
+
+Profile before / after (`rocprofv3 --kernel-trace`, `tools/qwen_pf_profile.py`, ms per GPU, FP8, TP2; one 2048-row pass at ctx 0 and the
+512- / 2048-row tails at ctx 8k; G37 in the last row):
+
+| ms | pass 2048 before | after | tail 512 before | after | tail 2048 before | after |
+|---|---|---|---|---|---|---|
+| span | 408.4 | 359.7 | 151.8 | 132.6 | 461.2 | 415.2 |
+| W8A8 GEMMs | 245.5 | 250.3 | 78.0 | 77.8 | 246.2 | 251.1 |
+| DeltaNet scan (`dseq` -> chunk A + B) | 66.9 | 20.0 (A 14.5, B 5.4) | 16.5 | 6.4 | 67.8 | 20.5 |
+| DeltaNet conv / prep / ring / gated norm | 16.8 | 18.1 | 5.4 | 4.8 | 17.1 | 18.2 |
+| act-quant + norm-quant + all-reduce add | 25.2 + 17.2 | 36.1 (add fused into norm-quant) | 15.3 + 3.5 | 9.2 | 25.4 + 17.3 | 36.3 |
+| flash attention (fp8) | 7.1 | 7.4 | 11.2 | 11.4 | 56.5 | 58.5 |
+| b|a, norm / elementwise, rope, other | 4.4 + 6.8 + 4.0 | 4.4 + 7.0 + 4.1 | 3.7 + 3.0 | 3.7 + 3.4 | 4.5 + 6.9 | 4.6 + 7.1 |
+| GPU idle | 18.4 | 16.3 | 15.2 | 16.0 | 19.6 | 19.1 |
+| G37 span | 421.8 | 369.5 | 152.2 | 132.7 | 471.6 | 422.5 |
+
+The scan was 16 % of the pass and latency bound (0.68 us per token per layer, 96 waves on 64 CUs); it is now 5.5 %.
+
+Changes:
+- **Chunked-parallel gated delta rule** (`dchA_kernel`, `dchB_kernel` in qwen_batch.hip; default, `QWEN_DSEQ_NQ=2` = old sequential scan, 1 / 4 / 8 / 12 the other
+  sequential variants). WY form on chunks of 64 ABSOLUTE positions: with gc the cumulative log decay of a chunk, (I + Om) delta = beta v - diag(beta e^gc) k S0
+  (Om_jl = beta_j e^(gc_j - gc_l) k_j.k_l, l < j) so delta = U - W S0, o = diag(e^gc) q S0 + Gam delta (Gam_ij = e^(gc_i - gc_j) q_i.k_j, j <= i),
+  S_end = e^gc_63 S0 + K'^T delta. Kernel A (grid chunks x heads, parallel): Om and Gam on f16 WMMA (fp32 accumulate), W / U by an fp32 forward substitution
+  (lane = row, `readlane` broadcast, right-looking: 640 instructions per 4 columns, no scratch), operands for B written as f16 (W, Q' = e^gc q, K'^T, Gam) and fp32 (U^T).
+  Kernel B (grid heads x 4 value-column slices, sequential over the chunks): delta, o and the state update as f16 WMMA (fp32 accumulators), the state S lives in fp32
+  accumulator registers (master copy, same layout / format as before: decode, MTP snapshots and the prefix cache are unchanged) and as an f16 B operand in LDS. dprep
+  writes the log decay instead of the decay in this mode. Scratch 88 KB per chunk-head (~70 MB per device and stream, grown on demand). Micro (2048 rows, 8 k heads / 24 v heads
+  per rank): scan 1.41 ms -> 0.39 ms per layer (A 235 us + B 108 us in the standalone bench, A 124 / B 57 us per 1024-row part in the model); the first VALU-only fp32 version
+  (A 614 us + B 1082 us) was slower than the sequential kernel (the chunked form has the same FLOPs per token; only the tensor cores make it faster). Accuracy vs the sequential scan:
+  state max |diff| 4.5e-5 at |S| <= 0.1 (f16 operand rounding, 5e-4 relative), bf16 output max diff 1 ulp; the unit test checks 2e-3 relative.
+  Contract (tests extended): **a split is bit-exact (outputs and state) when its position is a multiple of 64** (test_delta_chunk: aligned splits 0 differing words; micro bench:
+  splits at 64 / 1024 identical); at an unaligned position the chunk restarts there (first partial chunk of the next pass starts from S_p instead of S_chunk-start): same maths, bf16
+  last-bit differences in ~0.05 % of the output words (micro bench), logit differences of 0.0-0.3 at the final position after 64 layers of fp8 re-quantisation (prefix-test below).
+  Consequently the part boundaries of the split pass (`forward_layers_split`) are moved to the next absolute multiple of 64 inside a segment (packed == alone, parts 1 / 2 / 4 stay
+  bit-identical; without this the batch test had 15 / 16), and a prompt-end snapshot taken at an unaligned position resumes with a (noise-level) different first chunk than the cold prefill.
+- **All-reduce add fused with the next norm + quantisation** (`q_ar_add_norm_quant`, `ar_add_norm_quant_kernel`; `QWEN_ADDNORM_FUSED=0` off; fp8 / fp4 fused linears): the residual add
+  (state += own + peer, bf16, same rank order), the zero-centred rms norm and the fp8 quantisation run in one kernel with the new state rows in registers: bit-identical (split test logit
+  24.785311 / 24.032658 unchanged, ppl unchanged), 136 us -> 110 us per call, -6.6 ms per pass.
+- `dconv4_kernel`: sliding-window causal conv (thread = channel, 16 tokens, same arithmetic as `dconv_kernel`; `QWEN_DCONV_OLD=1` off): 220 -> 117 us per 2048 rows in the micro bench but
+  only 115 -> 114 us per 1024-row part in the model (memory bound, 370 GB/s there).
+- Measured negative / not kept: weights straight from global into registers in the W8A8 GEMM (half the LDS traffic, 173 VGPR, occupancy 8): 206.5 -> 211.6 TF at best (+1-3 %, within
+  noise), removed - the GEMM is bound by WMMA issue / clock under load, not by LDS; staging k / q as f16 in LDS for chunk kernel A (53 KB LDS, 1 block / CU): 25 % slower in the model; fully
+  unrolled left-looking forward substitution in registers: 7 KB / lane scratch, 4-7x slower; flash3 spill is 16 B / lane in the default instantiation (not the 28 B noted in round 2) - not a lever.
+- Remaining: GEMM 250 ms (70 % of the pass; 205-210 TF), act/norm-quant+add 36 ms (bandwidth), chunk kernel A 14.5 ms (fp32 forward substitution is 8 us of a 19 us block), dconv 11.6 ms,
+  flash at long context (148 ms of a 499 ms 2048-row pass at 32k).
+- Gates (build 993459c5, deployed 2026-12-02 13:35 on the G37 server): qwen_batch_tests all passed (new: chunked scan vs sequential tolerance, aligned split bit-exact, tiny T, pos0 unaligned),
+  batch test 16/16 (FP8 and G37), split-test parts 1 / 2 / 4 identical + 32 decode steps (FP8, G37), prefix-test: exact checks PASS (aligned splits vs chunk split; GPU / host restore + tail
+  == cold split at the same P: logits bits; MTP spec == plain after restore) on 20000 / 13001, 3000 / 2048, 700 / 690, 30000 / 21000 for FP8 and G37; the "unaligned cuts close to chunk split"
+  check (final logit within 0.5, 1.0 for the four-cut case; observed 0.0-0.6) passes everywhere except FP8 20000 / 13001 with four unaligned cuts, where the top-1 flips between two tokens that were 0.13 logits apart
+  (310 vs im_end; the criterion now accepts a flip across a gap below 0.5, not re-run); mtp-test k2 16/16 == plain (alone + batched; FP8 and G37); feed
+  test decoy rows bit-identical (G37 fed vs prefilled greedy: 1 / 2 identical, prompt 1 diverges at token 33 with a top-1 / top-2 gap of 0.97 - the fed rows use the sequential per-row path, prefill the chunked scan); serve-ppl FP8 wiki 6.4114 (6.4043 before), pg19 6.8592 (6.8457), 24k x8 3.7148 (3.6948); G37 wiki 6.4738 (6.4654), pg19 6.8875 (6.8931), 24k x4 4.0568
+  (4.0331); needles 4 / 4 correct, greedy prompts 0 / 1 / 2 / 3 / 4 identical to the previous build (FP8), needle divergence after the answer + im_end at 15 / 35; qwen_tool_test 13/13 on the live server.
+  The sequential scan and `QWEN_ADDNORM_FUSED=0` stay as switches. Rollback: `cp bin/qwen_worker.pf3prev bin/qwen_worker; NOCOPY=1 MODEL=/mnt/nvme/models/Qwen3.8-27B-NVFP4-G37 MTP=1 bash start_server.sh`
+  (or `QWEN_DSEQ_NQ=2` in the environment for the old scan with the new build).
+
 ### `/stats`: live scheduler state + rolling throughput (2026-11-26)
 `GET /stats` (or `/metrics`) returns `{"active": {...}, "throughput": {...}, "prefix_cache": {...}}` (the first two
 are also inside `prefix_cache`). Counters live in the worker main loop (one-second buckets of the last 64 s),

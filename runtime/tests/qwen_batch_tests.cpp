@@ -843,6 +843,86 @@ static void test_delta_grp(const std::vector<int> &sizes, const std::vector<int>
                 nsn);
 }
 // split top-K (few rows: segments + merge) returns the same candidate set as one block per row
+
+// chunked-parallel prefill DeltaNet scan (q_dseq_nq(99)): within f16-WMMA noise of the sequential scan (q_dseq_nq(2)), split
+// invariant bit for bit when the split point is a multiple of 64 absolute positions (chunk grid), close (not bit-exact) for
+// other split points
+static void test_delta_chunk(int T, int pos0, int split, std::mt19937 &rng) {
+    const int nk = 8, nv = 24, conv_dim = 2 * nk * 128 + nv * 128, V = nv * 128, K = 4;
+    const long W = long(conv_dim) + V + 2 * nv;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> qkvz(size_t(T) * W), ring(size_t(conv_dim) * K), S(size_t(nv) * 128 * 128), adt(size_t(2 * nv));
+    for (auto &x : qkvz) x = nd(rng);
+    for (auto &x : ring) x = nd(rng);
+    for (auto &x : S) x = nd(rng) * 0.05f;
+    for (int i = 0; i < nv; ++i) adt[size_t(i)] = -1.f + 0.3f * nd(rng), adt[size_t(nv + i)] = 0.1f * nd(rng);
+    std::vector<uint16_t> cw(size_t(conv_dim) * K), dn(128);
+    for (auto &x : cw) x = f2bf(nd(rng) * 0.3f);
+    for (auto &x : dn) x = f2bf(1.f + nd(rng) * 0.1f);
+    DeviceBuffer<float> dq(qkvz.size()), dring(ring.size()), dS(S.size()), dadt, cv(size_t(T) * conv_dim);
+    DeviceBuffer<uint16_t> dcw, ddn, out(size_t(T) * V);
+    dcw.upload(cw);
+    ddn.upload(dn);
+    dadt.upload(adt);
+    hipStream_t st;
+    HIP_CHECK(hipStreamCreate(&st));
+    auto run = [&](int nq, int sp, std::vector<uint16_t> &o, std::vector<float> &so) {
+        q_dseq_nq(nq);
+        dq.upload(qkvz);
+        dring.upload(ring);
+        dS.upload(S);
+        if (sp <= 0 || sp >= T)
+            q_delta_chunk2(dq.data(), dcw.data(), ddn.data(), dadt.data(), dring.data(), dS.data(), out.data(), cv.data(), T, pos0,
+                           conv_dim, V, nk, nv, K, 1e-6f, st);
+        else {
+            q_delta_chunk2(dq.data(), dcw.data(), ddn.data(), dadt.data(), dring.data(), dS.data(), out.data(), cv.data(), sp, pos0,
+                           conv_dim, V, nk, nv, K, 1e-6f, st);
+            q_delta_chunk2(dq.data() + size_t(sp) * W, dcw.data(), ddn.data(), dadt.data(), dring.data(), dS.data(),
+                           out.data() + size_t(sp) * V, cv.data(), T - sp, pos0 + sp, conv_dim, V, nk, nv, K, 1e-6f, st);
+        }
+        HIP_CHECK(hipStreamSynchronize(st));
+        o.resize(out.size());
+        so.resize(dS.size());
+        HIP_CHECK(hipMemcpy(o.data(), out.data(), out.bytes(), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(so.data(), dS.data(), dS.bytes(), hipMemcpyDeviceToHost));
+    };
+    std::vector<uint16_t> oseq, ochunk, osplit;
+    std::vector<float> sseq, schunk, ssplit;
+    run(2, 0, oseq, sseq);
+    run(99, 0, ochunk, schunk);
+    double mo = 0, mag = 0, ms = 0, sm = 0;
+    for (size_t i = 0; i < oseq.size(); ++i) {
+        mo = std::max(mo, double(std::fabs(bf2f(oseq[i]) - bf2f(ochunk[i]))));
+        mag = std::max(mag, double(std::fabs(bf2f(oseq[i]))));
+    }
+    for (size_t i = 0; i < sseq.size(); ++i) {
+        ms = std::max(ms, double(std::fabs(sseq[i] - schunk[i])));
+        sm = std::max(sm, double(std::fabs(sseq[i])));
+    }
+    bool ok = mo <= 0.02 * mag + 1e-3 && ms <= 2e-3 * sm + 1e-6;
+    char msg[256];
+    std::snprintf(msg, sizeof msg, "delta chunk T %d pos0 %d: |out diff| %.3g (max %.3g), |state diff| %.3g (max %.3g)", T, pos0, mo, mag, ms, sm);
+    if (split > 0 && split < T) {
+        run(99, split, osplit, ssplit);
+        size_t no = 0, ns = 0;
+        double md = 0;
+        for (size_t i = 0; i < ochunk.size(); ++i) {
+            no += ochunk[i] != osplit[i];
+            md = std::max(md, double(std::fabs(bf2f(ochunk[i]) - bf2f(osplit[i]))));
+        }
+        for (size_t i = 0; i < schunk.size(); ++i) ns += schunk[i] != ssplit[i];
+        const bool aligned = (pos0 + split) % 64 == 0;
+        if (aligned) ok = ok && no == 0 && ns == 0;
+        else ok = ok && md <= 0.02 * mag + 1e-3;
+        std::snprintf(msg + std::strlen(msg), sizeof msg - std::strlen(msg), "; split %d (%s): %zu out / %zu state words differ", split,
+                      aligned ? "aligned: must be 0" : "unaligned", no, ns);
+    }
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", msg);
+    if (!ok) ++fails;
+    q_dseq_nq(std::getenv("QWEN_DSEQ_NQ") ? std::atoi(std::getenv("QWEN_DSEQ_NQ")) : 99);
+    HIP_CHECK(hipStreamDestroy(st));
+}
+
 static void test_topk_split(int rows, std::mt19937 &rng) {
     const int V = 124160, K = 64, voff = 1000;
     std::normal_distribution<float> nd(0.f, 3.f);
@@ -1275,6 +1355,14 @@ int main() {
     test_delta_grp({1, 3, 1, 17, 2, 1}, {0, 1, 0, 0, 1, 0}, rng);
     test_delta_grp({40, 4, 1}, {0, 1, 0}, rng);
     test_delta_grp({1}, {0}, rng);
+    test_delta_chunk(512, 0, 192, rng);
+    test_delta_chunk(300, 17, 111, rng);
+    test_delta_chunk(300, 17, 47, rng);
+    test_delta_chunk(64, 0, 0, rng);
+    test_delta_chunk(1, 0, 0, rng);
+    test_delta_chunk(5, 63, 0, rng);
+    test_delta_chunk(130, 100, 28, rng);
+    test_delta_chunk(2048, 4096, 1024, rng);
     test_attn_grp({1, 2, 5, 3, 1, 4, 4, 2}, rng);
     test_attn_grp({5, 5, 5, 5, 5, 2}, rng);
     test_attn_grp({1, 1, 1}, rng);

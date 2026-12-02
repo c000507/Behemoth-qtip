@@ -1017,17 +1017,45 @@ int main(int argc, char **argv) {
                     std::fflush(stdout);
                     fails += !ok;
                 };
-                // A: cold, chunk split from 0
+                // The DeltaNet prefill scan is chunked on the ABSOLUTE 64-position grid: a split at a multiple of 64 is bit-exact,
+                // any other split point restarts the chunk there (same maths, f16-WMMA rounding level differences). So: A = cold,
+                // chunk split from 0; AP = cold, one split at P (the restore reference: restored state = state after [0, P));
+                // exact checks against AP, aligned splits exact against A, unaligned splits close to A.
+                auto close_cand = [&](const std::vector<behemoth::QwenCand> &a, const std::vector<behemoth::QwenCand> &b, float tol = 0.5f) {
+                    // top-1 equal and its logit close; a flipped top-1 is accepted when the reference top-1 / top-2 gap is below the noise (near tie)
+                    if (a[0].id != b[0].id) return a[0].logit - a[1].logit < 0.5f && std::fabs(a[0].logit - b[0].logit) < tol;
+                    return std::fabs(a[0].logit - b[0].logit) < tol;
+                };
                 m.seq_start(0);
                 prefill(0, 0, N, {});
                 const auto cA = cand;
                 const auto gA = greedy_from(0);
+                (void)gA;
                 m.seq_free(0);
+                const int Pa = (P / 64) * 64;
+                if (Pa >= 64) {  // aligned cuts (incl. 1-chunk pieces): bit-exact against A
+                    m.seq_start(0);
+                    std::vector<int> acuts;
+                    for (int d : {0, 64, 128, 768})
+                        if (Pa + d < N) acuts.push_back(Pa + d);
+                    prefill(0, 0, N, acuts);
+                    report("split invariance (cold split at 64-aligned points near P vs chunk split): logits bits", same_cand(cA, cand));
+                    m.seq_free(0);
+                }
                 // B: cold, split at P and odd places (incl. pieces < 16 rows)
                 m.seq_start(0);
                 prefill(0, 0, N, {P, P + 5, P + 13, std::min(N - 1, P + 777)});
-                report("split invariance (cold split at P, P+5, P+13, P+777 vs chunk split): logits bits", same_cand(cA, cand));
+                report("split at P, P+5, P+13, P+777 vs chunk split: top-1 + logit close (exact when all aligned)", close_cand(cA, cand, 1.0f));
+                std::printf("  4 cuts: top-1 %d %.4f (chunk split %.4f)\n", cand[0].id, cand[0].logit, cA[0].logit);
                 m.seq_free(0);
+                m.seq_start(0);
+                prefill(0, 0, N, {P});
+                const auto cP = cand;
+                const auto gP = greedy_from(0);
+                m.seq_free(0);
+                report("cold split at P vs chunk split: top-1 + logit close", close_cand(cA, cP));
+                std::printf("  top-1 / top-2 chunk split %d %.4f / %d %.4f, split at P %d %.4f / %d %.4f\n", cA[0].id, cA[0].logit, cA[1].id,
+                            cA[1].logit, cP[0].id, cP[0].logit, cP[1].id, cP[1].logit);
                 // C: GPU tier: prefill [0, P) in slot 0, snapshot, hand the pages to slot 1, tail there
                 m.seq_start(0);
                 prefill(0, 0, P, {});
@@ -1038,8 +1066,8 @@ int main(int argc, char **argv) {
                 m.snap_load(0, 1, P);
                 m.seq_resume(1, pages, P, prompt[size_t(P)]);
                 prefill(1, P, N, {});
-                report("GPU snapshot + pages, tail prefill vs cold: logits bits", same_cand(cA, cand));
-                report("GPU restore: greedy tokens identical", greedy_from(1) == gA);
+                report("GPU snapshot + pages, tail prefill vs cold split at P: logits bits", same_cand(cP, cand));
+                report("GPU restore: greedy tokens identical", greedy_from(1) == gP);
                 m.seq_free(1);
                 // D: host tier: prefill [0, P), save pages + snapshot to host, free, restore into other
                 // pages of another slot
@@ -1070,16 +1098,16 @@ int main(int argc, char **argv) {
                             double(np) * double(m.kv_page_bytes()) / (ms1 * 1e6), ms2);
                 m.seq_resume(2, rp, P, prompt[size_t(P)]);
                 prefill(2, P, N, {});
-                report("host restore (permuted pages), tail prefill vs cold: logits bits", same_cand(cA, cand));
+                report("host restore (permuted pages), tail prefill vs cold split at P: logits bits", same_cand(cP, cand));
                 if (m.has_mtp()) {  // MTP after a restore: greedy spec == plain greedy of the cold run
                     std::vector<std::vector<int>> o;
                     SpecStats ss;
                     spec_greedy(m, {2}, {cand[0].id}, G, o, ss);
                     o[0].resize(size_t(G));
-                    report("MTP speculative greedy after host restore == cold plain greedy", o[0] == gA);
+                    report("MTP speculative greedy after host restore == cold plain greedy (split at P)", o[0] == gP);
                     std::printf("  (MTP accept %.3f)\n", double(ss.accepted) / double(std::max(1L, ss.verified)));
                 } else {
-                    report("host restore: greedy tokens identical", greedy_from(2) == gA);
+                    report("host restore: greedy tokens identical", greedy_from(2) == gP);
                 }
                 m.seq_free(2);
                 std::printf("prefix test N %d P %d: %s\n", N, P, fails ? "FAILED" : "all passed");

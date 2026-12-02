@@ -3,6 +3,8 @@
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
 #include "behemoth/gpu.hpp"
@@ -113,6 +115,73 @@ __global__ __launch_bounds__(1024) void norm_quant_kernel(const uint16_t *__rest
 #pragma unroll
         for (int i = 0; i < 4; ++i) o[i] = fminf(448.f, fmaxf(-448.f, v[i] / sc));
         *reinterpret_cast<uint32_t *>(q + long(r) * n + c0) = pack_fp8x4(o[0], o[1], o[2], o[3]);
+        if (lane == 0) s[long(r) * nb + b] = sc;
+    }
+}
+
+// all-reduce residual add (state += own + peer, bf16 like ar_add_bb_kernel) fused with the next zero-centred rmsnorm +
+// fp8 quantisation (norm_quant_kernel): same arithmetic, the new state rows stay in registers. n <= 64 * 128 (two blocks per wave).
+__global__ __launch_bounds__(1024) void ar_add_norm_quant_kernel(uint16_t *__restrict__ state, const uint16_t *__restrict__ own,
+                                                                 const uint16_t *__restrict__ peer, int rank, int n,
+                                                                 const uint16_t *__restrict__ w, float eps, uint16_t *__restrict__ h,
+                                                                 uint8_t *__restrict__ q, float *__restrict__ s) {
+    const int r = blockIdx.x, wave = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n / 128;
+    const long ro = long(r) * n;
+    float xv[2][4];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int b = wave + 32 * j;
+        if (b >= nb) continue;
+        const long i = ro + b * 128 + lane * 4;
+        const uint2 o = *reinterpret_cast<const uint2 *>(own + i), p = *reinterpret_cast<const uint2 *>(peer + i),
+                    st = *reinterpret_cast<const uint2 *>(state + i);
+        const uint32_t ow[2] = {o.x, o.y}, pw[2] = {p.x, p.y}, sw[2] = {st.x, st.y};
+        uint32_t nw[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const float o0 = bf2f(uint16_t(ow[k])), o1 = bf2f(uint16_t(ow[k] >> 16));
+            const float p0 = bf2f(uint16_t(pw[k])), p1 = bf2f(uint16_t(pw[k] >> 16));
+            const uint16_t r0 = f2bf(bf2f(uint16_t(sw[k])) + (rank == 0 ? o0 + p0 : p0 + o0));
+            const uint16_t r1 = f2bf(bf2f(uint16_t(sw[k] >> 16)) + (rank == 0 ? o1 + p1 : p1 + o1));
+            nw[k] = uint32_t(r0) | (uint32_t(r1) << 16);
+            xv[j][2 * k] = bf2f(r0);
+            xv[j][2 * k + 1] = bf2f(r1);
+        }
+        *reinterpret_cast<uint2 *>(state + i) = make_uint2(nw[0], nw[1]);
+        ss += xv[j][0] * xv[j][0] + xv[j][1] * xv[j][1] + xv[j][2] * xv[j][2] + xv[j][3] * xv[j][3];
+    }
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
+    __shared__ float red[32];
+    if (lane == 0) red[wave] = ss;
+    __syncthreads();
+    float tot = 0.f;
+    for (int i = 0; i < 32; ++i) tot += red[i];
+    const float inv = rsqrtf(tot / n + eps);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int b = wave + 32 * j;
+        if (b >= nb) continue;
+        const int c0 = b * 128 + lane * 4;
+        float g[4];
+        load4<uint16_t>(w + c0, g);
+        uint16_t hb[4];
+        float am = 0.f;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            hb[i] = f2bf(xv[j][i] * inv * (1.0f + g[i]));
+            v[i] = bf2f(hb[i]);
+            am = fmaxf(am, fabsf(v[i]));
+        }
+        *reinterpret_cast<uint2 *>(h + ro + c0) =
+            make_uint2(uint32_t(hb[0]) | (uint32_t(hb[1]) << 16), uint32_t(hb[2]) | (uint32_t(hb[3]) << 16));
+        for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
+        const float sc = am > 0.f ? am / 448.0f : 1.0f;
+        float o[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[i] = fminf(448.f, fmaxf(-448.f, v[i] / sc));
+        *reinterpret_cast<uint32_t *>(q + ro + c0) = pack_fp8x4(o[0], o[1], o[2], o[3]);
         if (lane == 0) s[long(r) * nb + b] = sc;
     }
 }
@@ -1266,6 +1335,12 @@ void q_ar_seq_add(unsigned *seq, unsigned k, hipStream_t st) {
     ar_seq_add_kernel<<<1, 1, 0, st>>>(seq, k);
     HIP_CHECK(hipGetLastError());
 }
+void q_ar_add_norm_quant(uint16_t *state, const uint16_t *own, const uint16_t *peer, int rank, int rows, int n, const uint16_t *w,
+                         float eps, uint16_t *h, uint8_t *q, float *s, hipStream_t st) {
+    if (n % 128 || n > 64 * 128) throw std::runtime_error("q_ar_add_norm_quant: n % 128, n <= 8192");
+    ar_add_norm_quant_kernel<<<unsigned(rows), 1024, 0, st>>>(state, own, peer, rank, n, w, eps, h, q, s);
+    HIP_CHECK(hipGetLastError());
+}
 void q_f32_to_bf16(const float *x, uint16_t *y, long n, hipStream_t st) {
     const long n4 = n / 4;
     f32_to_bf16_kernel<<<unsigned(std::min<long>(1024, (n4 + 255) / 256)), 256, 0, st>>>(x, reinterpret_cast<uint2 *>(y), n4);
@@ -1350,12 +1425,43 @@ __global__ void dconv_kernel(const float *qkvz, long W, const uint16_t *conv_w, 
     }
     conv[i] = silu_d(a);
 }
+// conv with a sliding window: thread = channel, TT consecutive tokens (each qkvz element is loaded once); same arithmetic as dconv_kernel
+// (K == 4)
+template <int TT>
+__global__ __launch_bounds__(256) void dconv4_kernel(const float *qkvz, long W, const uint16_t *conv_w, const float *ring, int T, int pos0,
+                                                      int conv_dim, float *conv) {
+    constexpr int K = 4;
+    const int c = int(blockIdx.x) * 256 + threadIdx.x;
+    if (c >= conv_dim) return;
+    const int t0 = int(blockIdx.y) * TT;
+    float wk[K], win[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) wk[k] = bf2f(conv_w[long(c) * K + k]);
+#pragma unroll
+    for (int k = 0; k < K - 1; ++k) {  // positions pos0 + t0 - (K - 1) + k
+        const int p = pos0 + t0 - (K - 1) + k;
+        win[k] = p >= pos0 ? qkvz[long(p - pos0) * W + c] : (p >= 0 ? ring[long(c) * K + (p % K)] : 0.f);
+    }
+#pragma unroll
+    for (int tt = 0; tt < TT; ++tt) {
+        const int t = t0 + tt;
+        if (t >= T) break;
+        win[K - 1] = qkvz[long(t) * W + c];
+        float a = 0.f;
+#pragma unroll
+        for (int k = 0; k < K; ++k) a += win[k] * wk[k];
+        conv[long(t) * conv_dim + c] = silu_d(a);
+#pragma unroll
+        for (int k = 0; k < K - 1; ++k) win[k] = win[k + 1];
+    }
+}
 __global__ void dring_kernel(const float *qkvz, long W, float *ring, int T, int pos0, int conv_dim, int K) {
     const int c = int(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
     for (int p = max(pos0, pos0 + T - K); p < pos0 + T; ++p) ring[long(c) * K + (p % K)] = qkvz[long(p - pos0) * W + c];
 }
 // grid T, block 32 * nk (wave per k head; lane = 4 dims)
+template <bool LOGG>
 __global__ void dprep_kernel(float *conv, float *qkvz, long W, int conv_dim, int value_dim, int nk, int nv,
                              const float *a_dt) {
     const int t = blockIdx.x, kh = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1382,9 +1488,9 @@ __global__ void dprep_kernel(float *conv, float *qkvz, long W, int conv_dim, int
     for (int hv = threadIdx.x; hv < nv; hv += blockDim.x) {
         float *row = qkvz + long(t) * W;
         const float beta = 1.0f / (1.0f + __expf(-row[conv_dim + value_dim + hv]));
-        const float decay = __expf(-__expf(a_dt[hv]) * softplus_d(row[conv_dim + value_dim + nv + hv] + a_dt[nv + hv]));
+        const float lg = -__expf(a_dt[hv]) * softplus_d(row[conv_dim + value_dim + nv + hv] + a_dt[nv + hv]);
         row[conv_dim + value_dim + hv] = beta;
-        row[conv_dim + value_dim + nv + hv] = decay;
+        row[conv_dim + value_dim + nv + hv] = LOGG ? lg : __expf(lg);  // chunked scan: log decay
     }
 }
 constexpr int DT = 16;
@@ -1545,6 +1651,265 @@ __global__ __launch_bounds__(64) void dseqq_kernel(float *__restrict__ conv, con
 #pragma unroll
     for (int i = 0; i < RPT; ++i) Sh[long(i) * 128] = s[i];
 }
+
+// ---- chunked-parallel gated delta rule (WY form, chunks of 64 ABSOLUTE positions). With gc = cumulative log decay
+// inside a chunk, beta, q, k (normalised) and the chunk-start state S0 (S[key][value]):
+//   (I + Om) delta = beta v - diag(beta e^gc) k S0,  Om_jl = beta_j e^(gc_j - gc_l) k_j.k_l (l < j)   =>  delta = U - W S0
+//   o = diag(e^gc) q S0 + Gam delta,  Gam_ij = e^(gc_i - gc_j) q_i.k_j (j <= i)
+//   S_end = e^gc_63 S0 + K'^T delta,  K'_j = e^(gc_63 - gc_j) k_j
+// Kernel A (parallel over chunks x heads): Om / Gam on f16 WMMA (fp32 accumulate), W / U by fp32 forward substitution,
+// operands for B in f16 (W, Q' = e^gc q, K'^T, Gam) / fp32 (U^T). Kernel B (sequential over the chunks of a head, value
+// columns split over blocks, fp32 state in registers, f16 WMMA operands): delta, o, S. Rows outside [pos0, pos0 + T) of the
+// first / last chunk are padding (beta = 0, g = 0, zero q / k / v): a row's result depends only on the rows before it in its
+// absolute chunk (and the chunk-start state).
+constexpr int CK = 64;
+typedef _Float16 f16x8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ v8f wmma_h(uint4 a, uint4 b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(f16x8, a), __builtin_bit_cast(f16x8, b), c);
+}
+__device__ __forceinline__ uint4 h8(float4 a, float4 b) {
+    f16x8 r = {(_Float16)a.x, (_Float16)a.y, (_Float16)a.z, (_Float16)a.w, (_Float16)b.x, (_Float16)b.y, (_Float16)b.z, (_Float16)b.w};
+    return __builtin_bit_cast(uint4, r);
+}
+__device__ __forceinline__ uint4 h8f(const float *x) {  // 8 floats -> 8 halves
+    return h8(*reinterpret_cast<const float4 *>(x), *reinterpret_cast<const float4 *>(x + 4));
+}
+__global__ __launch_bounds__(256) void dchA_kernel(const float *__restrict__ conv, const float *__restrict__ qkvz, long W, int T,
+                                                   int pos0, int conv_dim, int value_dim, int nk, int nv,
+                                                   _Float16 *__restrict__ w16, float *__restrict__ ut, _Float16 *__restrict__ q16,
+                                                   _Float16 *__restrict__ gam, _Float16 *__restrict__ kt16, float *__restrict__ gcs) {
+    __shared__ __align__(16) float omt[CK][68];
+    __shared__ float sbeta[CK], sg[CK], sgc[CK];
+    const int ci = blockIdx.x, hv = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, c = lane & 15, h = lane >> 4;
+    const int c0 = (pos0 / CK) * CK + ci * CK;
+    const int lo = max(c0, pos0) - pos0, hi = min(c0 + CK, pos0 + T) - pos0;
+    const int off = max(c0, pos0) - c0, nvld = hi - lo;  // chunk-local rows off .. off + nvld - 1 are real
+    const int kh = hv / (nv / nk), key_dim = nk * 128;
+    const size_t ch = size_t(ci) * nv + hv;
+    auto rowptr = [&](int r) { return conv + long(lo + r - off) * conv_dim; };
+    auto valid = [&](int r) { return r >= off && r < off + nvld; };
+    if (tid < CK) {
+        const bool v = valid(tid);
+        const float *row = qkvz + long(lo + tid - off) * W;
+        sbeta[tid] = v ? row[conv_dim + value_dim + hv] : 0.f;
+        sg[tid] = v ? row[conv_dim + value_dim + nv + hv] : 0.f;
+    }
+    __syncthreads();
+    if (tid < CK) {
+        float a = 0.f;
+        for (int i = 0; i <= tid; ++i) a += sg[i];
+        sgc[tid] = a;
+        gcs[ch * CK + tid] = a;
+    }
+    __syncthreads();
+    for (int i = tid; i < CK * 16; i += 256) *reinterpret_cast<float4 *>(&omt[i >> 4][(i & 15) * 4]) = make_float4(0, 0, 0, 0);
+    __syncthreads();
+    // Om (k.k) and Gam (q.k): 10 lower-triangular 16x16 tiles each, 20 jobs over 8 waves (Om upper tiles stay zero)
+    for (int job = wave; job < 20; job += 8) {
+        const bool isG = job >= 10;
+        const int tix = job % 10;
+        int it = 0;
+        while ((it + 1) * (it + 2) / 2 <= tix) ++it;
+        const int lt = tix - it * (it + 1) / 2;
+        const int ra = 16 * it + c, rb = 16 * lt + c;
+        const float *pa = rowptr(ra) + (isG ? 0 : key_dim) + kh * 128 + 8 * h;
+        const float *pb = rowptr(rb) + key_dim + kh * 128 + 8 * h;
+        const bool va = valid(ra), vb = valid(rb);
+        v8f acc = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const uint4 a = va ? h8f(pa + 16 * ks) : make_uint4(0, 0, 0, 0);
+            const uint4 b = vb ? h8f(pb + 16 * ks) : make_uint4(0, 0, 0, 0);
+            acc = wmma_h(a, b, acc);
+        }
+        const int l = rb;  // column index of this lane
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = 16 * it + 8 * h + i;
+            const float e = __expf(sgc[r] - sgc[l]);
+            if (!isG) omt[r][l] = (l < r) ? sbeta[r] * e * acc[i] : 0.f;
+            else gam[ch * (CK * CK) + r * CK + l] = (_Float16)((l <= r) ? e * acc[i] : 0.f);
+        }
+    }
+    // Q' = e^gc q (f16 [j][d])
+    for (int i = tid; i < CK * 16; i += 256) {
+        const int r = i >> 4, q = i & 15;
+        uint4 o = make_uint4(0, 0, 0, 0);
+        if (valid(r)) {
+            const float e = __expf(sgc[r]);
+            float4 x0 = *reinterpret_cast<const float4 *>(rowptr(r) + kh * 128 + q * 8);
+            float4 x1 = *reinterpret_cast<const float4 *>(rowptr(r) + kh * 128 + q * 8 + 4);
+            x0.x *= e, x0.y *= e, x0.z *= e, x0.w *= e, x1.x *= e, x1.y *= e, x1.z *= e, x1.w *= e;
+            o = h8(x0, x1);
+        }
+        *reinterpret_cast<uint4 *>(q16 + ch * (CK * 128) + r * 128 + q * 8) = o;
+    }
+    {   // K'^T (f16 [d][j]): thread (d = tid & 127, 32 consecutive j)
+        const int d = tid & 127, j0 = (tid >> 7) * 32;
+        const float gl = sgc[CK - 1];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            f16x8 o;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int j = j0 + g * 8 + k;
+                o[k] = (_Float16)(valid(j) ? __expf(gl - sgc[j]) * rowptr(j)[key_dim + kh * 128 + d] : 0.f);
+            }
+            *reinterpret_cast<uint4 *>(kt16 + ch * (128 * CK) + d * CK + j0 + g * 8) = __builtin_bit_cast(uint4, o);
+        }
+    }
+    __syncthreads();
+    {   // (I + Om) Y = X for 256 columns (128 W: beta e^gc k, 128 U: beta v), right-looking, lane = row (j = lane, lane + 32):
+        // y_l = x_l (readlane), x_j -= Om_jl y_l for all rows at once (Om_jl = 0 for l >= j); 4 columns per step
+        float olo[32], ohi[CK];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const float4 o = *reinterpret_cast<const float4 *>(&omt[lane][g * 4]);
+            olo[4 * g] = o.x, olo[4 * g + 1] = o.y, olo[4 * g + 2] = o.z, olo[4 * g + 3] = o.w;
+        }
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            const float4 o = *reinterpret_cast<const float4 *>(&omt[lane + 32][g * 4]);
+            ohi[4 * g] = o.x, ohi[4 * g + 1] = o.y, ohi[4 * g + 2] = o.z, ohi[4 * g + 3] = o.w;
+        }
+        const float flo = sbeta[lane] * __expf(sgc[lane]), fhi = sbeta[lane + 32] * __expf(sgc[lane + 32]);
+        const bool vlo = valid(lane), vhi = valid(lane + 32);
+        float4 pxl[8], pxh[8];  // all 8 column groups of this wave loaded up front (the loads overlap instead of one latency per group)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int g = wave + 8 * i;
+            const float *pl = conv + long(lo + lane - off) * conv_dim + (g < 32 ? key_dim + kh * 128 : 2 * key_dim + hv * 128) + (g & 31) * 4;
+            pxl[i] = vlo ? *reinterpret_cast<const float4 *>(pl) : make_float4(0, 0, 0, 0);
+            pxh[i] = vhi ? *reinterpret_cast<const float4 *>(pl + long(32) * conv_dim) : make_float4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {  // column group of 4: g < 32 W (k head columns 4 g ..), else U
+            const int g = wave + 8 * i;
+            const bool isW = g < 32;
+            const int c4 = (g & 31) * 4;
+            const float4 xl = pxl[i], xh = pxh[i];
+            const float sl = isW ? flo : sbeta[lane], sh = isW ? fhi : sbeta[lane + 32];
+            float x0[4] = {xl.x * sl, xl.y * sl, xl.z * sl, xl.w * sl}, x1[4] = {xh.x * sh, xh.y * sh, xh.z * sh, xh.w * sh};
+#pragma unroll
+            for (int l = 0; l < 32; ++l)
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float y = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x0[k]), l));
+                    x0[k] = fmaf(-olo[l], y, x0[k]);
+                    x1[k] = fmaf(-ohi[l], y, x1[k]);
+                }
+#pragma unroll
+            for (int l = 32; l < CK; ++l)
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float y = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x1[k]), l - 32));
+                    x1[k] = fmaf(-ohi[l], y, x1[k]);
+                }
+            if (isW) {
+                _Float16 *o0 = w16 + ch * (CK * 128) + lane * 128 + c4, *o1 = o0 + 32 * 128;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) o0[k] = (_Float16)x0[k], o1[k] = (_Float16)x1[k];
+            } else {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float *o = ut + ch * (128 * CK) + size_t(c4 + k) * CK;
+                    o[lane] = x0[k];
+                    o[lane + 32] = x1[k];
+                }
+            }
+        }
+    }
+}
+// grid (nv, NS), block 256 (8 waves): head hv, value columns [vs * VS, +VS) of the state. Wave w: (a), (b): row tile jt = w & 3
+// and value tile nt = w >> 2 (VS = 32); (c): key rows 16 w .. +16 of the state, all value tiles; the state lives in fp32
+// accumulator registers (S) and, as an f16 B operand [value][key], in LDS.
+__global__ __launch_bounds__(256) void dchB_kernel(float *__restrict__ conv, const _Float16 *__restrict__ w16,
+                                                   const float *__restrict__ ut, const _Float16 *__restrict__ q16,
+                                                   const _Float16 *__restrict__ gam, const _Float16 *__restrict__ kt16,
+                                                   const float *__restrict__ gcs, float *__restrict__ S, int T, int pos0,
+                                                   int conv_dim, int nk, int nv, int nch) {
+    constexpr int VS = 32;
+    __shared__ __align__(16) _Float16 st[VS][136], dt[VS][72];
+    const int hv = blockIdx.x, vs = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, c = lane & 15, h = lane >> 4;
+    const int key_dim = nk * 128;
+    const int jt = wave & 3, nt = wave >> 2;
+    float *Sg = S + size_t(hv) * 128 * 128 + vs * VS;
+    v8f sc[2];
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        f16x8 o;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = Sg[size_t(16 * wave + 8 * h + i) * 128 + 16 * t + c];
+            sc[t][i] = v;
+            o[i] = (_Float16)v;
+        }
+        *reinterpret_cast<uint4 *>(&st[16 * t + c][16 * wave + 8 * h]) = __builtin_bit_cast(uint4, o);
+    }
+    for (int ci = 0; ci < nch; ++ci) {
+        const int c0 = (pos0 / CK) * CK + ci * CK;
+        const int lo = max(c0, pos0) - pos0, hi = min(c0 + CK, pos0 + T) - pos0;
+        const int off = max(c0, pos0) - c0, nvld = hi - lo;
+        const size_t ch = size_t(ci) * nv + hv;
+        const _Float16 *wr = w16 + ch * (CK * 128) + (16 * jt + c) * 128 + 8 * h;
+        const _Float16 *qr = q16 + ch * (CK * 128) + (16 * jt + c) * 128 + 8 * h;
+        const _Float16 *gr = gam + ch * (CK * CK) + (16 * jt + c) * CK + 8 * h;
+        const _Float16 *kr = kt16 + ch * (128 * CK) + (16 * wave + c) * CK + 8 * h;
+        uint4 wf[8], qf[8], gf[4], kf[4];
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) wf[ks] = *reinterpret_cast<const uint4 *>(wr + 16 * ks);
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) qf[ks] = *reinterpret_cast<const uint4 *>(qr + 16 * ks);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) gf[ks] = *reinterpret_cast<const uint4 *>(gr + 16 * ks);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) kf[ks] = *reinterpret_cast<const uint4 *>(kr + 16 * ks);
+        const float *up = ut + ch * (128 * CK) + size_t(vs * VS + 16 * nt + c) * CK + 16 * jt + 8 * h;
+        const float4 u0 = *reinterpret_cast<const float4 *>(up), u1 = *reinterpret_cast<const float4 *>(up + 4);
+        __syncthreads();  // previous chunk's (c) finished with st / dt
+        // (a) delta = U - W S0
+        v8f acc = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) acc = wmma_h(wf[ks], *reinterpret_cast<const uint4 *>(&st[16 * nt + c][16 * ks + 8 * h]), acc);
+        {
+            f16x8 o = {(_Float16)(u0.x - acc[0]), (_Float16)(u0.y - acc[1]), (_Float16)(u0.z - acc[2]), (_Float16)(u0.w - acc[3]),
+                       (_Float16)(u1.x - acc[4]), (_Float16)(u1.y - acc[5]), (_Float16)(u1.z - acc[6]), (_Float16)(u1.w - acc[7])};
+            *reinterpret_cast<uint4 *>(&dt[16 * nt + c][16 * jt + 8 * h]) = __builtin_bit_cast(uint4, o);
+        }
+        __syncthreads();
+        // (b) o = Q' S0 + Gam delta
+        v8f ao = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) ao = wmma_h(qf[ks], *reinterpret_cast<const uint4 *>(&st[16 * nt + c][16 * ks + 8 * h]), ao);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+            if (ks <= jt) ao = wmma_h(gf[ks], *reinterpret_cast<const uint4 *>(&dt[16 * nt + c][16 * ks + 8 * h]), ao);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = 16 * jt + 8 * h + i;
+            if (r >= off && r < off + nvld)
+                conv[long(lo + r - off) * conv_dim + 2 * key_dim + hv * 128 + vs * VS + 16 * nt + c] = ao[i];
+        }
+        __syncthreads();  // all waves done reading st
+        // (c) S = e^gc_63 S0 + K'^T delta
+        const float dec = __expf(gcs[ch * CK + CK - 1]);
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            v8f a2 = sc[t] * dec;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) a2 = wmma_h(kf[ks], *reinterpret_cast<const uint4 *>(&dt[16 * t + c][16 * ks + 8 * h]), a2);
+            sc[t] = a2;
+            f16x8 o;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[i] = (_Float16)a2[i];
+            *reinterpret_cast<uint4 *>(&st[16 * t + c][16 * wave + 8 * h]) = __builtin_bit_cast(uint4, o);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 2; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) Sg[size_t(16 * wave + 8 * h + i) * 128 + 16 * t + c] = sc[t][i];
+}
 // grid (T, nv), block 128: out = bf16(o * rsqrt(mean(o^2)+eps) * w * silu(z))
 __global__ __launch_bounds__(128) void dnorm_kernel(const float *conv, const float *qkvz, long W, const uint16_t *dn_norm,
                                                     uint16_t *out, int conv_dim, int value_dim, int nk, float eps) {
@@ -1561,21 +1926,66 @@ __global__ __launch_bounds__(128) void dnorm_kernel(const float *conv, const flo
 }
 }  // namespace
 
-static int g_dseq_nq = std::getenv("QWEN_DSEQ_NQ") ? std::atoi(std::getenv("QWEN_DSEQ_NQ")) : 2;  // 1: the original shuffle kernel
+static int g_dseq_nq = std::getenv("QWEN_DSEQ_NQ") ? std::atoi(std::getenv("QWEN_DSEQ_NQ")) : 99;  // 99: chunked WY scan (default); 2 / 12 / 4 / 8: sequential scan with NQ threads per column; 1: the original shuffle kernel
 void q_dseq_nq(int nq) { g_dseq_nq = nq; }
+namespace {
+struct DchScratch {
+    char *base = nullptr;
+    size_t cap = 0;  // chunk-heads
+};
+// per chunk-head bytes: W 16 KB f16, U^T 32 KB f32, Q' 16 KB f16, Gam 8 KB f16, K'^T 16 KB f16, gc 256 B
+constexpr size_t DCH_BYTES = 16384 + 32768 + 16384 + 8192 + 16384 + 256;
+DchScratch &dch_scratch(size_t nch_heads, hipStream_t st) {  // per (device, stream): scans of different streams may overlap
+    static std::mutex mu;
+    static std::map<std::pair<int, hipStream_t>, DchScratch> m;
+    int dev = 0;
+    HIP_CHECK(hipGetDevice(&dev));
+    std::lock_guard<std::mutex> lk(mu);
+    DchScratch &d = m[{dev, st}];
+    if (d.cap < nch_heads) {
+        if (d.base) {
+            HIP_CHECK(hipStreamSynchronize(st));
+            HIP_CHECK(hipFree(d.base));
+        }
+        HIP_CHECK(hipMalloc(&d.base, nch_heads * DCH_BYTES));
+        d.cap = nch_heads;
+    }
+    return d;
+}
+}  // namespace
 void q_delta_chunk2(float *qkvz, const uint16_t *conv_w, const uint16_t *dn_norm, const float *a_dt, float *ring,
                     float *S, uint16_t *out, float *conv, int T, int pos0, int conv_dim, int value_dim, int nk, int nv,
                     int K, float eps, hipStream_t st) {
     const long W = long(conv_dim) + value_dim + 2 * nv;
     const long n = long(T) * conv_dim;
-    dconv_kernel<<<unsigned((n + 255) / 256), 256, 0, st>>>(qkvz, W, conv_w, ring, T, pos0, conv_dim, K, conv);
+    static const bool bf = std::getenv("QWEN_DSTATE_BF16") != nullptr;
+    const int nq = g_dseq_nq;
+    const bool chunked = nq == 99 && !bf;
+    static const bool dconv_old = std::getenv("QWEN_DCONV_OLD") != nullptr;
+    if (K == 4 && conv_dim % 256 == 0 && !dconv_old)
+        dconv4_kernel<16><<<dim3(unsigned(conv_dim / 256), unsigned((T + 15) / 16)), 256, 0, st>>>(qkvz, W, conv_w, ring, T, pos0, conv_dim, conv);
+    else
+        dconv_kernel<<<unsigned((n + 255) / 256), 256, 0, st>>>(qkvz, W, conv_w, ring, T, pos0, conv_dim, K, conv);
     HIP_CHECK(hipGetLastError());
     dring_kernel<<<unsigned((conv_dim + 255) / 256), 256, 0, st>>>(qkvz, W, ring, T, pos0, conv_dim, K);
     HIP_CHECK(hipGetLastError());
-    dprep_kernel<<<unsigned(T), unsigned(32 * nk), 0, st>>>(conv, qkvz, W, conv_dim, value_dim, nk, nv, a_dt);
+    (chunked ? dprep_kernel<true> : dprep_kernel<false>)<<<unsigned(T), unsigned(32 * nk), 0, st>>>(conv, qkvz, W, conv_dim, value_dim, nk, nv, a_dt);
     HIP_CHECK(hipGetLastError());
-    static const bool bf = std::getenv("QWEN_DSTATE_BF16") != nullptr;
-    const int nq = g_dseq_nq;
+    if (chunked) {
+        const int nch = (pos0 + T - 1) / CK - pos0 / CK + 1;
+        DchScratch &sc = dch_scratch(size_t(nch) * nv, st);
+        const size_t nh = size_t(nch) * nv;
+        _Float16 *w16 = reinterpret_cast<_Float16 *>(sc.base);
+        float *ut = reinterpret_cast<float *>(sc.base + nh * 16384);
+        _Float16 *q16 = reinterpret_cast<_Float16 *>(sc.base + nh * (16384 + 32768));
+        _Float16 *gam = reinterpret_cast<_Float16 *>(sc.base + nh * (16384 + 32768 + 16384));
+        _Float16 *kt16 = reinterpret_cast<_Float16 *>(sc.base + nh * (16384 + 32768 + 16384 + 8192));
+        float *gcs = reinterpret_cast<float *>(sc.base + nh * (16384 + 32768 + 16384 + 8192 + 16384));
+        dchA_kernel<<<dim3(unsigned(nch), unsigned(nv)), 256, 0, st>>>(conv, qkvz, W, T, pos0, conv_dim, value_dim, nk, nv, w16, ut, q16, gam, kt16, gcs);
+        HIP_CHECK(hipGetLastError());
+        dchB_kernel<<<dim3(unsigned(nv), 4), 256, 0, st>>>(conv, w16, ut, q16, gam, kt16, gcs, S, T, pos0, conv_dim, nk, nv, nch);
+        HIP_CHECK(hipGetLastError());
+    } else
     if (nq == 2 && !bf) dseqq_kernel<2, 32><<<dim3(unsigned(nv), 4), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
     else if (nq == 12 && !bf) dseqq_kernel<2, 16><<<dim3(unsigned(nv), 4), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
     else if (nq == 4 && !bf) dseqq_kernel<4, 16><<<dim3(unsigned(nv), 8), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);

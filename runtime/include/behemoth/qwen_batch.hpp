@@ -37,6 +37,9 @@ void q_w8a8_big_bf16(const uint8_t *w, const float *ws, int m, int n, const uint
                      uint16_t *yb, int ldy, hipStream_t st);  // q_w8a8_big with bf16(acc) output
 void q_ar_seq_add(unsigned *seq, unsigned k, hipStream_t st);  // *seq += k (device exchange counter)
 void q_f32_to_bf16(const float *x, uint16_t *y, long n, hipStream_t st);  // y = bf16(x), x not modified
+// state += own + peer (as q_ar_add_bf16) fused with the next zero-centred rmsnorm + fp8 quantisation (as q_norm_quant); n <= 8192
+void q_ar_add_norm_quant(uint16_t *state, const uint16_t *own, const uint16_t *peer, int rank, int rows, int n, const uint16_t *w,
+                         float eps, uint16_t *h, uint8_t *q, float *s, hipStream_t st);
 void q_ar_add_bf16(uint16_t *state, const uint16_t *own, const uint16_t *peer, long n, int rank, hipStream_t st);
 void q_w8a8_big(const uint8_t *w, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int rows,
                 float *y, int ldy, hipStream_t st);

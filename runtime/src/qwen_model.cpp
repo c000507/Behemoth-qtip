@@ -580,7 +580,9 @@ struct QwenStage {
     std::vector<hipEvent_t> ev_a, ev_d;   // projections done -> scan, scan done -> out-projection (per part)
     int split_parts(int rows) const;
     void ar_round_start(ArRnd &r, int r0, int nr);
-    void ar_round_finish(ArRnd &r);
+    // fuse_ln: zero-centred norm weight of the NEXT op (fp8 / fp4 fused linears): the add and norm + quant run as one kernel
+    // (returns true: h_norm / xq8 / xqs hold the part's normalised + quantised rows)
+    bool ar_round_finish(ArRnd &r, const uint16_t *fuse_ln = nullptr);
     void forward_layers_split(int rows, const std::vector<Seg> &sv, int parts);
     // gu[rows][F] = silu(gate) * up of the (already norm'ed) hidden rows: one fused W8A8 GEMM with the epilogue
     // (default; QWEN_GU_FUSED=0: GEMM + q_gateup, identical bits)
@@ -1722,14 +1724,22 @@ void QwenStage::ar_round_start(ArRnd &r, int r0, int nr) {
     r.pend = true;
 }
 
-void QwenStage::ar_round_finish(ArRnd &r) {
-    if (!r.pend) return;
+bool QwenStage::ar_round_finish(ArRnd &r, const uint16_t *fuse_ln) {
+    if (!r.pend) return false;
     const int H = cfg.hidden;
     HIP_CHECK(hipStreamWaitEvent(stream, r.done, 0));
     const long off = long(r.r0) * H;
+    r.pend = false;
+    static const bool fused_on = !env_zero("QWEN_ADDNORM_FUSED");
+    if (fuse_ln && fused_on && H <= 8192) {
+        q_ar_add_norm_quant(state.data() + off, reinterpret_cast<const uint16_t *>(zsend[0].data()) + off,
+                            reinterpret_cast<const uint16_t *>(zrecv.data()) + off, tp_rank, r.nr, H, fuse_ln, cfg.eps, h_norm.data(),
+                            xq8.data(), xqs.data(), stream);
+        return true;
+    }
     q_ar_add_bf16(state.data() + off, reinterpret_cast<const uint16_t *>(zsend[0].data()) + off,
                   reinterpret_cast<const uint16_t *>(zrecv.data()) + off, long(r.nr) * H, tp_rank, stream);
-    r.pend = false;
+    return false;
 }
 
 void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int parts) {
@@ -1741,8 +1751,22 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
     };
     std::vector<Part> pt;
     const int per = ((rows + parts - 1) / parts + 127) / 128 * 128;  // GEMM row tile
-    for (int r0 = 0; r0 < rows; r0 += per) {
-        Part p{r0, std::min(per, rows - r0), {}};
+    // part boundaries (multiples of the GEMM row tile) are moved up to the next multiple of 64 ABSOLUTE positions inside a segment:
+    // the chunked DeltaNet scan is bit-exact across a split only on its 64-position chunk grid (packed == alone, parts 1 / 2 / 4)
+    std::vector<int> bnd{0};
+    for (int r = per; r < rows; r += per) {
+        int rb = r;
+        for (const Seg &sg : sv)
+            if (r > sg.row0 && r < sg.row0 + sg.n) {
+                const int apos = sg.pos0 + (r - sg.row0);
+                rb = std::min(r + (64 - apos % 64) % 64, sg.row0 + sg.n);
+            }
+        if (rb > bnd.back() && rb < rows) bnd.push_back(rb);
+    }
+    bnd.push_back(rows);
+    for (size_t bi = 0; bi + 1 < bnd.size(); ++bi) {
+        const int r0 = bnd[bi];
+        Part p{r0, bnd[bi + 1] - r0, {}};
         for (const Seg &sg : sv) {
             const int lo = std::max(sg.row0, p.r0), hi = std::min(sg.row0 + sg.n, p.r0 + p.nr);
             if (hi > lo) p.sg.push_back({sg.slot, sg.pos0 + (lo - sg.row0), lo - p.r0, hi - lo});
@@ -1791,12 +1815,13 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
                            c.eps, strm);
     };
     auto delta_out = [&](LayerW &w, const Part &pp) { part_linear(w.l_out, o_in.data() + size_t(pp.r0) * V, V, pp); };
-    auto stage1 = [&](LayerW &w, const Part &pp) {
+    auto stage1 = [&](LayerW &w, const Part &pp, bool pre) {  // pre: the norm (+ quantisation) ran in the all-reduce add
         const int nr = pp.nr;
         uint16_t *st = state.data() + size_t(pp.r0) * H;
         const Linear &Lin = w.full ? w.f_qkv : w.f_qkvz;
         const bool nq = nq_ok(Lin);  // norm + fp8 quantisation in one pass (fp8 / fp4 weights)
-        if (nq) q_norm_quant(st, nr, H, w.ln_in.data(), c.eps, h_norm.data(), xq8.data(), xqs.data(), stream);
+        if (pre) {}
+        else if (nq) q_norm_quant(st, nr, H, w.ln_in.data(), c.eps, h_norm.data(), xq8.data(), xqs.data(), stream);
         else q_zc_norm_to(h_norm.data(), st, nr, H, w.ln_in.data(), c.eps, stream);
         if (w.full) {
             if (nq) big_q(Lin, nr, z.data(), Lin.m);
@@ -1828,11 +1853,12 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
         else q_zc_norm_to(h_norm.data(), st, pp.nr, H, w.ln_in.data(), c.eps, stream);
         return nq;
     };
-    auto stage2 = [&](LayerW &w, const Part &pp) {
+    auto stage2 = [&](LayerW &w, const Part &pp, bool pre) {
         const int nr = pp.nr;
         uint16_t *st = state.data() + size_t(pp.r0) * H;
         const bool nq = nq_ok(w.f_gu);
-        if (nq) q_norm_quant(st, nr, H, w.ln_post.data(), c.eps, h_norm.data(), xq8.data(), xqs.data(), stream);
+        if (pre) {}
+        else if (nq) q_norm_quant(st, nr, H, w.ln_post.data(), c.eps, h_norm.data(), xq8.data(), xqs.data(), stream);
         else q_zc_norm_to(h_norm.data(), st, nr, H, w.ln_post.data(), c.eps, stream);
         gate_up(w, nr, h_norm.data(), nq);
         part_linear(w.ldown, gu.data(), F, pp);
@@ -1874,13 +1900,13 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
             }
         } else
         for (int h = 0; h < np; ++h) {
-            ar_round_finish(arr[size_t(h)]);  // previous layer's MLP all-reduce of this part
-            stage1(w, pt[size_t(h)]);
+            const bool pre = ar_round_finish(arr[size_t(h)], nq_ok(w.full ? w.f_qkv : w.f_qkvz) ? w.ln_in.data() : nullptr);  // previous layer's MLP all-reduce of this part
+            stage1(w, pt[size_t(h)], pre);
             ar_round_start(arr[size_t(h)], pt[size_t(h)].r0, pt[size_t(h)].nr);
         }
         for (int h = 0; h < np; ++h) {
-            ar_round_finish(arr[size_t(h)]);
-            stage2(w, pt[size_t(h)]);
+            const bool pre = ar_round_finish(arr[size_t(h)], nq_ok(w.f_gu) ? w.ln_post.data() : nullptr);
+            stage2(w, pt[size_t(h)], pre);
             ar_round_start(arr[size_t(h)], pt[size_t(h)].r0, pt[size_t(h)].nr);
         }
     }
