@@ -1362,6 +1362,10 @@ void QwenStage::load_fp4(Linear &L, const QwenCheckpoint &ck, const std::string 
 
 // y[rows][out] = x[rows][ldx] . L^T (fp32 out, contiguous rows; trellis slice-summed or dense bf16
 // GEMM).
+static bool getenv_q4_hipblaslt() {  // QWEN4_HIPBLASLT_PREFILL=1: the old (row-count dependent) hipBLASLt prefill projections, for benchmarking only
+    static const bool on = std::getenv("QWEN4_HIPBLASLT_PREFILL") != nullptr;
+    return on;
+}
 void QwenStage::run_linear(const Linear &L, const uint16_t *x, int ldx, int rows, float *y, int ldy_override) {
     const int ldy = ldy_override ? ldy_override : L.m;
     static const bool legacy = std::getenv("QWEN_FP8_LEGACY") != nullptr;
@@ -1398,7 +1402,7 @@ void QwenStage::run_linear(const Linear &L, const uint16_t *x, int ldx, int rows
             dense.gemm(L.m, L.n, reinterpret_cast<const BFloat16 *>(x), ldx, rows, y, ldy,
                        reinterpret_cast<const BFloat16 *>(wtmp.data()), stream);
         }
-    } else if (L.bf16 && cfg.q4 && L.m % 16 == 0 && L.n % 128 == 0 && ldx % 8 == 0) {
+    } else if (L.bf16 && cfg.q4 && L.m % 16 == 0 && L.n % 128 == 0 && ldx % 8 == 0 && !getenv_q4_hipblaslt()) {
         // Qwen4: row-invariant bf16 projections for every row count (hipBLASLt / the GEMV give results that depend on the row's position and the pass's
         // row count; the same kernel as decode makes batched == alone and prefill row == decode row). 64-row blocks, weights re-read per block.
         for (int r0 = 0; r0 < rows; r0 += 64)
