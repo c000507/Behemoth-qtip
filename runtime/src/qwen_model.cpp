@@ -254,6 +254,8 @@ struct QwenStage {
         DeviceBuffer<float> ksc, vsc;
         // ---- Qwen4 (cfg.q4): hyper-connections (attn / mlp), router (+ shared gate row), packed FP8 experts (TP shard), indexer
         DeviceBuffer<uint16_t> hca_g, hca_d, hca_u, hca_i, hcm_g, hcm_d, hcm_u, hcm_i;
+        DeviceBuffer<uint8_t> hca_d8, hca_u8, hcm_d8, hcm_u8;  // QWEN4_HC_FP8: fp8 copies (128x128 block scales below)
+        DeviceBuffer<float> hca_ds, hca_us, hcm_ds, hcm_us;
         DeviceBuffer<uint16_t> q4_router;                       // [272][2048]: router rows, shared_expert_gate row, zero pad
         DeviceBuffer<uint8_t> q4_ex;                            // one blob: w13 | s13 | w2 | s2 (ExpertPack layout)
         DeviceBuffer<uint8_t> q4_sh_w;                          // shared expert fp8: wgu [2Il][2048] | wd [2048][Il]
@@ -634,6 +636,8 @@ struct QwenStage {
     bool ple_on = false;
     void q4_ple_reset(int slot);
     DeviceBuffer<uint16_t> q4_fg, q4_fd, q4_fu;                 // final mixer weights
+    DeviceBuffer<uint8_t> q4_fd8, q4_fu8;                       // fp8 copies (QWEN4_HC_FP8)
+    DeviceBuffer<float> q4_fds, q4_fus;
     // multi-sequence prefill: rows [row0, row0 + n) belong to (slot, positions pos0..). Empty: one
     // segment (slot, pos0) of all rows. Linears / all-reduce run over all rows at once.
     struct Seg {
@@ -3480,6 +3484,14 @@ struct QwenModel::Impl {
         reset();
         double nll = 0;
         long count = 0;
+        struct FileCloser {
+            FILE *f = nullptr;
+            ~FileCloser() {
+                if (f) std::fclose(f);
+            }
+        } dump_closer;
+        if (const char *dp = std::getenv("QWEN_DUMP_TOP")) dump_closer.f = std::fopen(dp, "wb");
+        FILE *dump_top = dump_closer.f;
         // chunk [i, i+rows): logits of row r (position i+r) predict token at i+r+1
         for (size_t i = 0; i + 1 < n; i += size_t(chunk)) {
             int rows = int(std::min<size_t>(size_t(chunk), n - i));
@@ -3498,6 +3510,18 @@ struct QwenModel::Impl {
                     lse = std::log(lse) + mx;
                     nll += lse - row[size_t(tokens[predict_at])];
                     count++;
+                    if (dump_top) {  // QWEN_DUMP_TOP=file: per position lse (f32), target logit (f32), top-64 (id i32, logit f32), for KLD / top-1 comparisons of builds
+                        std::vector<int> idx(size_t(cfg.vocab));
+                        for (long v = 0; v < cfg.vocab; ++v) idx[size_t(v)] = int(v);
+                        std::partial_sort(idx.begin(), idx.begin() + 64, idx.end(), [&](int a, int b) { return row[size_t(a)] > row[size_t(b)]; });
+                        const float l32 = float(lse), tl = row[size_t(tokens[predict_at])];
+                        std::fwrite(&l32, 4, 1, dump_top);
+                        std::fwrite(&tl, 4, 1, dump_top);
+                        for (int k = 0; k < 64; ++k) {
+                            std::fwrite(&idx[size_t(k)], 4, 1, dump_top);
+                            std::fwrite(&row[size_t(idx[size_t(k)])], 4, 1, dump_top);
+                        }
+                    }
                 }
             }
         }

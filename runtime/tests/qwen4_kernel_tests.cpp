@@ -523,8 +523,22 @@ static void test_hc(int T, bool final_mixer, std::mt19937 &rng) {
     hc.down = dd.data();
     hc.up = du.data();
     hc.inject = final_mixer ? nullptr : di.data();
+    const bool hc8 = std::getenv("QWEN4_HC_FP8") != nullptr && T <= 64;
+    DeviceBuffer<uint8_t> dd8{size_t(256) * 8192}, du8{size_t(8192) * 256};
+    DeviceBuffer<float> dds{size_t(2) * 64}, dus{size_t(64) * 2};
+    DeviceBuffer<uint8_t> hx8{size_t(T) * 2048};
+    DeviceBuffer<float> hxs{size_t(T) * 16};
+    if (hc8) {  // fp8 weights (load-time 128x128 quantisation of the bf16 ones) + quantising mix
+        q_quant_weight_bf16(dd.data(), 256, 8192, dd8.data(), dds.data(), nullptr);
+        q_quant_weight_bf16(du.data(), 8192, 256, du8.data(), dus.data(), nullptr);
+        hc.down8 = dd8.data();
+        hc.down_s = dds.data();
+        hc.up8 = du8.data();
+        hc.up_s = dus.data();
+    }
     q4_hc_norm(dr.data(), dg.data(), T, dxn.data(), nullptr);
-    q4_hc_read(hc, dxn.data(), T, ws.data(), dmixed.data(), dinj.data(), nullptr);
+    if (hc8) q4_hc_read(hc, dxn.data(), T, ws.data(), dmixed.data(), dinj.data(), nullptr, hx8.data(), hxs.data());
+    else q4_hc_read(hc, dxn.data(), T, ws.data(), dmixed.data(), dinj.data(), nullptr);
     HIP_CHECK(hipDeviceSynchronize());
     if (T <= 64) {  // fused activation quantisation of the mixed rows (128-feature blocks): same bytes as q_act_quant of the bf16 mixed rows
         DeviceBuffer<uint16_t> m2{size_t(T) * 2048};
@@ -579,8 +593,9 @@ static void test_hc(int T, bool final_mixer, std::mt19937 &rng) {
             }
     }
     CHECK(exn.rel_max() < 4.1e-3, "hc norm T %d err %.3g", T, exn.rel_max());  // <= 1 bf16 ulp
-    CHECK(emix.rel_max() < 1.2e-2, "hc mixed T %d err %.3g (rms %.3g)", T, emix.rel_max(), emix.rel_rms());
-    CHECK(final_mixer || einj.maxabs < 2e-3, "hc inj T %d err %.3g", T, einj.maxabs);
+    CHECK(emix.rel_max() < (hc8 ? 0.15 : 1.2e-2), "hc mixed T %d err %.3g (rms %.3g)", T, emix.rel_max(), emix.rel_rms());
+    CHECK(final_mixer || einj.maxabs < (hc8 ? 5e-2 : 2e-3), "hc inj T %d err %.3g", T, einj.maxabs);
+    if (hc8) std::printf("  (fp8 hyper-connection weights: mixed err max %.3g rms %.3g, inj err %.3g)\n", emix.rel_max(), emix.rel_rms(), einj.maxabs);
     // write: r' = bf16(r + y * inj) (y = own + peer), xn' = norm(r'; gain2)
     std::vector<uint16_t> own(size_t(T) * 2048), peer(size_t(T) * 2048);
     for (auto &v : own) v = f2bf(nd(rng));
@@ -875,12 +890,23 @@ static void test_ar(int T, std::mt19937 &rng) {
                 } else {
                     HIP_CHECK(hipMemcpy(me.y, yh[k][q].data(), size_t(T) * 9 * H * 2, hipMemcpyHostToDevice));
                     HIP_CHECK(hipMemcpy(me.wgt, wgt[k][q].data(), size_t(T) * 9 * 4, hipMemcpyHostToDevice));
-                    q4_moe_combine(me.y, me.wgt, 9, T, me.own, me.st, &mir);
+                    if (T > 32 || q % 4 == 1) q4_moe_combine(me.y, me.wgt, 9, T, me.own, me.st, &mir);
                 }
-                q4_hc_write_ar(me.r, me.own, pe.host, slot_bytes, pe.flags, me.flags, me.seq, me.ctr + 0, NSLOT, k, me.inj, me.gain, T, me.xn, me.st);
+                const bool rawr = q % 2 == 1 && T <= 32 && q % 4 != 1;  // rounds 3, 7, ..: the combine runs inside the exchange kernel
+                Q4MoeRaw raw{me.y, me.wgt, 9};
+                q4_hc_write_ar(me.r, me.own, pe.host, slot_bytes, pe.flags, me.flags, me.seq, me.ctr + 0, NSLOT, k, me.inj, me.gain, T, me.xn, me.st,
+                               rawr ? &raw : nullptr, rawr ? &mir : nullptr, me.ctr + 1);
                 HIP_CHECK(hipStreamSynchronize(me.st));
                 std::vector<uint16_t> o(size_t(T) * H), rr(size_t(T) * W);
-                HIP_CHECK(hipMemcpy(o.data(), me.own, o.size() * 2, hipMemcpyDeviceToHost));
+                if (rawr) {  // the kernel does not write `own`: same fp32 fma chain on the CPU
+                    for (int t = 0; t < T; ++t)
+                        for (int d = 0; d < H; ++d) {
+                            float acc = 0.f;
+                            for (int kk = 0; kk < 9; ++kk) acc = std::fmaf(wgt[k][q][size_t(t) * 9 + kk], bf2f(yh[k][q][(size_t(t) * 9 + kk) * H + d]), acc);
+                            o[size_t(t) * H + d] = f2bf(acc);
+                        }
+                } else
+                    HIP_CHECK(hipMemcpy(o.data(), me.own, o.size() * 2, hipMemcpyDeviceToHost));
                 HIP_CHECK(hipMemcpy(rr.data(), me.r, rr.size() * 2, hipMemcpyDeviceToHost));
                 own_log[k].push_back(std::move(o));
                 r_log[k].push_back(std::move(rr));
