@@ -383,7 +383,13 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
 
 // ---- speculative decoding (MTP head) and batched decode
 // both ranks: add own + peer partials into the residual `r` (device-flag exchange), next norm
-void QwenStage::q4_ar_write(uint16_t *r, const float *inj, const uint16_t *gain_next, int rows) {
+void QwenStage::q4_ar_write(uint16_t *r, const float *inj, const uint16_t *gain_next, int rows, bool fused) {
+    if (fused) {  // the producers of q4_own mirrored it into ar_host (Q4ArMirror)
+        q4_hc_write_ar(r, q4_own.data(), tp_peer->ar_host, ar_slot_bytes, tp_peer->ar_flags, ar_flags, ar_ctr.data(), ar_ctr.data() + 2, AR_SLOTS, tp_rank, inj,
+                       gain_next, rows, q4_xn.data(), stream);
+        ++ar_hseq;
+        return;
+    }
     if (tp_size > 1) q4_ar(q4_own.data(), q4_peer.data(), rows);
     q4_hc_write(r, q4_own.data(), tp_size > 1 ? q4_peer.data() : nullptr, tp_rank, inj, gain_next, rows, q4_xn.data(), stream);
 }
@@ -540,8 +546,12 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, false, stream);
         else q_bf16_gemv_any(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, stream);
     };
+    // TP2: the producers of a rank's partial mirror it into the exchange host slot, q4_hc_write_ar publishes / waits / reads the peer's
+    const Q4ArMirror mir{ar_host, ar_slot_bytes, ar_ctr.data(), AR_SLOTS};
+    static const bool ar_fused = std::getenv("QWEN4_AR_FUSED") != nullptr;  // item 2: exchange inside q4_hc_write_ar (default off until validated)
+    const Q4ArMirror *pmir = tp_size > 1 && ar_fused ? &mir : nullptr;
     auto gemv_bf = [&](const Linear &Lw, const uint16_t *x, int ldx, uint16_t *y, int ldy) {
-        if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream);
+        if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream, nullptr, 0, nullptr, 0, pmir);
         else throw std::runtime_error("qwen4 decode: B > 64");
     };
     q_embed_gather(embed.data(), meta, state.data(), B, H, stream);
@@ -600,11 +610,11 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
                            B / TT, TT, Wq, V, c.lin_nk, nv, c.conv_k, c.eps, stream);
             gemv_bf(w.l_out, o_in.data(), V, q4_own.data(), w.l_out.m);
         }
-        q4_ar_write(q4_r.data(), q4_inj.data(), w.hcm_g.data(), B);
+        q4_ar_write(q4_r.data(), q4_inj.data(), w.hcm_g.data(), B, pmir != nullptr);
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
         q4_hc_read(hcm, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
-        q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream);
-        q4_ar_write(q4_r.data(), q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain, B);
+        q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream, pmir);
+        q4_ar_write(q4_r.data(), q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain, B, pmir != nullptr);
     }
     if (has_mtp) q_rows_scatter(q4_r.data(), 4 * H, meta + 6 * bmax, hslot.data(), B, stream);  // h rows for the MTP head
     q4_hc_read(q4_hc_final, q4_xn.data(), B, q4_hc_ws.data(), state.data(), nullptr, stream);

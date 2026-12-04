@@ -778,6 +778,136 @@ static void test_gemm(int m, int m2, int n, int rows, bool bf, std::mt19937 &rng
     std::printf("gemm m %d + %d n %d rows %d out %s: max err / max|ref| %.2e\n", m, m2, n, rows, bf ? "bf16" : "f32", e.rel_max());
 }
 
+// ------------------------------------------------------------------------------------- fused exchange (2 GPUs)
+// producer (skinny GEMM or MoE combine, mirroring into the host slot) + q4_hc_write_ar on two devices, 24 rounds (slots wrap)
+struct ArRank {
+    int dev;
+    char *host = nullptr;
+    unsigned *flags = nullptr;
+    unsigned *seq = nullptr, *ctr = nullptr;
+    uint16_t *r = nullptr, *own = nullptr, *xn = nullptr, *w = nullptr, *x = nullptr, *y = nullptr, *gain = nullptr;
+    float *inj = nullptr, *wgt = nullptr;
+    hipStream_t st = nullptr;
+};
+static void test_ar(int T, std::mt19937 &rng) {
+    int ndev = 0;
+    HIP_CHECK(hipGetDeviceCount(&ndev));
+    if (ndev < 2) {
+        std::printf("ar: needs 2 GPUs, skipped\n");
+        return;
+    }
+    const int W = 8192, H = 2048, NSLOT = 4, ROUNDS = 24;
+    const long slot_bytes = long(64) * H * 4;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    ArRank rk[2];
+    std::vector<uint16_t> r0(size_t(T) * W), gain(W), wh[2], xh[2][ROUNDS], yh[2][ROUNDS];
+    std::vector<float> inj(size_t(T) * 4), wgt[2][ROUNDS];
+    for (auto &v : r0) v = f2bf(nd(rng));
+    for (auto &v : gain) v = f2bf(0.1f * nd(rng));
+    for (auto &v : inj) v = 0.5f + std::uniform_real_distribution<float>(0, 1)(rng);
+    for (int k = 0; k < 2; ++k) {
+        wh[k].resize(size_t(H) * H);
+        for (auto &v : wh[k]) v = f2bf(nd(rng) * 0.03f);
+        for (int q = 0; q < ROUNDS; ++q) {
+            xh[k][q].resize(size_t(T) * H);
+            for (auto &v : xh[k][q]) v = f2bf(nd(rng));
+            yh[k][q].resize(size_t(T) * 9 * H);
+            for (auto &v : yh[k][q]) v = f2bf(nd(rng));
+            wgt[k][q].resize(size_t(T) * 9);
+            for (auto &v : wgt[k][q]) v = std::uniform_real_distribution<float>(0.05f, 0.5f)(rng);
+        }
+    }
+    for (int k = 0; k < 2; ++k) {
+        rk[k].dev = k;
+        HIP_CHECK(hipSetDevice(1 - k));  // slots live on the READER's NUMA node: allocated while the peer is current
+        HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&rk[k].host), size_t(slot_bytes) * NSLOT, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));
+        HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&rk[k].flags), NSLOT * 16 * 4, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));
+        std::memset(rk[k].flags, 0, NSLOT * 16 * 4);
+        HIP_CHECK(hipSetDevice(k));
+        auto up = [&](void *&p, const void *src, size_t n) {
+            HIP_CHECK(hipMalloc(&p, n));
+            if (src) HIP_CHECK(hipMemcpy(p, src, n, hipMemcpyHostToDevice));
+            else HIP_CHECK(hipMemset(p, 0, n));
+        };
+        up(reinterpret_cast<void *&>(rk[k].seq), nullptr, 16);
+        up(reinterpret_cast<void *&>(rk[k].ctr), nullptr, 16);
+        up(reinterpret_cast<void *&>(rk[k].r), r0.data(), r0.size() * 2);
+        up(reinterpret_cast<void *&>(rk[k].own), nullptr, size_t(T) * H * 2);
+        up(reinterpret_cast<void *&>(rk[k].xn), nullptr, size_t(T) * W * 2);
+        up(reinterpret_cast<void *&>(rk[k].w), wh[k].data(), wh[k].size() * 2);
+        up(reinterpret_cast<void *&>(rk[k].x), nullptr, size_t(T) * H * 2);
+        up(reinterpret_cast<void *&>(rk[k].y), nullptr, size_t(T) * 9 * H * 2);
+        up(reinterpret_cast<void *&>(rk[k].gain), gain.data(), gain.size() * 2);
+        up(reinterpret_cast<void *&>(rk[k].inj), inj.data(), inj.size() * 4);
+        up(reinterpret_cast<void *&>(rk[k].wgt), nullptr, size_t(T) * 9 * 4);
+        HIP_CHECK(hipStreamCreate(&rk[k].st));
+    }
+    std::vector<std::vector<uint16_t>> own_log[2], r_log[2];
+    std::vector<std::thread> th;
+    for (int k = 0; k < 2; ++k)
+        th.emplace_back([&, k] {
+            HIP_CHECK(hipSetDevice(k));
+            ArRank &me = rk[k], &pe = rk[1 - k];
+            Q4ArMirror mir;
+            mir.hbase = me.host;  // allocated for the peer's reads (slot of THIS rank's partial)
+            mir.slot_bytes = slot_bytes;
+            mir.seq = me.seq;
+            mir.nslot = NSLOT;
+            for (int q = 0; q < ROUNDS; ++q) {
+                if (q % 2 == 0) {
+                    HIP_CHECK(hipMemcpy(me.x, xh[k][q].data(), size_t(T) * H * 2, hipMemcpyHostToDevice));
+                    q4_gemm_bf16(me.w, H, H, me.x, H, T, me.own, H, true, me.st, nullptr, 0, nullptr, 0, &mir);
+                } else {
+                    HIP_CHECK(hipMemcpy(me.y, yh[k][q].data(), size_t(T) * 9 * H * 2, hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(me.wgt, wgt[k][q].data(), size_t(T) * 9 * 4, hipMemcpyHostToDevice));
+                    q4_moe_combine(me.y, me.wgt, 9, T, me.own, me.st, &mir);
+                }
+                q4_hc_write_ar(me.r, me.own, pe.host, slot_bytes, pe.flags, me.flags, me.seq, me.ctr + 0, NSLOT, k, me.inj, me.gain, T, me.xn, me.st);
+                HIP_CHECK(hipStreamSynchronize(me.st));
+                std::vector<uint16_t> o(size_t(T) * H), rr(size_t(T) * W);
+                HIP_CHECK(hipMemcpy(o.data(), me.own, o.size() * 2, hipMemcpyDeviceToHost));
+                HIP_CHECK(hipMemcpy(rr.data(), me.r, rr.size() * 2, hipMemcpyDeviceToHost));
+                own_log[k].push_back(std::move(o));
+                r_log[k].push_back(std::move(rr));
+            }
+        });
+    for (auto &t : th) t.join();
+    // reference: r_q = bf16(r_{q-1} + (own0 + own1) * inj), identical on both ranks
+    std::vector<uint16_t> cur = r0;
+    size_t badr = 0, badx = 0, same = 0;
+    Err ex;
+    for (int q = 0; q < ROUNDS; ++q) {
+        for (int t = 0; t < T; ++t)
+            for (int s = 0; s < 4; ++s)
+                for (int d = 0; d < H; ++d) {
+                    const size_t i = size_t(t) * W + s * H + d;
+                    const double y = double(bf2f(own_log[0][size_t(q)][size_t(t) * H + d])) + double(bf2f(own_log[1][size_t(q)][size_t(t) * H + d]));
+                    const double exact = double(bf2f(cur[i])) + y * inj[size_t(t) * 4 + s];
+                    ex.add(bf2f(r_log[0][size_t(q)][i]), exact);
+                    badr += std::fabs(bf2f(r_log[0][size_t(q)][i]) - exact) > 0.0079 * std::fabs(exact) + 1e-30;
+                }
+        same += std::memcmp(r_log[0][size_t(q)].data(), r_log[1][size_t(q)].data(), r_log[0][size_t(q)].size() * 2) != 0;
+        cur = r_log[0][size_t(q)];
+    }
+    // the GEMM / combine outputs themselves (first round of each kind)
+    Err eo;
+    for (int t = 0; t < std::min(T, 8); ++t)
+        for (int d = 0; d < 64; ++d) {
+            double a = 0;
+            for (int k = 0; k < H; ++k) a += double(bf2f(wh[0][size_t(d) * H + k])) * double(bf2f(xh[0][0][size_t(t) * H + k]));
+            eo.add(bf2f(own_log[0][0][size_t(t) * H + d]), rbf(a));
+            double c = 0;
+            for (int k = 0; k < 9; ++k) c += double(wgt[0][1][size_t(t) * 9 + k]) * bf2f(yh[0][1][(size_t(t) * 9 + k) * H + d]);
+            eo.add(bf2f(own_log[0][1][size_t(t) * H + d]), rbf(c));
+        }
+    CHECK(badr == 0, "ar T %d: %zu residual elements off by more than 1 bf16 ulp", T, badr);
+    CHECK(same == 0, "ar T %d: the two ranks' residuals differ in %zu rounds", T, same);
+    CHECK(eo.rel_max() < 4.1e-3, "ar T %d: producer output err %.3g", T, eo.rel_max());
+    std::printf("ar T %d: %d rounds on 2 GPUs (GEMM / combine producers mirroring into the host slot + fused exchange): residual err %.2e, ranks identical, producer err %.2e\n", T,
+                ROUNDS, ex.rel_max(), eo.rel_max());
+    HIP_CHECK(hipSetDevice(0));
+}
+
 int main(int argc, char **argv) {
     init_tab();
     std::mt19937 rng(1234);
@@ -799,6 +929,11 @@ int main(int argc, char **argv) {
         test_gemm(4608, 0, 2048, 8, true, rng);
         test_gemm(2048, 0, 4096, 5, false, rng);
         test_gemm(8192, 0, 2048, 33, false, rng);
+    }
+    if (want("ar")) {
+        test_ar(1, rng);
+        test_ar(5, rng);
+        test_ar(64, rng);
     }
     if (want("hc")) {
         test_hc(1, false, rng);

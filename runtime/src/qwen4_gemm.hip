@@ -22,13 +22,25 @@ __device__ __forceinline__ v8f wmma_bf(u4v a, u4v b, v8f c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(__builtin_bit_cast(bf16x8, a), __builtin_bit_cast(bf16x8, b), c);
 }
 
+// 16-byte store / load at system scope (bypass the L2: coherent with the peer GPU through host memory, no fences needed)
+__device__ __forceinline__ void st_sys16(void *p, uint4 v) {
+    uint64_t *q = static_cast<uint64_t *>(p);
+    __hip_atomic_store(q, (uint64_t(v.y) << 32) | v.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(q + 1, (uint64_t(v.w) << 32) | v.z, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint4 ld_sys16(const void *p) {
+    const uint64_t *q = static_cast<const uint64_t *>(p);
+    const uint64_t a = __hip_atomic_load(q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM), b = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return make_uint4(uint32_t(a), uint32_t(a >> 32), uint32_t(b), uint32_t(b >> 32));
+}
+
 // grid (m1/16 + m2/16): block = 16 features, 8 waves split K in chunks of 128 (chunk c -> wave c % 8). A = weight rows (lane (c,h): row c,
 // the 64 contiguous columns [64h, 64h+64) of the chunk = 8 WMMA k-steps of 8 columns; the k permutation is the same for the token
 // operand), B = token rows from global (TT tiles of 16 tokens; the weight fragments are reused for all of them).
 template <int TT, bool BF>
 __global__ __launch_bounds__(256) void q4_skinny_kernel(const uint16_t *__restrict__ w1, int m1, const uint16_t *__restrict__ w2, int m2, int n,
                                                         const uint16_t *__restrict__ x, int ldx, int rows, void *__restrict__ y1, int ldy1,
-                                                        void *__restrict__ y2, int ldy2) {
+                                                        void *__restrict__ y2, int ldy2, Q4ArMirror mir) {
     __shared__ __align__(16) float red[8][TT][32][8];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
     int blk = int(blockIdx.x);
@@ -79,6 +91,9 @@ __global__ __launch_bounds__(256) void q4_skinny_kernel(const uint16_t *__restri
 #pragma unroll
                 for (int i = 0; i < 4; ++i) o[i] = uint32_t(f2bf(v[2 * i])) | (uint32_t(f2bf(v[2 * i + 1])) << 16);
                 *reinterpret_cast<uint4 *>(static_cast<uint16_t *>(y) + size_t(row) * ldy + f) = make_uint4(o[0], o[1], o[2], o[3]);
+                if (mir.hbase)  // all-reduce host slot of the round (same [row][ldy] layout)
+                    st_sys16(reinterpret_cast<uint16_t *>(mir.hbase + size_t(*mir.seq % unsigned(mir.nslot)) * mir.slot_bytes) + size_t(row) * ldy + f,
+                             make_uint4(o[0], o[1], o[2], o[3]));
             } else {
                 float4 *p = reinterpret_cast<float4 *>(static_cast<float *>(y) + size_t(row) * ldy + f);
                 p[0] = make_float4(v[0], v[1], v[2], v[3]);
@@ -90,10 +105,11 @@ __global__ __launch_bounds__(256) void q4_skinny_kernel(const uint16_t *__restri
 }  // namespace
 
 void q4_gemm_bf16(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
-                  const uint16_t *w2, int m2, void *y2, int ldy2) {
+                  const uint16_t *w2, int m2, void *y2, int ldy2, const Q4ArMirror *mirror) {
+    const Q4ArMirror mir = mirror ? *mirror : Q4ArMirror{};
     if (n % 128 || ldx % 8 || m % 16 || m2 % 16 || rows < 1 || rows > 64) throw std::runtime_error("q4_gemm_bf16: n % 128, m % 16, rows 1..64");
     const unsigned nb = unsigned(m / 16 + m2 / 16);
-#define L(TT, BF) q4_skinny_kernel<TT, BF><<<nb, 256, 0, st>>>(w, m, w2, m2, n, x, ldx, rows, y, ldy, y2, ldy2)
+#define L(TT, BF) q4_skinny_kernel<TT, BF><<<nb, 256, 0, st>>>(w, m, w2, m2, n, x, ldx, rows, y, ldy, y2, ldy2, mir)
     if (rows <= 16) out_bf16 ? L(1, true) : L(1, false);
     else if (rows <= 32) out_bf16 ? L(2, true) : L(2, false);
     else out_bf16 ? L(4, true) : L(4, false);

@@ -209,9 +209,9 @@ __global__ __launch_bounds__(512) void q4_plan_small_kernel(const int *__restric
     plan_block(sidx, P, E, tm, maxtiles, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
 }
 // router top-k fused with the plan (decode): 16 waves take the tokens, idx / wgt go to global memory for the combine
-__global__ __launch_bounds__(512) void q4_route_plan_kernel(const float *__restrict__ logits, int m, int E_router, int T, int slots, int ep_base, int ep_n,
-                                                            int E, int tm, int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts,
-                                                            int *offs, int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
+__device__ __forceinline__ void route_plan_body(const float *__restrict__ logits, int m, int E_router, int T, int slots, int ep_base, int ep_n, int E,
+                                                int tm, int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts, int *offs,
+                                                int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
     __shared__ int sidx[PSMALL];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int t = wave; t < T; t += 16) {
@@ -233,6 +233,56 @@ __global__ __launch_bounds__(512) void q4_route_plan_kernel(const float *__restr
     __syncthreads();
     plan_block(sidx, T * slots, E, tm, maxtiles, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
 }
+__global__ __launch_bounds__(512) void q4_route_plan_kernel(const float *__restrict__ logits, int m, int E_router, int T, int slots, int ep_base, int ep_n,
+                                                            int E, int tm, int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts,
+                                                            int *offs, int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
+    route_plan_body(logits, m, E_router, T, slots, ep_base, ep_n, E, tm, maxtiles, idx, wgt, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
+}
+// router GEMM (T <= 16 rows; one 16-feature tile per block, 16 waves split K by 128) + route / plan in the LAST block to finish: one launch
+// instead of two (decode). The self-resetting counter is a module global (one fused router per device stream at a time).
+__device__ unsigned g_router_ctr = 0;
+__global__ __launch_bounds__(512) void q4_router_fused_kernel(const uint16_t *__restrict__ w, const uint16_t *__restrict__ x, int ldx, int T, int m,
+                                                              float *__restrict__ logits, int E_router, int slots, int ep_base, int ep_n, int E, int tm,
+                                                              int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts, int *offs,
+                                                              int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
+    __shared__ float red[16][32][8];
+    __shared__ int is_last;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+    const int f0 = int(blockIdx.x) * 16;
+    const uint16_t *wr = w + size_t(f0 + c) * H + 8 * h + wave * 128;
+    const uint16_t *xr = x + size_t(min(c, T - 1)) * ldx + 8 * h + wave * 128;
+    u4v a[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) a[i] = *reinterpret_cast<const u4v *>(wr + 16 * i);
+    v8f acc = zero8();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc = wmma_bf(a[i], *reinterpret_cast<const u4v *>(xr + 16 * i), acc);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) red[wave][lane][i] = acc[i];
+    __syncthreads();
+    if (wave == 0 && c < T) {
+        float s[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float v = 0.f;
+#pragma unroll
+            for (int q = 0; q < 16; ++q) v += red[q][lane][i];
+            s[i] = bf2f(f2bf(v));
+        }
+        float4 *o = reinterpret_cast<float4 *>(logits + size_t(c) * m + f0 + 8 * h);
+        o[0] = make_float4(s[0], s[1], s[2], s[3]);
+        o[1] = make_float4(s[4], s[5], s[6], s[7]);
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) is_last = atomicAdd(&g_router_ctr, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+    if (threadIdx.x == 0) g_router_ctr = 0;
+    route_plan_body(logits, m, E_router, T, slots, ep_base, ep_n, E, tm, maxtiles, idx, wgt, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
+}
+
 // multi-block: pass 1 (counts must be zeroed): LDS histogram of a chunk of 512 pairs, added to counts
 __global__ __launch_bounds__(512) void q4_count_kernel(const int *__restrict__ idx, int P, int E, int *__restrict__ counts) {
     __shared__ int h[512];
@@ -587,9 +637,21 @@ __global__ __launch_bounds__(256) void q4_big_kernel(const uint8_t *__restrict__
 }
 #undef Q4_GLOAD
 
+// 16-byte store / load at system scope (bypass the L2: coherent with the peer GPU through host memory, no fences needed)
+__device__ __forceinline__ void st_sys16(void *p, uint4 v) {
+    uint64_t *q = static_cast<uint64_t *>(p);
+    __hip_atomic_store(q, (uint64_t(v.y) << 32) | v.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(q + 1, (uint64_t(v.w) << 32) | v.z, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint4 ld_sys16(const void *p) {
+    const uint64_t *q = static_cast<const uint64_t *>(p);
+    const uint64_t a = __hip_atomic_load(q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM), b = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return make_uint4(uint32_t(a), uint32_t(a >> 32), uint32_t(b), uint32_t(b >> 32));
+}
+
 // ------------------------------------------------------------------------------------------------------ combine
 __global__ __launch_bounds__(256) void q4_combine_kernel(const uint16_t *__restrict__ y, const float *__restrict__ wgt, int slots,
-                                                         uint16_t *__restrict__ out) {
+                                                         uint16_t *__restrict__ out, Q4ArMirror mir) {
     const int t = int(blockIdx.x), col = threadIdx.x * 8;
     float acc[8];
 #pragma unroll
@@ -609,6 +671,9 @@ __global__ __launch_bounds__(256) void q4_combine_kernel(const uint16_t *__restr
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i] = uint32_t(f2bf(acc[2 * i])) | (uint32_t(f2bf(acc[2 * i + 1])) << 16);
     *reinterpret_cast<uint4 *>(out + size_t(t) * H + col) = make_uint4(o[0], o[1], o[2], o[3]);
+    if (mir.hbase) {  // all-reduce host slot of the round
+        st_sys16(reinterpret_cast<uint16_t *>(mir.hbase + size_t(*mir.seq % unsigned(mir.nslot)) * mir.slot_bytes) + size_t(t) * H + col, make_uint4(o[0], o[1], o[2], o[3]));
+    }
 }
 
 inline size_t al(size_t b) { return (b + 255) & ~size_t(255); }
@@ -660,6 +725,13 @@ void q4_moe_plan(const int *idx, Q4MoePlan &p, hipStream_t st) {
         q4_scan_kernel<<<1, 512, 0, st>>>(p.E, p.tm, p.maxtiles, p.counts, p.offs, p.hist, p.tile_e, p.tile_s, p.tile_n, p.ntiles);
         q4_scatter_kernel<<<unsigned(p.nb), 512, 0, st>>>(idx, p.P, p.hist, p.perm);
     }
+    HIP_CHECK(hipGetLastError());
+}
+void q4_router_fused(const uint16_t *x, int ldx, const uint16_t *w, int m, float *logits, int E_router, int slots, int ep_base, int ep_n, int *idx,
+                     float *wgt, Q4MoePlan &p, hipStream_t st) {
+    if (p.T > 16 || p.P > PSMALL || m % 16) throw std::runtime_error("q4_router_fused: T <= 16");
+    q4_router_fused_kernel<<<unsigned(m / 16), 512, 0, st>>>(w, x, ldx, p.T, m, logits, E_router, slots, ep_base, ep_n, p.E, p.tm, p.maxtiles, idx, wgt,
+                                                             p.counts, p.offs, p.perm, p.tile_e, p.tile_s, p.tile_n, p.ntiles);
     HIP_CHECK(hipGetLastError());
 }
 void q4_route_plan(const float *logits, int m, int E_router, int slots, int ep_base, int ep_n, int *idx, float *wgt, Q4MoePlan &p, hipStream_t st) {
@@ -729,8 +801,8 @@ void q4_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, con
         r.wd, r.sd, H, r.Il, r.E, sh.wd, sh.sd, h8, hs, p.perm, 1, p.tile_e, p.tile_s, p.tile_n, p.ntiles, y, H);
     HIP_CHECK(hipGetLastError());
 }
-void q4_moe_combine(const uint16_t *y, const float *wgt, int slots, int T, uint16_t *out, hipStream_t st) {
-    q4_combine_kernel<<<unsigned(T), 256, 0, st>>>(y, wgt, slots, out);
+void q4_moe_combine(const uint16_t *y, const float *wgt, int slots, int T, uint16_t *out, hipStream_t st, const Q4ArMirror *mirror) {
+    q4_combine_kernel<<<unsigned(T), 256, 0, st>>>(y, wgt, slots, out, mirror ? *mirror : Q4ArMirror{});
     HIP_CHECK(hipGetLastError());
 }
 
@@ -765,7 +837,8 @@ MoeWs ws_layout(int T, int El, int Il, int m, bool shared) {
 }  // namespace
 size_t q4_moe_workspace_bytes(int T, int E_local, int Il, bool with_shared) { return ws_layout(T, E_local, Il, 272, with_shared).total; }
 
-void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st) {
+void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st,
+                    const Q4ArMirror *mirror) {
     static const int big_min = std::getenv("Q4_MOE_BIG_MIN") ? std::atoi(std::getenv("Q4_MOE_BIG_MIN")) : 1024;
     const int El = w.routed.E, Il = w.routed.Il, slots = w.with_shared ? 9 : 8, P = T * slots;
     const MoeWs L = ws_layout(T, El, Il, w.router_rows, w.with_shared);
@@ -782,9 +855,15 @@ void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *works
     uint8_t *h8 = reinterpret_cast<uint8_t *>(ws + L.h8);
     float *hs = reinterpret_cast<float *>(ws + L.hs);
 
+    static const bool fuse_router = std::getenv("QWEN4_MOE_FUSE") != nullptr;  // item 4: router GEMM + route + plan in one launch (T <= 16)
     q_act_quant(x, H, T, H, x8, xs, st);
-    q4_router_logits(x, H, T, w.router, w.router_rows, logits, st);
-    q4_route_plan(logits, w.router_rows, w.E_global, slots, w.ep_base, w.routed.E == w.E_global ? 0 : w.routed.E, idx, wgt, pl, st);
+    const int ep_n = w.routed.E == w.E_global ? 0 : w.routed.E;
+    if (fuse_router && T <= 16 && P <= 4096) {
+        q4_router_fused(x, H, w.router, w.router_rows, logits, w.E_global, slots, w.ep_base, ep_n, idx, wgt, pl, st);
+    } else {
+        q4_router_logits(x, H, T, w.router, w.router_rows, logits, st);
+        q4_route_plan(logits, w.router_rows, w.E_global, slots, w.ep_base, ep_n, idx, wgt, pl, st);
+    }
     if (big) {
         q4_gateup_big(w.routed, w.shared, x8, xs, pl, slots, h, st);
         q_act_quant(h, Il, P, Il, h8, hs, st);
@@ -798,6 +877,6 @@ void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *works
             q4_down_small(w.routed, w.shared, h8, hs, pl, mt, y, st);
         }
     }
-    q4_moe_combine(y, wgt, slots, T, out, st);
+    q4_moe_combine(y, wgt, slots, T, out, st, mirror);
 }
 }  // namespace behemoth
