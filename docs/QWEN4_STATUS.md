@@ -100,3 +100,12 @@
 
   At B=16 the verify rows (B x (k+1) up to 64) are GEMV-pass bound (8 rows per pass re-read the bf16 weights), so only k<=1 pays; the bf16 skinny GEMM of the kernel brief fixes this.
 - Open: batched MTP greedy diverges from plain-alone for 3 of 4 prompts (see below).
+
+## Batch invariance and the intermittent fault (investigation log)
+- Plain batched decode vs decode alone (`--batch-test`) diverged; MTP batched greedy diverged likewise. Bisected with `qwen_eval --rowcheck` / `--packcheck` / `BATCHTEST_SEQ_PREFILL`:
+  * batched DECODE is bit-exact: B = 2 / 3 / 4 / 8 identical rows == B = 1; distinct-content rows (each row vs its own B = 1 run, 40 steps, B = 2 and 4, PLE on and off) 0 mismatches; with graphs, without graphs, launch-blocking.
+  * `--batch-test` with each prompt prefilled separately (not packed): 4/4 identical, twice. Packed multi-prompt prefill: diverges.
+  * packcheck (N identical prompts in one packed pass): segments differ from each other and from a separate prefill with the default bf16 projections (per-layer dump: segment 1 vs segment 0 already differs at layer 0, 10 rows, 6.5e-4, then spreads through the DeltaNet recurrence / 40 layers). With `QWEN4_FP8_LIN=all` (row-invariant fp8 prefill GEMMs) the segments are bit-identical to each other and to a separate prefill (0 / 36 decode row-steps differing, cand logit diff 0, PLE on and off).
+  * Cause: the hipBLASLt bf16 GEMM used for the prefill projections is not invariant to the row's position / the pass's row count (the 27B serving path avoids it for this reason). Fix direction: fp8 (or a row-invariant bf16) prefill linears by default. Quality gate for fp8 linears still open (see below).
+- Intermittent fault, separate from the above: identical runs differ (prose0 ppl 10.006 .. 10.312 over 12 identical runs; long0 ppl default 3.2366 / 3.2231 / 3.2274, fp8 linears 3.2778 / 3.2764 / 3.2433; fp8 serve-ppl 2.019 vs 2.205 (reference 2.074)) and ~1 in 12 (kernel agent: ~20%) short runs end in NaN.
+  `QWEN4_NANCHK=1` (per-stage NaN scan of the prefill pass) located the first bad stage of a NaN run at **rank 1, layer 0, MoE output** (5808 non-finite of 179 x 2048), everything checked before it (attention hc mixed, out-proj, exchange, residual) finite. Handed to the kernel agent (MoE / hc kernels) with the repro; extra checks on the MLP hc read were added to separate hc from MoE.
