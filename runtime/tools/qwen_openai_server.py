@@ -360,12 +360,25 @@ def main():
                     help="fed row cost A,B (A + B ms per 1k context): feed only while cheaper than a prefill pass (A 0: off)")
     ap.add_argument("--feed-min", type=int, default=8, help="fed rows per pass at least")
     ap.add_argument("--name", default="qwen3.8-27b-fp8")
+    ap.add_argument("--chat-format", default="auto", choices=["auto", "hf", "qwen4"],
+                    help="qwen4: prompt building / output parsing of qwen4_chat.py (encoding_qwen4.py from the model dir); "
+                         "auto: qwen4 when the model dir is a qwen4 checkpoint")
     args = ap.parse_args()
-    tok = AutoTokenizer.from_pretrained(args.model)
+    q4 = None
+    if args.chat_format == "qwen4" or (args.chat_format == "auto" and __import__("qwen4_chat").is_qwen4_dir(args.model)):
+        import qwen4_chat
+        tok = qwen4_chat.load_tokenizer(args.model)
+        q4 = {"chat": qwen4_chat.Qwen4Chat(tok, args.model), "name": args.name}
+    else:
+        tok = AutoTokenizer.from_pretrained(args.model)
     stop_ids = sorted({i for i in [tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>"),
                                    tok.eos_token_id] if isinstance(i, int) and i >= 0})
+    if q4:
+        stop_ids = q4["chat"].stop_ids
     think_end = tok.convert_tokens_to_ids("</think>")
     worker = Worker(args)
+    if q4:
+        q4["worker"] = worker
     print(f"serving {args.name} on {args.host}:{args.port} (stop ids {stop_ids})", flush=True)
 
     class H(BaseHTTPRequestHandler):
@@ -405,6 +418,8 @@ def main():
             chat = self.path == "/v1/chat/completions"
             if not chat and self.path != "/v1/completions":
                 return self._json(404, {"error": {"message": "not found"}})
+            if chat and q4:
+                return qwen4_chat.handle_chat(self, q4, body)
             tools, prefill, parse_tools = None, "", False
             try:
                 if chat:
