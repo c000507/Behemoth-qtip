@@ -492,6 +492,17 @@ void QwenStage::q4_ar_write(uint16_t *r, const float *inj, const uint16_t *gain_
     q4_hc_write(r, q4_own.data(), tp_size > 1 ? q4_peer.data() : nullptr, tp_rank, inj, gain_next, rows, q4_xn.data(), stream);
 }
 
+// decode-pass linear for any row count (graph capturable): fp8 weights (QWEN4_FP8_LIN) or bf16 weights, weights read once per 64-row block
+void QwenStage::q4_dec_lin(const Linear &Lw, const uint16_t *x, int ldx, int rows, float *y, int ldy) {
+    for (int r0 = 0; r0 < rows; r0 += 64) {
+        const int nr = std::min(64, rows - r0);
+        const uint16_t *xr = x + size_t(r0) * ldx;
+        float *yr = y + size_t(r0) * ldy;
+        if (Lw.fp8) q4_gemm_fp8(Lw.w8.data(), Lw.ws.data(), Lw.m, Lw.n, xr, ldx, nr, yr, ldy, false, stream);
+        else q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, xr, ldx, nr, yr, ldy, false, stream);
+    }
+}
+
 // MTP input rows: r = fc_embedding(norm(embed(tok))) + fc_hidden(norm_s(h_s)) per stream -> q4_mr, xn for the MTP layer's first HC read.
 // h_src: pre-mixer hc residual rows [rows][8192]. graph: capturable GEMVs (no hipBLASLt) for decode passes.
 void QwenStage::q4_mtp_build(int rows, const int *tok_d, const uint16_t *h_src, bool graph) {
@@ -500,11 +511,12 @@ void QwenStage::q4_mtp_build(int rows, const int *tok_d, const uint16_t *h_src, 
     q4_mtp_enorm(eX.data(), mtp_ne.data(), rows, q4_own.data(), stream);
     q4_hc_norm(h_src, mtp_nh.data(), rows, q4_xn.data(), stream);
     if (graph) {
-        q_bf16_gemv_any(mtp_fce.w.data(), H, H, q4_own.data(), H, rows, mtp_ee.data(), H, stream);
-        q_bf16_gemv_any(mtp_fch.w.data(), H, H, q4_xn.data(), H, rows * 4, mtp_hh.data(), H, stream);
+        q4_dec_lin(mtp_fce, q4_own.data(), H, rows, mtp_ee.data(), H);
+        q4_dec_lin(mtp_fch, q4_xn.data(), H, rows * 4, mtp_hh.data(), H);
     } else {
         run_linear(mtp_fce, q4_own.data(), H, rows, mtp_ee.data());
-        run_linear(mtp_fch, q4_xn.data(), H, rows * 4, mtp_hh.data());
+        for (int r0 = 0; r0 < rows * 4; r0 += chunk)  // <= chunk rows per call: the fp8 activation scratch (xq8) is sized for chunk rows
+            run_linear(mtp_fch, q4_xn.data() + size_t(r0) * H, H, std::min(chunk, rows * 4 - r0), mtp_hh.data() + size_t(r0) * H);
     }
     q4_mtp_combine(mtp_ee.data(), mtp_hh.data(), rows, q4_mr.data(), stream);
     q4_hc_norm(q4_mr.data(), mtpw.hca_g.data(), rows, q4_xn.data(), stream);
@@ -516,7 +528,7 @@ void QwenStage::q4_mtp_layer_decode(int B, bool kv_only) {
     const int H = c.hidden, A = c.nq * c.hd;
     LayerW &w = mtpw;
     const int *meta = meta2_d.data();
-    auto gemv = [&](const Linear &Lw, const uint16_t *x, int ldx, float *y, int ldy) { q_bf16_gemv_any(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, stream); };
+    auto gemv = [&](const Linear &Lw, const uint16_t *x, int ldx, float *y, int ldy) { q4_dec_lin(Lw, x, ldx, B, y, ldy); };
     Q4Hc hca{w.hca_g.data(), w.hca_d.data(), w.hca_u.data(), w.hca_i.data()};
     q4_hc_read(hca, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
     const int Wf = c.nq * 2 * c.hd + 2 * c.nkv * c.hd;
