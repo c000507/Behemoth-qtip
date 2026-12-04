@@ -178,6 +178,8 @@ class Qwen4Ref:
         self.eos = c["eos_token_id"][0] if isinstance(c["eos_token_id"], list) else c["eos_token_id"]
         self.gate_act = c.get("output_gate_type") or c.get("hidden_act", "silu")
         self.ple_layers = [i - 1 for i in c.get("ple_layer_ids", [])]  # 0-based layer index of each PLE
+        if os.environ.get("QWEN4_NO_PLE"):  # engine bring-up: compare before the n-gram injection exists
+            self.ple_layers = []
         self.R = (lambda x: x.bfloat16().float()) if round_bf16 else (lambda x: x)
         self.cap = {}
         self.embed_w = None

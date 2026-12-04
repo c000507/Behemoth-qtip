@@ -24,6 +24,12 @@ struct QwenRuntimeConfig {
     int num_experts = 0, topk = 0, moe_inter = 0, shared_inter = 0;
     bool shared_gate = true;
     std::vector<unsigned char> full_attn;  // per layer
+    // Qwen4-35B-A3B (qwen4_moe): 4-stream hyper-connection residual, QSA (indexer-selected) attention, 256-expert MoE, PLE n-gram table
+    bool q4 = false;
+    int hc = 4, hc_lr = 256;
+    int idx_nh = 4, idx_dim = 128, idx_ratio = 4, idx_budget = 2048;
+    bool gate_sigmoid = false;  // DeltaNet output gate (output_gate_type == sigmoid)
+    int ple_layer = -1;         // layer index of the PLE module (config ple_layer_ids is 1-based), -1: none
     int max_context = 8192;
     int key_dim() const { return lin_nk * lin_kd; }
     int value_dim() const { return lin_nv * lin_vd; }

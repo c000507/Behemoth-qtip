@@ -29,6 +29,9 @@
 #include "behemoth/qwen_kernels.hpp"
 #include "behemoth/qwen_batch.hpp"
 #include "behemoth/qwen_hess.hpp"
+#include "behemoth/qwen4_kernels.hpp"
+#include "qwen4_spec.hpp"
+#include "qwen4_pack.hpp"
 
 static bool env_zero(const char *name) {  // opt-out switch: QWEN_X=0 disables, unset / anything else enables
     const char *e = std::getenv(name);
@@ -132,9 +135,11 @@ QwenRuntimeConfig QwenRuntimeConfig::read(const std::filesystem::path &dir) {
     json j = read_json(dir / "config.json");
     const json &t = j.contains("text_config") ? j["text_config"] : j;
     std::string mt = j.value("model_type", std::string(""));
-    if (mt != "qwen3_5" && mt != "qwen3_5_moe" && t.value("model_type", "") != "qwen3_5_text")
-        throw std::runtime_error("not a qwen3_5 checkpoint: " + dir.string());
+    const bool is_q4 = mt == "qwen4_moe" || t.value("model_type", "") == "qwen4_moe_text";
+    if (!is_q4 && mt != "qwen3_5" && mt != "qwen3_5_moe" && t.value("model_type", "") != "qwen3_5_text")
+        throw std::runtime_error("not a qwen3_5 / qwen4 checkpoint: " + dir.string());
     QwenRuntimeConfig c;
+    c.q4 = is_q4;
     c.hidden = t.at("hidden_size");
     c.layers = t.at("num_hidden_layers");
     c.vocab = t.at("vocab_size");
@@ -169,6 +174,17 @@ QwenRuntimeConfig QwenRuntimeConfig::read(const std::filesystem::path &dir) {
         std::string scoring = t.value("scoring_func", "softmax");
         if (scoring != "softmax")
             throw std::runtime_error("only softmax router scoring supported (got " + scoring + ")");
+    }
+    if (c.q4) {
+        c.hc = t.value("hc_count", 4);
+        c.hc_lr = t.value("hc_lowrank", 256);
+        c.idx_nh = t.value("indexer_n_heads", 4);
+        c.idx_dim = t.value("indexer_head_dim", 128);
+        c.idx_ratio = t.value("indexer_compress_ratio", 4);
+        c.idx_budget = t.value("indexer_budget", 2048);
+        c.gate_sigmoid = t.value("output_gate_type", std::string("silu")) == "sigmoid";
+        if (t.contains("ple_layer_ids") && !t["ple_layer_ids"].empty()) c.ple_layer = int(t["ple_layer_ids"][0]) - 1;
+        c.shared_gate = true;
     }
     c.full_attn.assign(size_t(c.layers), 0);
     if (t.contains("layer_types") && !t["layer_types"].is_null()) {
@@ -233,6 +249,14 @@ struct QwenStage {
         // KV cache [pool rows][nkv][hd]: bf16, or e4m3 bytes + fp32 scale per (row, kv head) (kv_k8 / kv_v8)
         DeviceBuffer<uint8_t> kc, vc;
         DeviceBuffer<float> ksc, vsc;
+        // ---- Qwen4 (cfg.q4): hyper-connections (attn / mlp), router (+ shared gate row), packed FP8 experts (TP shard), indexer
+        DeviceBuffer<uint16_t> hca_g, hca_d, hca_u, hca_i, hcm_g, hcm_d, hcm_u, hcm_i;
+        DeviceBuffer<uint16_t> q4_router;                       // [272][2048]: router rows, shared_expert_gate row, zero pad
+        DeviceBuffer<uint8_t> q4_ex;                            // one blob: w13 | s13 | w2 | s2 (ExpertPack layout)
+        DeviceBuffer<uint8_t> q4_sh_w;                          // shared expert fp8: wgu [2Il][2048] | wd [2048][Il]
+        DeviceBuffer<float> q4_sh_s;                            // scales: sgu [2Il/128][16] | sd [16][Il/128]
+        Q4MoeWeights q4_moe;
+        DeviceBuffer<uint16_t> idx_qk, idx_qln, idx_kln;        // indexer (replicated)
     };
     // KV cache element types (QWEN_KV = bf16 | k8v16 | fp8 (K and V e4m3) | k16v8), read once at pool setup
     bool kv_k8 = false, kv_v8 = false;
@@ -562,6 +586,16 @@ struct QwenStage {
         return on && L.view.empty() && (L.fp8 != L.fp4) && !(L.fp4 && w4_exact());
     }
     void forward_chunk(const int *tokens_h, int rows, int slot, int pos0);
+    // ---- Qwen4 (qwen4_stage.inc)
+    void load_q4(const std::filesystem::path &dir);
+    void forward_chunk_q4(const int *tokens_h, int rows, int slot, int pos0);
+    void q4_exchange(const uint16_t *own, uint16_t *peer_dev, int rows);
+    DeviceBuffer<uint16_t> q4_r, q4_mixed, q4_own, q4_peer;     // hc residual [R][8192], block input [R][2048], partials
+    DeviceBuffer<float> q4_inv, q4_inj;                         // [R][4] each
+    DeviceBuffer<uint8_t> q4_hc_ws, q4_moe_ws;
+    uint8_t *q4_hbuf = nullptr;                                 // pinned host staging of the partial exchange
+    Q4Hc q4_hc_final;
+    DeviceBuffer<uint16_t> q4_fg, q4_fd, q4_fu;                 // final mixer weights
     // multi-sequence prefill: rows [row0, row0 + n) belong to (slot, positions pos0..). Empty: one
     // segment (slot, pos0) of all rows. Linears / all-reduce run over all rows at once.
     struct Seg {
@@ -1231,7 +1265,13 @@ void QwenStage::run_linear(const Linear &L, const uint16_t *x, int ldx, int rows
     }
 }
 
+#include "qwen4_stage.inc"
+
 void QwenStage::load(const std::filesystem::path &dir) {
+    if (cfg.q4) {
+        load_q4(dir);
+        return;
+    }
     QwenCheckpoint ck(dir);
     // cfg (local dims, max_context) is set by the constructor; gcfg = checkpoint dims
     gcfg = QwenRuntimeConfig::read(dir);
@@ -1567,7 +1607,7 @@ void QwenStage::lm_head_rows(int row0, int nrows) {
 void QwenStage::lm_head_enqueue(int row0, int nrows) {
     const int H = cfg.hidden;
     const uint16_t *head = lm_head_w.size() ? lm_head_w.data() : embed.data();
-    q_zc_norm(state.data() + size_t(row0) * H, nrows, H, final_norm.data(), cfg.eps, stream);
+    if (!cfg.q4) q_zc_norm(state.data() + size_t(row0) * H, nrows, H, final_norm.data(), cfg.eps, stream);  // qwen4: the final HC mixer is the norm
     for (int r0 = 0; r0 < nrows; r0 += 16) {
         int nr = std::min(16, nrows - r0);
         if (lm8.fp8)
@@ -1915,6 +1955,10 @@ void QwenStage::forward_layers_split(int rows, const std::vector<Seg> &sv, int p
 }
 
 void QwenStage::forward_chunk(const int *tokens_h, int rows, int slot, int pos0) {
+    if (cfg.q4) {
+        forward_chunk_q4(tokens_h, rows, slot, pos0);
+        return;
+    }
     const QwenRuntimeConfig &c = cfg;
     const int H = c.hidden, A = c.nq * c.hd, V = c.value_dim(), F = c.inter;
     const std::vector<Seg> sv = segs.empty() ? std::vector<Seg>{{slot, pos0, 0, rows}} : segs;
@@ -3341,7 +3385,7 @@ QwenModel::QwenModel(const std::filesystem::path &dir, const std::vector<int> &d
     if (impl_->tp) {
         const QwenRuntimeConfig &G = impl_->cfg;
         if (n != 2) throw std::runtime_error("tensor parallel: exactly 2 GPUs supported");
-        if (G.tied || G.num_experts > 0 || G.nkv % n || G.nq % n || G.lin_nk % n || G.lin_nv % n ||
+        if (G.tied || (G.num_experts > 0 && !G.q4) || G.nkv % n || G.nq % n || G.lin_nk % n || G.lin_nv % n ||
             G.inter % n || G.vocab % n)
             throw std::runtime_error("tensor parallel: model dims not divisible / tied / MoE");
         impl_->bar = std::make_unique<std::barrier<>>(n);

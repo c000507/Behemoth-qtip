@@ -10,3 +10,35 @@
   Plausible for a short technical passage; MTP acceptance in the expected range, so fc order / pre-mixer hidden / position convention look right.
   Dump: .229 /mnt/nvme/q4/ref_prose0.pt (res_out per layer, logits, mtp.logits); venv /mnt/nvme/q4/venv; sources /mnt/nvme/q4/ref.
 - Caveat: one short passage; no HF run on real weights (random-weight HF check covers the math). Longer-text ppl and >2051-token (sparse) runs still to do.
+
+## Stage 1: loader, config, tensor mapping, memory plan, TP vs EP (done; engine builds, first GPU run blocked by the HC kernel)
+- Integration point: in place in `QwenStage` (runtime/src/qwen_model.cpp, new code in runtime/src/qwen4_stage.inc), so paged KV, slots,
+  TP threads, graphs, prefix cache and MTP plumbing are reused. `QwenRuntimeConfig::read` accepts `qwen4_moe` (hc, indexer, PLE layer,
+  sigmoid DeltaNet gate). `QwenStage::load_q4` consumes the host agent's `q4::Config / Checkpoint / expected_tensors / extract /
+  pack_experts` (TP slices and expert packing are theirs) and uploads per rank: bf16 attention / DeltaNet / router (+ shared-gate row) /
+  HC / indexer tensors, one packed FP8 expert blob per layer, the shared expert re-quantised to FP8 128x128 at load (kernel layout),
+  embed (replicated), lm_head vocab shard, final HC mixer. `forward_chunk_q4`: embed -> `q4_hc_expand` -> per layer `q4_hc_read` ->
+  DeltaNet (`q_delta_chunk2`, sigmoid gate) or dense QSA (flash prefill) -> bf16 partial -> host-staged exchange -> `q4_hc_write`; MoE via
+  `q4_moe_forward`; final mixer into `state`, bf16 lm_head. Guard: positions > 2050 throw (sparse selection is stage 4; QWEN4_ALLOW_DENSE=1
+  runs dense anyway). Builds on .229 (build dir /mnt/nvme/q4/src_tree/runtime/build-rocm).
+- Measured VRAM after weights: 20.21 GB per GPU (plan 20.3), so ~11 GB per GPU remain for KV / states / activations.
+- TP vs expert parallel, decided from real routing (reference dump of a 4262-token text, router choices of all 40 layers, random decode
+  batches): expert weight bytes read per GPU per layer, TP (half-width experts, every touched expert) vs EP (full experts, only the local
+  half, step time = max of the two GPUs):
+
+  | B | touched experts | TP MiB/GPU | EP MiB/GPU (max) | EP/TP |
+  |---|---|---|---|---|
+  | 1 | 8.0 | 12.0 | 15.4 | 1.29 |
+  | 4 | 26.8 | 40.2 | 46.1 | 1.15 |
+  | 16 | 73.0 | 109.6 | 118.0 | 1.08 |
+  | 32 | 105.7 | 158.6 | 168.1 | 1.06 |
+  | 64 | 145.8 | 218.6 | 228.8 | 1.05 |
+
+  TP reads 5-29% fewer bytes on the critical GPU at every batch size, merges routed + shared into the single per-layer all-reduce, and EP
+  would need a host all-to-all (no P2P). Decision: **TP-sharded experts** (intermediate 512 -> 256, as the host/kernel agents built).
+  Expert traffic at B=32 is only ~41% of the experts (routing is concentrated), ~6.3 GB/GPU per step for 40 layers (~10 ms at 650 GB/s).
+  Still to confirm with kernel timings once the grouped GEMM is GPU-validated (kernel agent).
+- Finding for stage 3: the reference WITHOUT PLE gets ppl 62.6 on the 179-token passage versus 9.96 with PLE: PLE is essential for quality.
+- First GPU window (w1, 15:01-15:05, prod restarted): the engine loaded both ranks (20.21 GB each) and faulted in `q4_hc_mix_kernel`
+  (memory fault, first layer) of the kernel agent's committed `qwen4_hc.hip` (commit message says untested on GPU). Their working tree has
+  a large uncommitted refactor of qwen4_hc/qwen4_moe (new slots / expert-parallel API), so I did not overlay it.
