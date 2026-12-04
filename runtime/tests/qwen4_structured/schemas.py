@@ -1,0 +1,9 @@
+SCHEMAS = {
+ "person": {"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer","minimum":0,"maximum":120},"email":{"type":"string"}},"required":["name","age"],"additionalProperties":False},
+ "nested": {"type":"object","properties":{"id":{"type":"integer"},"user":{"type":"object","properties":{"name":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"maxItems":4}},"required":["name","tags"],"additionalProperties":False},"scores":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":5}},"required":["id","user","scores"],"additionalProperties":False},
+ "enum": {"type":"object","properties":{"color":{"enum":["red","green","blue"]},"size":{"type":"string","enum":["S","M","L","XL"]},"ok":{"type":"boolean"}},"required":["color","size","ok"],"additionalProperties":False},
+ "anyof": {"type":"object","properties":{"v":{"anyOf":[{"type":"integer"},{"type":"string"},{"type":"null"}]},"w":{"anyOf":[{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":False},{"type":"array","items":{"type":"boolean"},"maxItems":3}]}},"required":["v","w"],"additionalProperties":False},
+ "ranges": {"type":"object","properties":{"pct":{"type":"integer","minimum":0,"maximum":100},"neg":{"type":"integer","minimum":-50,"maximum":-5},"big":{"type":"integer","minimum":1000,"maximum":99999}},"required":["pct","neg","big"],"additionalProperties":False},
+ "optional": {"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"},"c":{"type":"boolean"}},"required":["a"],"additionalProperties":False},
+ "array_top": {"type":"array","items":{"type":"object","properties":{"k":{"type":"string"},"n":{"type":"integer","minimum":1,"maximum":9}},"required":["k","n"],"additionalProperties":False},"minItems":1,"maxItems":3},
+}
