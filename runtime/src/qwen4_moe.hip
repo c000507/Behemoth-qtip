@@ -211,9 +211,37 @@ __global__ __launch_bounds__(512) void q4_plan_small_kernel(const int *__restric
 // router top-k fused with the plan (decode): 16 waves take the tokens, idx / wgt go to global memory for the combine
 __device__ __forceinline__ void route_plan_body(const float *__restrict__ logits, int m, int E_router, int T, int slots, int ep_base, int ep_n, int E,
                                                 int tm, int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts, int *offs,
-                                                int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
+                                                int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles, bool one = false) {
     __shared__ int sidx[PSMALL];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (one) {
+        // T == 1: the 8 routed experts + the shared one are distinct: one single-row tile per pair, no counting / scan / scatter (wave 0 only)
+        if (wave == 0) {
+            const float *row = logits;
+            float vals[8];
+            int ids[8];
+            topk_wave(row, E_router, lane, vals, ids);
+            if (lane == 0) {
+                int pi[9];
+                float pw[9];
+                write_pairs(row, E_router, slots, ep_base, ep_n, vals, ids, pi, pw);
+                int nt = 0;
+                for (int k = 0; k < slots; ++k) {
+                    idx[k] = pi[k];
+                    wgt[k] = pw[k];
+                    if (pi[k] >= 0) {
+                        tile_e[nt] = pi[k];
+                        tile_s[nt] = nt;
+                        tile_n[nt] = 1;
+                        perm[nt] = k;
+                        ++nt;
+                    }
+                }
+                ntiles[0] = nt;
+            }
+        }
+        return;
+    }
     for (int t = wave; t < T; t += 16) {
         const float *row = logits + size_t(t) * m;
         float vals[8];
@@ -280,7 +308,7 @@ __global__ __launch_bounds__(512) void q4_router_fused_kernel(const uint16_t *__
     if (!is_last) return;
     __threadfence();
     if (threadIdx.x == 0) g_router_ctr = 0;
-    route_plan_body(logits, m, E_router, T, slots, ep_base, ep_n, E, tm, maxtiles, idx, wgt, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
+    route_plan_body(logits, m, E_router, T, slots, ep_base, ep_n, E, tm, maxtiles, idx, wgt, counts, offs, perm, tile_e, tile_s, tile_n, ntiles, T == 1);
 }
 
 // multi-block: pass 1 (counts must be zeroed): LDS histogram of a chunk of 512 pairs, added to counts
@@ -314,15 +342,15 @@ __global__ __launch_bounds__(512) void q4_scatter_kernel(const int *__restrict__
 // gate|up: grid (Il / 16, tiles), block 8 waves; a block = 16 features of gate AND up of one expert tile; the 8 waves split the
 // 16 K blocks (2 each), the tile's 16*MT tokens are read straight from global (rows via perm), partial sums meet in LDS
 // (fixed order) and the epilogue writes h = bf16(silu(bf16(g)) * bf16(u)) in sorted-row order.
-template <int MT>
-__global__ __launch_bounds__(256) void q4_gu_small_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int Il, int Er,
+template <int MT, int NW>
+__global__ __launch_bounds__(32 * NW) void q4_gu_small_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int Il, int Er,
                                                           const uint8_t *__restrict__ w2, const float *__restrict__ ws2,
                                                           const uint8_t *__restrict__ x, const float *__restrict__ xs,
                                                           const int *__restrict__ perm, int tokdiv, const int *__restrict__ tile_e,
                                                           const int *__restrict__ tile_s, const int *__restrict__ tile_n,
                                                           const int *__restrict__ ntiles, uint16_t *__restrict__ hout) {
-    constexpr int NK = NKB / 8;
-    __shared__ __align__(16) float red[8][2][32][8];
+    constexpr int NK = NKB / NW;  // K blocks per wave (NW 8: 2, NW 16: 1)
+    __shared__ __align__(16) float red[NW][2][32][8];
     const int ti = int(blockIdx.y);
     if (ti >= ntiles[0]) return;
     const int e = tile_e[ti], s0 = tile_s[ti], nr = tile_n[ti];
@@ -349,15 +377,15 @@ __global__ __launch_bounds__(256) void q4_gu_small_kernel(const uint8_t *__restr
     for (int i = 0; i < NK; ++i)
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            wgr[i][j] = *reinterpret_cast<const u4v *>(wg + size_t(wave + 8 * i) * 128 + 16 * j);
-            wur[i][j] = *reinterpret_cast<const u4v *>(wu + size_t(wave + 8 * i) * 128 + 16 * j);
+            wgr[i][j] = *reinterpret_cast<const u4v *>(wg + size_t(wave + NW * i) * 128 + 16 * j);
+            wur[i][j] = *reinterpret_cast<const u4v *>(wu + size_t(wave + NW * i) * 128 + 16 * j);
         }
     v8f ag[MT], au[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) ag[t] = au[t] = zero8();
 #pragma unroll
     for (int i = 0; i < NK; ++i) {
-        const int kb = wave + 8 * i;
+        const int kb = wave + NW * i;
         v8f tg[MT], tu[MT];
 #pragma unroll
         for (int t = 0; t < MT; ++t) tg[t] = tu[t] = zero8();
@@ -403,10 +431,18 @@ __global__ __launch_bounds__(256) void q4_gu_small_kernel(const uint8_t *__restr
                     float g[2], u[2];
 #pragma unroll
                     for (int d = 0; d < 2; ++d) {
-                        g[d] = ((red[0][0][l][i + d] + red[1][0][l][i + d]) + (red[2][0][l][i + d] + red[3][0][l][i + d])) +
-                               ((red[4][0][l][i + d] + red[5][0][l][i + d]) + (red[6][0][l][i + d] + red[7][0][l][i + d]));
-                        u[d] = ((red[0][1][l][i + d] + red[1][1][l][i + d]) + (red[2][1][l][i + d] + red[3][1][l][i + d])) +
-                               ((red[4][1][l][i + d] + red[5][1][l][i + d]) + (red[6][1][l][i + d] + red[7][1][l][i + d]));
+                        if constexpr (NW == 8) {
+                            g[d] = ((red[0][0][l][i + d] + red[1][0][l][i + d]) + (red[2][0][l][i + d] + red[3][0][l][i + d])) +
+                                   ((red[4][0][l][i + d] + red[5][0][l][i + d]) + (red[6][0][l][i + d] + red[7][0][l][i + d]));
+                            u[d] = ((red[0][1][l][i + d] + red[1][1][l][i + d]) + (red[2][1][l][i + d] + red[3][1][l][i + d])) +
+                                   ((red[4][1][l][i + d] + red[5][1][l][i + d]) + (red[6][1][l][i + d] + red[7][1][l][i + d]));
+                        } else {
+                            float gs = 0.f, us = 0.f;
+#pragma unroll
+                            for (int q = 0; q < NW; ++q) gs += red[q][0][l][i + d], us += red[q][1][l][i + d];
+                            g[d] = gs;
+                            u[d] = us;
+                        }
                     }
                     const float g0 = bf2f(f2bf(g[0])), u0 = bf2f(f2bf(u[0])), g1 = bf2f(f2bf(g[1])), u1 = bf2f(f2bf(u[1]));
                     o[i / 2] = uint32_t(f2bf(silu_f(g0) * u0)) | (uint32_t(f2bf(silu_f(g1) * u1)) << 16);
@@ -752,7 +788,13 @@ void q4_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8,
     check_experts(r);
     if (p.tm != 16 * mt) throw std::runtime_error("q4_gateup_small: plan tm must be 16 * mt");
     const dim3 grid(unsigned(r.Il / 16), unsigned(p.maxtiles));
-#define L(M) q4_gu_small_kernel<M><<<grid, 256, 0, st>>>(r.wgu, r.sgu, r.Il, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h)
+    static const bool gu16 = std::getenv("Q4_GU16") != nullptr;  // 16 K-split waves (one K block each) for single-tile decode
+    if (gu16 && mt == 1) {
+        q4_gu_small_kernel<1, 16><<<grid, 512, 0, st>>>(r.wgu, r.sgu, r.Il, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h);
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
+#define L(M) q4_gu_small_kernel<M, 8><<<grid, 256, 0, st>>>(r.wgu, r.sgu, r.Il, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h)
     if (mt == 1) L(1);
     else if (mt == 2) L(2);
     else if (mt == 4) L(4);

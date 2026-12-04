@@ -3480,6 +3480,14 @@ struct QwenModel::Impl {
         reset();
         double nll = 0;
         long count = 0;
+        struct FileCloser {
+            FILE *f = nullptr;
+            ~FileCloser() {
+                if (f) std::fclose(f);
+            }
+        } dump_closer;
+        if (const char *dp = std::getenv("QWEN_DUMP_TOP")) dump_closer.f = std::fopen(dp, "wb");
+        FILE *dump_top = dump_closer.f;
         // chunk [i, i+rows): logits of row r (position i+r) predict token at i+r+1
         for (size_t i = 0; i + 1 < n; i += size_t(chunk)) {
             int rows = int(std::min<size_t>(size_t(chunk), n - i));
@@ -3498,6 +3506,18 @@ struct QwenModel::Impl {
                     lse = std::log(lse) + mx;
                     nll += lse - row[size_t(tokens[predict_at])];
                     count++;
+                    if (dump_top) {  // QWEN_DUMP_TOP=file: per position lse (f32), target logit (f32), top-64 (id i32, logit f32), for KLD / top-1 comparisons of builds
+                        std::vector<int> idx(size_t(cfg.vocab));
+                        for (long v = 0; v < cfg.vocab; ++v) idx[size_t(v)] = int(v);
+                        std::partial_sort(idx.begin(), idx.begin() + 64, idx.end(), [&](int a, int b) { return row[size_t(a)] > row[size_t(b)]; });
+                        const float l32 = float(lse), tl = row[size_t(tokens[predict_at])];
+                        std::fwrite(&l32, 4, 1, dump_top);
+                        std::fwrite(&tl, 4, 1, dump_top);
+                        for (int k = 0; k < 64; ++k) {
+                            std::fwrite(&idx[size_t(k)], 4, 1, dump_top);
+                            std::fwrite(&row[size_t(idx[size_t(k)])], 4, 1, dump_top);
+                        }
+                    }
                 }
             }
         }
