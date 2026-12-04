@@ -5,6 +5,10 @@
 // separate stages; the partial-sum exchange between the two TP ranks is a plain host-staged copy (correctness first).
 
 namespace {
+inline int q4_moe_path() {  // QWEN4_MOE_PATH: 0 auto, 1 small kernels, 2 big kernels (bisecting batch dependence)
+    static const int p = std::getenv("QWEN4_MOE_PATH") ? std::atoi(std::getenv("QWEN4_MOE_PATH")) : 0;
+    return p;
+}
 inline float bf16_to_f(uint16_t b) {
     uint32_t u = uint32_t(b) << 16;
     float f;
@@ -357,7 +361,7 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
         // ---- MoE (routed + shared); the rank's partial is exchanged and summed in the HC write
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
         q4_hc_read(hcm, q4_xn.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
-        q4_moe_forward(w.q4_moe, q4_mixed.data(), rows, q4_moe_ws.data(), q4_own.data(), 0, stream);
+        q4_moe_forward(w.q4_moe, q4_mixed.data(), rows, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream);
         exch_write(q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain);
         if (dump && tp_rank == 0 && sv.size() == 1 && pos0 == 0) {
             HIP_CHECK(hipStreamSynchronize(stream));
@@ -433,7 +437,7 @@ void QwenStage::q4_mtp_layer_decode(int B, bool kv_only) {
     q4_ar_write(q4_mr.data(), q4_inj.data(), w.hcm_g.data(), B);
     Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
     q4_hc_read(hcm, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
-    q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), 0, stream);
+    q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream);
     q4_ar_write(q4_mr.data(), q4_inj.data(), mtp_hc_final.gain, B);
 }
 
@@ -595,7 +599,7 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         q4_ar_write(q4_r.data(), q4_inj.data(), w.hcm_g.data(), B);
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
         q4_hc_read(hcm, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
-        q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), 0, stream);
+        q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream);
         q4_ar_write(q4_r.data(), q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain, B);
     }
     if (has_mtp) q_rows_scatter(q4_r.data(), 4 * H, meta + 6 * bmax, hslot.data(), B, stream);  // h rows for the MTP head
