@@ -201,17 +201,27 @@ __global__ __launch_bounds__(256) void q4_hc_act_kernel(const float *__restrict_
 // gate = sigmoid(lo . up^T), mixed = bf16(mean_s gate * xn). grid (2048 / 64, token tile groups), block 8 waves = 4 groups of 16
 // features x 2 K halves (128 each); the 4 streams of a feature group are 4 WMMA row tiles whose fragments stay in registers
 // over the MTT token tiles of the block.
-// FA (T <= 16, MTT 1): the split-K partials of [lo | inject] are reduced here (silu / sigmoid) instead of by q4_hc_act_kernel: lo goes to LDS
+__device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float d) {
+    int r = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
+    r = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, r, true);
+    return uint32_t(r);
+}
+// FA (T <= 4, MTT 1): the split-K partials of [lo | inject] are reduced here (silu / sigmoid) instead of by q4_hc_act_kernel: lo goes to LDS
 // (no global round trip, one launch less), block column 0 writes inj.
-template <int MTT, bool FA>
-__global__ __launch_bounds__(256) void q4_hc_mix_kernel(const uint16_t *__restrict__ xn, const uint16_t *__restrict__ up,
+// QO: the block covers 128 output features (16 waves, grid.x = 16) = one activation-quantisation block, and also emits the fp8 activations
+// x8 [T][2048] + scales xs [T][16] of the (bf16-rounded) mixed rows (q_act_quant arithmetic): the next fp8 GEMMs / the MoE need no quant launch.
+template <int MTT, bool FA, bool QO>
+__global__ __launch_bounds__(QO ? 512 : 256) void q4_hc_mix_kernel(const uint16_t *__restrict__ xn, const uint16_t *__restrict__ up,
                                                         const uint16_t *__restrict__ lo, int T, uint16_t *__restrict__ mixed,
-                                                        const float *__restrict__ part, float *__restrict__ inj) {
-    __shared__ float red[4][HC][32][8];
+                                                        const float *__restrict__ part, float *__restrict__ inj, uint8_t *__restrict__ x8,
+                                                        float *__restrict__ xs) {
+    constexpr int NDG = QO ? 8 : 4;
+    __shared__ float red[NDG][HC][32][8];
     __shared__ __align__(16) uint16_t lo_s[FA ? 16 : 1][FA ? LR + 8 : 1];
+    __shared__ float mxs[QO ? 8 : 1][QO ? 16 : 1];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
-    const int dg = wave & 3, kh = wave >> 2;
-    const int d0 = int(blockIdx.x) * 64 + dg * 16;
+    const int dg = wave & (NDG - 1), kh = wave / NDG;
+    const int d0 = int(blockIdx.x) * (NDG * 16) + dg * 16;
     u4v a[HC][8];
 #pragma unroll
     for (int s = 0; s < HC; ++s) {
@@ -220,15 +230,16 @@ __global__ __launch_bounds__(256) void q4_hc_mix_kernel(const uint16_t *__restri
         for (int i = 0; i < 8; ++i) a[s][i] = *reinterpret_cast<const u4v *>(ur + 16 * i);
     }
     if constexpr (FA) {
-        for (int i = 0; i < T; ++i) {
-            float v = 0.f, b = 0.f;
-            for (int ks = 0; ks < Q4_HC_SPLITK; ++ks) {
-                v += part[(size_t(ks) * T + i) * 272 + threadIdx.x];
-                if (inj && blockIdx.x == 0 && threadIdx.x < HC) b += part[(size_t(ks) * T + i) * 272 + LR + threadIdx.x];
+        if (threadIdx.x < LR)
+            for (int i = 0; i < T; ++i) {
+                float v = 0.f, b = 0.f;
+                for (int ks = 0; ks < Q4_HC_SPLITK; ++ks) {
+                    v += part[(size_t(ks) * T + i) * 272 + threadIdx.x];
+                    if (inj && blockIdx.x == 0 && threadIdx.x < HC) b += part[(size_t(ks) * T + i) * 272 + LR + threadIdx.x];
+                }
+                lo_s[i][threadIdx.x] = f2bf(silu_f(v * 0.25f));
+                if (inj && blockIdx.x == 0 && threadIdx.x < HC) inj[size_t(i) * HC + threadIdx.x] = 2.0f * sigm(b * 0.25f);
             }
-            lo_s[i][threadIdx.x] = f2bf(silu_f(v * 0.25f));
-            if (inj && blockIdx.x == 0 && threadIdx.x < HC) inj[size_t(i) * HC + threadIdx.x] = 2.0f * sigm(b * 0.25f);
-        }
         __syncthreads();
     }
 #pragma unroll
@@ -254,8 +265,8 @@ __global__ __launch_bounds__(256) void q4_hc_mix_kernel(const uint16_t *__restri
                 for (int i = 0; i < 8; ++i) red[dg][s][lane][i] = acc[s][i];
         }
         __syncthreads();
-        if (kh == 0 && t0 + c < T) {
-            float mix[8];
+        float mix[8];
+        if (kh == 0) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) mix[i] = 0.f;
 #pragma unroll
@@ -266,8 +277,32 @@ __global__ __launch_bounds__(256) void q4_hc_mix_kernel(const uint16_t *__restri
                 for (int i = 0; i < 8; ++i) mix[i] += sigm(acc[s][i] + red[dg][s][lane][i]) * xv[i];
             }
 #pragma unroll
-            for (int i = 0; i < 8; ++i) mix[i] *= 0.25f;
-            *reinterpret_cast<uint4 *>(mixed + size_t(tok) * D + d0 + 8 * h) = pack8(mix);
+            for (int i = 0; i < 8; ++i) mix[i] = bf2f(f2bf(mix[i] * 0.25f));
+            if (t0 + c < T) *reinterpret_cast<uint4 *>(mixed + size_t(tok) * D + d0 + 8 * h) = pack8(mix);
+        }
+        if constexpr (QO) {
+            float am = 0.f;
+            if (kh == 0) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(mix[i]));
+            }
+            am = fmaxf(am, __shfl_xor(am, 16, 32));
+            if (kh == 0 && h == 0) mxs[dg][c] = am;
+            __syncthreads();
+            if (kh == 0) {
+                float m = 0.f;
+#pragma unroll
+                for (int g = 0; g < 8; ++g) m = fmaxf(m, mxs[g][c]);
+                const float sc = m > 0.f ? m / 448.0f : 1.0f;
+                float o[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[i] = fminf(448.f, fmaxf(-448.f, mix[i] / sc));
+                if (t0 + c < T) {
+                    *reinterpret_cast<uint2 *>(x8 + size_t(tok) * D + d0 + 8 * h) = make_uint2(pack_fp8x4(o[0], o[1], o[2], o[3]), pack_fp8x4(o[4], o[5], o[6], o[7]));
+                    if (dg == 0 && h == 0) xs[size_t(tok) * 16 + blockIdx.x] = sc;
+                }
+            }
+            __syncthreads();
         }
     }
 }
@@ -283,7 +318,7 @@ void q4_hc_expand(const uint16_t *x, const uint16_t *gain, int T, uint16_t *r, u
     q4_hc_expand_kernel<<<unsigned(T), 1024, 0, st>>>(x, gain, r, xn);
     HIP_CHECK(hipGetLastError());
 }
-void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint16_t *mixed, float *inj, hipStream_t st) {
+void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint16_t *mixed, float *inj, hipStream_t st, uint8_t *x8, float *xs) {
     char *ws = static_cast<char *>(workspace);
     float *part = reinterpret_cast<float *>(ws);
     uint16_t *lo = reinterpret_cast<uint16_t *>(ws + al(size_t(Q4_HC_SPLITK) * T * 272 * 4));
@@ -294,17 +329,27 @@ void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint
     } else {
         q4_hc_down_kernel<4><<<dim3(has_inj ? 17u : 16u, Q4_HC_SPLITK, unsigned((tt + 3) / 4)), 128, 0, st>>>(xn, hc.down, hc.inject, T, part);
     }
-    static const bool fuse = std::getenv("QWEN4_HC_FUSE") != nullptr;  // item 3: act fused into the mix kernel (T <= 16)
-    if (fuse && T <= 4) {
-        q4_hc_mix_kernel<1, true><<<dim3(D / 64, 1u), 256, 0, st>>>(xn, hc.up, lo, T, mixed, part, has_inj ? inj : nullptr);
+    static const bool fuse = std::getenv("QWEN4_HC_FUSE") != nullptr;  // item 3: act fused into the mix kernel (T <= 4)
+    const bool fa = fuse && T <= 4;
+    if (x8 && T <= 64) {  // 128-feature blocks + fused activation quantisation (bf16 mixed rows are still written)
+        if (fa) q4_hc_mix_kernel<1, true, true><<<dim3(D / 128, 1u), 512, 0, st>>>(xn, hc.up, lo, T, mixed, part, has_inj ? inj : nullptr, x8, xs);
+        else {
+            q4_hc_act_kernel<<<unsigned(T), 256, 0, st>>>(part, T, lo, has_inj ? inj : nullptr);
+            q4_hc_mix_kernel<1, false, true><<<dim3(D / 128, unsigned(tt)), 512, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr, x8, xs);
+        }
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
+    if (fa) {
+        q4_hc_mix_kernel<1, true, false><<<dim3(D / 64, 1u), 256, 0, st>>>(xn, hc.up, lo, T, mixed, part, has_inj ? inj : nullptr, nullptr, nullptr);
         HIP_CHECK(hipGetLastError());
         return;
     }
     q4_hc_act_kernel<<<unsigned(T), 256, 0, st>>>(part, T, lo, has_inj ? inj : nullptr);
     if (T <= 64) {
-        q4_hc_mix_kernel<1, false><<<dim3(D / 64, unsigned(tt)), 256, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr);
+        q4_hc_mix_kernel<1, false, false><<<dim3(D / 64, unsigned(tt)), 256, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr, nullptr, nullptr);
     } else {
-        q4_hc_mix_kernel<4, false><<<dim3(D / 64, unsigned((tt + 3) / 4)), 256, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr);
+        q4_hc_mix_kernel<4, false, false><<<dim3(D / 64, unsigned((tt + 3) / 4)), 256, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr, nullptr, nullptr);
     }
     HIP_CHECK(hipGetLastError());
 }

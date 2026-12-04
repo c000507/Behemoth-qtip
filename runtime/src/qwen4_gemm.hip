@@ -102,6 +102,132 @@ __global__ __launch_bounds__(256) void q4_skinny_kernel(const uint16_t *__restri
         }
     }
 }
+
+// ---------------------------------------------------------------- fp8 weights (128x128 block scales) x bf16 activations quantised on the fly
+typedef int v2i __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ v8f wmma8(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1, v8f c) {
+    const v2i a = {int(a0), int(a1)}, b = {int(b0), int(b1)};
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+__device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float d) {
+    int r = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
+    r = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, r, true);
+    return uint32_t(r);
+}
+// block = 16 features x 8 K-split waves (chunks of 128 columns, wave = chunk % 8). Lane (c, h) of a chunk owns token c's columns
+// [64h, 64h + 64): it loads them, takes the 128-column amax together with its partner lane (xor 16), quantises (amax / 448, the
+// arithmetic of q_act_quant) in registers and feeds them as the B fragment. Weights: A = 4 x 16 contiguous bytes per lane and chunk.
+// Q: the activations are already quantised (x8 [rows][ldx] bytes, xs [rows][n/128]) -> B fragments straight from memory (no VALU quant)
+template <int TT, bool BF, bool Q>
+__global__ __launch_bounds__(256) void q4_skinny8_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int n, const void *__restrict__ xv_,
+                                                         int ldx, int rows, void *__restrict__ y, int ldy, Q4ArMirror mir, const float *__restrict__ xs) {
+    const uint16_t *x = static_cast<const uint16_t *>(xv_);
+    const uint8_t *x8 = static_cast<const uint8_t *>(xv_);
+    __shared__ __align__(16) float red[8][TT][32][8];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+    const int f0 = int(blockIdx.x) * 16;
+    const int nch = n / 128;
+    const uint8_t *wr = w + size_t(f0 + c) * n + 64 * h;
+    const float *wsr = ws + size_t(f0 / 128) * nch;
+    const uint16_t *xr[TT];
+    const uint8_t *xq[TT];
+    const float *xsr[TT];
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+        const int row = min(16 * t + c, rows - 1);
+        xr[t] = x + size_t(row) * ldx + 64 * h;
+        xq[t] = x8 + size_t(row) * ldx + 64 * h;
+        xsr[t] = xs + size_t(row) * nch;
+    }
+    v8f acc[TT];
+#pragma unroll
+    for (int t = 0; t < TT; ++t) acc[t] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int ch = wave; ch < nch; ch += 8) {
+        u4v a[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) a[j] = *reinterpret_cast<const u4v *>(wr + size_t(ch) * 128 + 16 * j);
+        const float sw = wsr[ch];
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if constexpr (Q) {
+                v8f tmp = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const u4v b = *reinterpret_cast<const u4v *>(xq[t] + size_t(ch) * 128 + 16 * j);
+                    tmp = wmma8(a[j][0], a[j][1], b[0], b[1], tmp);
+                    tmp = wmma8(a[j][2], a[j][3], b[2], b[3], tmp);
+                }
+                const float k = sw * xsr[t][ch];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(tmp[i], k, acc[t][i]);
+                continue;
+            }
+            u4v xv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) xv[i] = *reinterpret_cast<const u4v *>(xr[t] + size_t(ch) * 128 + 8 * i);
+            float am = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    am = fmaxf(am, fabsf(__uint_as_float(xv[i][q] << 16)));
+                    am = fmaxf(am, fabsf(__uint_as_float(xv[i][q] & 0xffff0000u)));
+                }
+            am = fmaxf(am, __shfl_xor(am, 16, 32));
+            const float sc = am > 0.f ? am / 448.0f : 1.0f;
+            v8f tmp = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t qd[4];
+#pragma unroll
+                for (int g = 0; g < 2; ++g) {  // 8 columns of the 16 of step j: xv[2j + g]
+                    const u4v v = xv[2 * j + g];
+                    const float f0_ = fminf(448.f, fmaxf(-448.f, __uint_as_float(v[0] << 16) / sc)), f1 = fminf(448.f, fmaxf(-448.f, __uint_as_float(v[0] & 0xffff0000u) / sc)),
+                                f2 = fminf(448.f, fmaxf(-448.f, __uint_as_float(v[1] << 16) / sc)), f3 = fminf(448.f, fmaxf(-448.f, __uint_as_float(v[1] & 0xffff0000u) / sc)),
+                                f4 = fminf(448.f, fmaxf(-448.f, __uint_as_float(v[2] << 16) / sc)), f5 = fminf(448.f, fmaxf(-448.f, __uint_as_float(v[2] & 0xffff0000u) / sc)),
+                                f6 = fminf(448.f, fmaxf(-448.f, __uint_as_float(v[3] << 16) / sc)), f7 = fminf(448.f, fmaxf(-448.f, __uint_as_float(v[3] & 0xffff0000u) / sc));
+                    qd[2 * g] = pack_fp8x4(f0_, f1, f2, f3);
+                    qd[2 * g + 1] = pack_fp8x4(f4, f5, f6, f7);
+                }
+                tmp = wmma8(a[j][0], a[j][1], qd[0], qd[1], tmp);
+                tmp = wmma8(a[j][2], a[j][3], qd[2], qd[3], tmp);
+            }
+            const float k = sw * sc;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(tmp[i], k, acc[t][i]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) red[wave][t][lane][i] = acc[t][i];
+    __syncthreads();
+    if (threadIdx.x < 32 * TT) {
+        const int t = threadIdx.x >> 5, l = threadIdx.x & 31;
+        const int row = 16 * t + (l & 15);
+        if (row < rows) {
+            float v[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                v[i] = ((red[0][t][l][i] + red[1][t][l][i]) + (red[2][t][l][i] + red[3][t][l][i])) +
+                       ((red[4][t][l][i] + red[5][t][l][i]) + (red[6][t][l][i] + red[7][t][l][i]));
+            const int f = f0 + 8 * (l >> 4);
+            if (BF) {
+                uint32_t o[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o[i] = uint32_t(f2bf(v[2 * i])) | (uint32_t(f2bf(v[2 * i + 1])) << 16);
+                *reinterpret_cast<uint4 *>(static_cast<uint16_t *>(y) + size_t(row) * ldy + f) = make_uint4(o[0], o[1], o[2], o[3]);
+                if (mir.hbase)
+                    st_sys16(reinterpret_cast<uint16_t *>(mir.hbase + size_t(*mir.seq % unsigned(mir.nslot)) * mir.slot_bytes) + size_t(row) * ldy + f,
+                             make_uint4(o[0], o[1], o[2], o[3]));
+            } else {
+                float4 *p = reinterpret_cast<float4 *>(static_cast<float *>(y) + size_t(row) * ldy + f);
+                p[0] = make_float4(v[0], v[1], v[2], v[3]);
+                p[1] = make_float4(v[4], v[5], v[6], v[7]);
+            }
+        }
+    }
+}
 }  // namespace
 
 void q4_gemm_bf16(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
@@ -115,5 +241,25 @@ void q4_gemm_bf16(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, i
     else out_bf16 ? L(4, true) : L(4, false);
 #undef L
     HIP_CHECK(hipGetLastError());
+}
+static void gemm8_launch(const uint8_t *w8, const float *ws, int m, int n, const void *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
+                         const Q4ArMirror *mirror, const float *xs) {
+    if (n % 128 || ldx % 8 || m % 128 || rows < 1 || rows > 64) throw std::runtime_error("q4_gemm_fp8: n % 128, m % 128, rows 1..64");
+    const Q4ArMirror mir = mirror ? *mirror : Q4ArMirror{};
+    const unsigned nb = unsigned(m / 16);
+#define L(TT, BF) (xs ? q4_skinny8_kernel<TT, BF, true> : q4_skinny8_kernel<TT, BF, false>)<<<nb, 256, 0, st>>>(w8, ws, n, x, ldx, rows, y, ldy, mir, xs)
+    if (rows <= 16) out_bf16 ? L(1, true) : L(1, false);
+    else if (rows <= 32) out_bf16 ? L(2, true) : L(2, false);
+    else out_bf16 ? L(4, true) : L(4, false);
+#undef L
+    HIP_CHECK(hipGetLastError());
+}
+void q4_gemm_fp8(const uint8_t *w8, const float *ws, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
+                 const Q4ArMirror *mirror) {
+    gemm8_launch(w8, ws, m, n, x, ldx, rows, y, ldy, out_bf16, st, mirror, nullptr);
+}
+void q4_gemm_fp8q(const uint8_t *w8, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int ldx, int rows, void *y, int ldy, bool out_bf16,
+                  hipStream_t st, const Q4ArMirror *mirror) {
+    gemm8_launch(w8, ws, m, n, x8, ldx, rows, y, ldy, out_bf16, st, mirror, xs);
 }
 }  // namespace behemoth

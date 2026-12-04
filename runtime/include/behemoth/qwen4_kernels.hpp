@@ -111,7 +111,7 @@ struct Q4MoeWeights {
 size_t q4_moe_workspace_bytes(int T, int E_local, int Il, bool with_shared);
 // path: 0 auto (small kernels up to Q4_MOE_BIG_MIN tokens, big above), 1 small, 2 big
 void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st,
-                    const Q4ArMirror *mirror = nullptr);
+                    const Q4ArMirror *mirror = nullptr, const uint8_t *x8 = nullptr, const float *xs = nullptr);  // x8 / xs: x already quantised (q4_hc_read)
 
 // ---------------------------------------------------------------------------------------- hyper-connection (HC)
 // 4 streams x 2048 = 8192-wide bf16 residual r[T][8192] (stream s = columns s*2048 ..). One HC module (attn / mlp of a layer,
@@ -133,7 +133,9 @@ void q4_hc_norm(const uint16_t *r, const uint16_t *gain, int T, uint16_t *xn, hi
 // r[t][s*2048 + d] = x[t][d] for all s (embedding), plus xn = norm(r; gain)
 void q4_hc_expand(const uint16_t *x, const uint16_t *gain, int T, uint16_t *r, uint16_t *xn, hipStream_t st);
 // read: mixed[T][2048] bf16 and inj[T][4] f32 (null for the final mixer)
-void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint16_t *mixed, float *inj, hipStream_t st);
+// x8 / xs (optional, T <= 64): also emit the fp8 activations of the mixed rows (x8 [T][2048] e4m3, xs [T][16] f32, q_act_quant arithmetic).
+void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint16_t *mixed, float *inj, hipStream_t st, uint8_t *x8 = nullptr,
+                float *xs = nullptr);
 // write: r[t][s*2048+d] = bf16(r + y * inj[t][s]) with y = own + peer (fixed order, rank 0: own + peer; peer may be null),
 // and xn = norm(r_new; gain_next) for the HC that reads next.
 void q4_hc_write(uint16_t *r, const uint16_t *own, const uint16_t *peer, int rank, const float *inj, const uint16_t *gain_next, int T,
@@ -151,5 +153,14 @@ void q4_hc_write_ar(uint16_t *r, const uint16_t *own, const void *peer_hbase, lo
 // launch. n % 128, m % 16, ldx % 8.
 void q4_gemm_bf16(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
                   const uint16_t *w2 = nullptr, int m2 = 0, void *y2 = nullptr, int ldy2 = 0, const Q4ArMirror *mirror = nullptr);
+
+// fp8 weights w8 [m][n] e4m3 with 128x128 block scales ws [m/128][n/128] (as q_quant_weight_bf16 makes them from bf16 at load) x bf16
+// activations quantised in registers per token x 128 columns (the arithmetic of q_act_quant); weights read once, rows 1..64. m % 128, n % 128.
+void q4_gemm_fp8(const uint8_t *w8, const float *ws, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
+                 const Q4ArMirror *mirror = nullptr);
+
+// same with activations already quantised (q_act_quant layout: x8 [rows][ldx] e4m3, xs [rows][n/128] f32): no per-block quantisation work
+void q4_gemm_fp8q(const uint8_t *w8, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int ldx, int rows, void *y, int ldy, bool out_bf16,
+                  hipStream_t st, const Q4ArMirror *mirror = nullptr);
 
 }  // namespace behemoth
