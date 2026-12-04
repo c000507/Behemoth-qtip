@@ -358,15 +358,22 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, false, stream);
         else q_bf16_gemv_any(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, stream);
     };
+    // TP2: the producers of a rank's partial mirror it into the exchange host slot, q4_hc_write_ar publishes / waits / reads the peer's
+    const Q4ArMirror mir{ar_host, ar_slot_bytes, ar_ctr.data(), AR_SLOTS};
+    const Q4ArMirror *pmir = tp_size > 1 ? &mir : nullptr;
     auto gemv_bf = [&](const Linear &Lw, const uint16_t *x, int ldx, uint16_t *y, int ldy) {
-        if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream);
+        if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream, nullptr, 0, nullptr, 0, pmir);
         else throw std::runtime_error("qwen4 decode: B > 64");
     };
     q_embed_gather(embed.data(), meta, state.data(), B, H, stream);
     q4_hc_expand(state.data(), layers[size_t(l_begin)].hca_g.data(), B, q4_r.data(), q4_xn.data(), stream);
     auto exch_write = [&](const float *inj, const uint16_t *gain_next) {
-        if (tp_size > 1) q4_ar(q4_own.data(), q4_peer.data(), B);
-        q4_hc_write(q4_r.data(), q4_own.data(), tp_size > 1 ? q4_peer.data() : nullptr, tp_rank, inj, gain_next, B, q4_xn.data(), stream);
+        if (tp_size > 1) {
+            q4_hc_write_ar(q4_r.data(), q4_own.data(), tp_peer->ar_host, ar_slot_bytes, tp_peer->ar_flags, ar_flags, ar_ctr.data(), ar_ctr.data() + 2,
+                           AR_SLOTS, tp_rank, inj, gain_next, B, q4_xn.data(), stream);
+            ++ar_hseq;
+        } else
+            q4_hc_write(q4_r.data(), q4_own.data(), nullptr, tp_rank, inj, gain_next, B, q4_xn.data(), stream);
     };
     for (int L = l_begin; L < l_end; ++L) {
         LayerW &w = layers[size_t(L)];
@@ -403,7 +410,7 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         exch_write(q4_inj.data(), w.hcm_g.data());
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
         q4_hc_read(hcm, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
-        q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), 0, stream);
+        q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), 0, stream, pmir);
         exch_write(q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain);
     }
     q4_hc_read(q4_hc_final, q4_xn.data(), B, q4_hc_ws.data(), state.data(), nullptr, stream);

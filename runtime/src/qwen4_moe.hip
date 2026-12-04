@@ -587,9 +587,21 @@ __global__ __launch_bounds__(256) void q4_big_kernel(const uint8_t *__restrict__
 }
 #undef Q4_GLOAD
 
+// 16-byte store / load at system scope (bypass the L2: coherent with the peer GPU through host memory, no fences needed)
+__device__ __forceinline__ void st_sys16(void *p, uint4 v) {
+    uint64_t *q = static_cast<uint64_t *>(p);
+    __hip_atomic_store(q, (uint64_t(v.y) << 32) | v.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(q + 1, (uint64_t(v.w) << 32) | v.z, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint4 ld_sys16(const void *p) {
+    const uint64_t *q = static_cast<const uint64_t *>(p);
+    const uint64_t a = __hip_atomic_load(q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM), b = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return make_uint4(uint32_t(a), uint32_t(a >> 32), uint32_t(b), uint32_t(b >> 32));
+}
+
 // ------------------------------------------------------------------------------------------------------ combine
 __global__ __launch_bounds__(256) void q4_combine_kernel(const uint16_t *__restrict__ y, const float *__restrict__ wgt, int slots,
-                                                         uint16_t *__restrict__ out) {
+                                                         uint16_t *__restrict__ out, Q4ArMirror mir) {
     const int t = int(blockIdx.x), col = threadIdx.x * 8;
     float acc[8];
 #pragma unroll
@@ -609,6 +621,9 @@ __global__ __launch_bounds__(256) void q4_combine_kernel(const uint16_t *__restr
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i] = uint32_t(f2bf(acc[2 * i])) | (uint32_t(f2bf(acc[2 * i + 1])) << 16);
     *reinterpret_cast<uint4 *>(out + size_t(t) * H + col) = make_uint4(o[0], o[1], o[2], o[3]);
+    if (mir.hbase) {  // all-reduce host slot of the round
+        st_sys16(reinterpret_cast<uint16_t *>(mir.hbase + size_t(*mir.seq % unsigned(mir.nslot)) * mir.slot_bytes) + size_t(t) * H + col, make_uint4(o[0], o[1], o[2], o[3]));
+    }
 }
 
 inline size_t al(size_t b) { return (b + 255) & ~size_t(255); }
@@ -729,8 +744,8 @@ void q4_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, con
         r.wd, r.sd, H, r.Il, r.E, sh.wd, sh.sd, h8, hs, p.perm, 1, p.tile_e, p.tile_s, p.tile_n, p.ntiles, y, H);
     HIP_CHECK(hipGetLastError());
 }
-void q4_moe_combine(const uint16_t *y, const float *wgt, int slots, int T, uint16_t *out, hipStream_t st) {
-    q4_combine_kernel<<<unsigned(T), 256, 0, st>>>(y, wgt, slots, out);
+void q4_moe_combine(const uint16_t *y, const float *wgt, int slots, int T, uint16_t *out, hipStream_t st, const Q4ArMirror *mirror) {
+    q4_combine_kernel<<<unsigned(T), 256, 0, st>>>(y, wgt, slots, out, mirror ? *mirror : Q4ArMirror{});
     HIP_CHECK(hipGetLastError());
 }
 
@@ -765,7 +780,8 @@ MoeWs ws_layout(int T, int El, int Il, int m, bool shared) {
 }  // namespace
 size_t q4_moe_workspace_bytes(int T, int E_local, int Il, bool with_shared) { return ws_layout(T, E_local, Il, 272, with_shared).total; }
 
-void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st) {
+void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st,
+                    const Q4ArMirror *mirror) {
     static const int big_min = std::getenv("Q4_MOE_BIG_MIN") ? std::atoi(std::getenv("Q4_MOE_BIG_MIN")) : 1024;
     const int El = w.routed.E, Il = w.routed.Il, slots = w.with_shared ? 9 : 8, P = T * slots;
     const MoeWs L = ws_layout(T, El, Il, w.router_rows, w.with_shared);
@@ -798,6 +814,6 @@ void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *works
             q4_down_small(w.routed, w.shared, h8, hs, pl, mt, y, st);
         }
     }
-    q4_moe_combine(y, wgt, slots, T, out, st);
+    q4_moe_combine(y, wgt, slots, T, out, st, mirror);
 }
 }  // namespace behemoth

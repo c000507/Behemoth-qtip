@@ -85,16 +85,49 @@ __global__ __launch_bounds__(1024) void q4_hc_expand_kernel(const uint16_t *__re
     const float inv = stream_inv(ss);
     store_xn(f, inv, gain, threadIdx.x * 8, xn + i);
 }
+// 16-byte store / load at system scope (bypass the L2: coherent with the peer GPU through host memory, no fences needed)
+__device__ __forceinline__ void st_sys16(void *p, uint4 v) {
+    uint64_t *q = static_cast<uint64_t *>(p);
+    __hip_atomic_store(q, (uint64_t(v.y) << 32) | v.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(q + 1, (uint64_t(v.w) << 32) | v.z, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint4 ld_sys16(const void *p) {
+    const uint64_t *q = static_cast<const uint64_t *>(p);
+    const uint64_t a = __hip_atomic_load(q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM), b = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return make_uint4(uint32_t(a), uint32_t(a >> 32), uint32_t(b), uint32_t(b >> 32));
+}
+__device__ __forceinline__ unsigned ld_flag_sys(const unsigned *p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM); }
+// AR: the exchange is part of the kernel (peer_hbase != null): block 0 publishes this rank's flag for round s = *seq (the producer
+// mirrored `own` into the host slot), every block waits for the peer's flag and reads the peer row from its host slot; the last block
+// advances seq.
 __global__ __launch_bounds__(1024) void q4_hc_write_kernel(uint16_t *__restrict__ r, const uint16_t *__restrict__ own,
                                                            const uint16_t *__restrict__ peer, int rank, const float *__restrict__ inj,
-                                                           const uint16_t *__restrict__ gain, uint16_t *__restrict__ xn) {
+                                                           const uint16_t *__restrict__ gain, uint16_t *__restrict__ xn, const char *peer_hbase,
+                                                           long slot_bytes, const unsigned *peer_flag, unsigned *my_flag, unsigned *seq,
+                                                           unsigned *ctr, int nslot) {
     const int t = int(blockIdx.x), s = threadIdx.x >> 8, d = (threadIdx.x & 255) * 8;
     float rv[8], ov[8], pv[8];
     const size_t ri = size_t(t) * W + s * D + d;
     unpack8(*reinterpret_cast<const uint4 *>(r + ri), rv);
     unpack8(*reinterpret_cast<const uint4 *>(own + size_t(t) * D + d), ov);
-    if (peer) unpack8(*reinterpret_cast<const uint4 *>(peer + size_t(t) * D + d), pv);
     const float ij = inj[size_t(t) * HC + s];
+    unsigned rnd = 0;
+    if (peer_hbase) {
+        rnd = *seq;
+        const int slot = int(rnd % unsigned(nslot));
+        if (threadIdx.x == 0) {
+            if (blockIdx.x == 0) {
+                // the producer kernel (previous launch in the stream) wrote the host slot with uncached stores: complete at its end;
+                // a system-scope fence here would write back the whole dirty L2 (10+ us)
+                __threadfence();
+                __hip_atomic_store(my_flag + slot * 16, rnd + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+            while (ld_flag_sys(peer_flag + slot * 16) < rnd + 1) __builtin_amdgcn_s_sleep(1);
+        }
+        __syncthreads();
+        peer = reinterpret_cast<const uint16_t *>(peer_hbase + size_t(slot) * slot_bytes);
+    }
+    if (peer) unpack8(peer_hbase ? ld_sys16(peer + size_t(t) * D + d) : *reinterpret_cast<const uint4 *>(peer + size_t(t) * D + d), pv);
     float nv[8], ss = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -105,6 +138,15 @@ __global__ __launch_bounds__(1024) void q4_hc_write_kernel(uint16_t *__restrict_
     *reinterpret_cast<uint4 *>(r + ri) = pack8(nv);
     const float inv = stream_inv(ss);
     store_xn(nv, inv, gain, s * D + d, xn + ri);
+    if (peer_hbase) {
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0 && atomicAdd(ctr, 1u) == gridDim.x - 1) {
+            *ctr = 0;
+            __threadfence();
+            *seq = rnd + 1;
+        }
+    }
 }
 
 // pre-activations [lo 256 | inject 4 (+12 pad)] = xn . [down; inject]^T, split-K partials. grid (17 | 16 tiles, KS, token tile groups),
@@ -245,7 +287,14 @@ void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint
 }
 void q4_hc_write(uint16_t *r, const uint16_t *own, const uint16_t *peer, int rank, const float *inj, const uint16_t *gain_next, int T,
                  uint16_t *xn, hipStream_t st) {
-    q4_hc_write_kernel<<<unsigned(T), 1024, 0, st>>>(r, own, peer, rank, inj, gain_next, xn);
+    q4_hc_write_kernel<<<unsigned(T), 1024, 0, st>>>(r, own, peer, rank, inj, gain_next, xn, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0);
+    HIP_CHECK(hipGetLastError());
+}
+void q4_hc_write_ar(uint16_t *r, const uint16_t *own, const void *peer_hbase, long slot_bytes, const unsigned *peer_flag, unsigned *my_flag,
+                    unsigned *seq, unsigned *ctr, int nslot, int rank, const float *inj, const uint16_t *gain_next, int T, uint16_t *xn,
+                    hipStream_t st) {
+    q4_hc_write_kernel<<<unsigned(T), 1024, 0, st>>>(r, own, nullptr, rank, inj, gain_next, xn, static_cast<const char *>(peer_hbase), slot_bytes,
+                                                     peer_flag, my_flag, seq, ctr, nslot);
     HIP_CHECK(hipGetLastError());
 }
 }  // namespace behemoth

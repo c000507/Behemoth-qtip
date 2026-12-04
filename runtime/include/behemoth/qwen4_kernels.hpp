@@ -55,6 +55,16 @@ void q4_moe_plan(const int *idx, Q4MoePlan &p, hipStream_t st);
 // order of pairs inside an expert (arbitrary: no output bit depends on it).
 void q4_route_plan(const float *logits, int m, int E_router, int slots, int ep_base, int ep_n, int *idx, float *wgt, Q4MoePlan &p, hipStream_t st);
 
+// Mirror of a bf16 [rows][2048] partial into the all-reduce host slot of the current round (slot = *seq % nslot): the producer kernel
+// (q4_moe_combine, q4_gemm_bf16 with bf16 output) stores its rows both to its device output and to hbase + slot * slot_bytes, then the
+// consumer q4_hc_write_ar publishes the round flag. Device-flag protocol of q_ar_push_b16 / q_ar_pull_copy (flags / counters / seq).
+struct Q4ArMirror {
+    char *hbase = nullptr;
+    long slot_bytes = 0;
+    const unsigned *seq = nullptr;
+    int nslot = 0;
+};
+
 // Expert weights of one layer on one GPU (local shard: intermediate Il = 512 / tp). Layouts (rows x K, row-major):
 //   wgu  [E][2*Il][2048] e4m3 = [gate rows | up rows],  sgu [E][2*Il/128][16] f32 (weight_scale_inv)
 //   wd   [E][2048][Il]   e4m3,                          sd  [E][16][Il/128]    f32
@@ -81,7 +91,7 @@ void q4_down_small_fq(const Q4Experts &r, const Q4Experts &sh, const uint16_t *h
 void q4_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, uint16_t *y,
                  hipStream_t st);
 // out[t] = sum_k wgt[t * slots + k] * y[t * slots + k]   (fixed k order, fp32 sums, one bf16 rounding)
-void q4_moe_combine(const uint16_t *y, const float *wgt, int slots, int T, uint16_t *out, hipStream_t st);
+void q4_moe_combine(const uint16_t *y, const float *wgt, int slots, int T, uint16_t *out, hipStream_t st, const Q4ArMirror *mirror = nullptr);
 
 // Whole layer (single GPU's share of a TP rank; out is the partial to be all-reduced).
 struct Q4MoeWeights {
@@ -95,7 +105,8 @@ struct Q4MoeWeights {
 };
 size_t q4_moe_workspace_bytes(int T, int E_local, int Il, bool with_shared);
 // path: 0 auto (small kernels up to Q4_MOE_BIG_MIN tokens, big above), 1 small, 2 big
-void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st);
+void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st,
+                    const Q4ArMirror *mirror = nullptr);
 
 // ---------------------------------------------------------------------------------------- hyper-connection (HC)
 // 4 streams x 2048 = 8192-wide bf16 residual r[T][8192] (stream s = columns s*2048 ..). One HC module (attn / mlp of a layer,
@@ -122,12 +133,18 @@ void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint
 // and xn = norm(r_new; gain_next) for the HC that reads next.
 void q4_hc_write(uint16_t *r, const uint16_t *own, const uint16_t *peer, int rank, const float *inj, const uint16_t *gain_next, int T,
                  uint16_t *xn, hipStream_t st);
+// TP2 variant that also performs the exchange: publishes this rank's round flag (the producer of `own` mirrored its rows into the host
+// slot, Q4ArMirror), spins on the peer's flag and reads the peer's rows straight from the peer's host slot (no push / pull kernels).
+// own / peer order as q4_hc_write; the last block advances seq.
+void q4_hc_write_ar(uint16_t *r, const uint16_t *own, const void *peer_hbase, long slot_bytes, const unsigned *peer_flag, unsigned *my_flag,
+                    unsigned *seq, unsigned *ctr, int nslot, int rank, const float *inj, const uint16_t *gain_next, int T, uint16_t *xn,
+                    hipStream_t st);
 
 // ------------------------------------------------------------------------------------------- decode bf16 GEMM
 // y[row][j] = sum_k w[j][k] x[row][k], rows 1..64 (weights streamed once: bf16 WMMA, tokens as N, 8 K-split waves per 16 features).
 // y: f32 or (out_bf16) bf16 with row stride ldy (elements). Optional second weight matrix w2 [m2][n] (same x, own output) in the same
 // launch. n % 128, m % 16, ldx % 8.
 void q4_gemm_bf16(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
-                  const uint16_t *w2 = nullptr, int m2 = 0, void *y2 = nullptr, int ldy2 = 0);
+                  const uint16_t *w2 = nullptr, int m2 = 0, void *y2 = nullptr, int ldy2 = 0, const Q4ArMirror *mirror = nullptr);
 
 }  // namespace behemoth
