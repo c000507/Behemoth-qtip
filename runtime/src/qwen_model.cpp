@@ -877,12 +877,39 @@ struct QwenStage {
     size_t dstate_es() const { return std::getenv("QWEN_DSTATE_BF16") ? 2 : 4; }
     size_t ring_n() const { return size_t(cfg.conv_dim()) * cfg.conv_k; }
     size_t dstate_n() const { return size_t(cfg.lin_nv) * cfg.lin_kd * cfg.lin_vd; }
-    size_t snap_bytes() const {  // host layout: per DeltaNet layer [ring f32 | state] + MTP hidden row
+    size_t hrow() const { return cfg.q4 ? size_t(4) * cfg.hidden : size_t(cfg.hidden); }  // hslot / snap_h row width (elements)
+    // qwen4 extra snapshot state (device block): PLE conv ring [9][4H] + the indexer raw-key ring [8][128] of every KV layer (MTP included)
+    DeviceBuffer<uint8_t> snap_x, xstg_x;
+    std::vector<q4::PleSeqState> snap_ple;  // hash context of the GPU snapshot entries
+    size_t snap_xbytes() const {
+        if (!cfg.q4) return 0;
+        size_t b = ple_on ? size_t(9) * 4 * cfg.hidden * 2 : 0;
+        for (int L = l_begin; L < l_end; ++L)
+            if (cfg.is_full(L)) b += size_t(8) * 128 * 2;
+        if (has_mtp) b += size_t(8) * 128 * 2;
+        return b;
+    }
+    size_t pg_xb() const { return cfg.q4 ? q4s_kidx_page_bytes() : 0; }
+    size_t snap_bytes() const {  // host layout: per DeltaNet layer [ring f32 | state] + MTP hidden row (+ qwen4: extra block + 2 hash ids)
         size_t b = 0;
         for (int L = l_begin; L < l_end; ++L)
             if (!cfg.is_full(L)) b += ring_n() * 4 + dstate_n() * dstate_es();
-        if (has_mtp) b += size_t(cfg.hidden) * 2;
+        if (has_mtp) b += hrow() * 2;
+        if (cfg.q4) b += snap_xbytes() + 8;
         return b;
+    }
+    // qwen4 extra state of `slot` <-> block at `blk` (device); dir 0: slot -> block, 1: block -> slot
+    void q4_slot_extra(int slot, uint8_t *blk, bool to_slot, hipStream_t s) {
+        size_t off = 0;
+        auto cp = [&](uint8_t *slot_p, size_t n) {
+            if (to_slot) HIP_CHECK(hipMemcpyAsync(slot_p, blk + off, n, hipMemcpyDeviceToDevice, s));
+            else HIP_CHECK(hipMemcpyAsync(blk + off, slot_p, n, hipMemcpyDeviceToDevice, s));
+            off += n;
+        };
+        if (ple_on) cp(reinterpret_cast<uint8_t *>(ple_hslots.data()) + size_t(slot) * 9 * 4 * cfg.hidden * 2, size_t(9) * 4 * cfg.hidden * 2);
+        for (int L = l_begin; L < l_end; ++L)
+            if (cfg.is_full(L)) cp(reinterpret_cast<uint8_t *>(layers[size_t(L)].idx_ring.data()) + size_t(slot) * 8 * 128 * 2, size_t(8) * 128 * 2);
+        if (has_mtp) cp(reinterpret_cast<uint8_t *>(mtpw.idx_ring.data()) + size_t(slot) * 8 * 128 * 2, size_t(8) * 128 * 2);
     }
     // pieces of a snapshot: (device address of state entry `e`, bytes), host order
     template <class F> void snap_pieces(int e, F f) {
@@ -902,9 +929,13 @@ struct QwenStage {
             HIP_CHECK(hipMemcpyAsync(dst[i++], p, n, hipMemcpyDeviceToDevice, stream));
         });
         if (has_mtp && pos > 0)
-            HIP_CHECK(hipMemcpyAsync(snap_h.data() + size_t(e) * cfg.hidden,
-                                     hslot.data() + (size_t(slot) * HS + size_t((pos - 1) % HS)) * cfg.hidden,
-                                     size_t(cfg.hidden) * 2, hipMemcpyDeviceToDevice, stream));
+            HIP_CHECK(hipMemcpyAsync(snap_h.data() + size_t(e) * hrow(),
+                                     hslot.data() + (size_t(slot) * HS + size_t((pos - 1) % HS)) * hrow(),
+                                     hrow() * 2, hipMemcpyDeviceToDevice, stream));
+        if (cfg.q4) {
+            q4_slot_extra(slot, snap_x.data() + size_t(e) * snap_xbytes(), false, stream);
+            if (ple_on) snap_ple[size_t(e)] = ple_sts[size_t(slot)];
+        }
     }
     void snap_load(int e, int slot, int pos) {
         std::vector<char *> src;
@@ -914,13 +945,27 @@ struct QwenStage {
             HIP_CHECK(hipMemcpyAsync(p, src[i++], n, hipMemcpyDeviceToDevice, stream));
         });
         if (has_mtp && pos > 0)
-            HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(slot) * HS + size_t((pos - 1) % HS)) * cfg.hidden,
-                                     snap_h.data() + size_t(e) * cfg.hidden, size_t(cfg.hidden) * 2,
+            HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(slot) * HS + size_t((pos - 1) % HS)) * hrow(),
+                                     snap_h.data() + size_t(e) * hrow(), hrow() * 2,
                                      hipMemcpyDeviceToDevice, stream));
+        if (cfg.q4) {
+            q4_slot_extra(slot, snap_x.data() + size_t(e) * snap_xbytes(), true, stream);
+            if (ple_on) ple_sts[size_t(slot)] = snap_ple[size_t(e)];
+        }
     }
     // MTP K/V of position pos = (hidden of pos from hslot, token tok): what the prefill writes for
     // a chunk's last row, for a sequence resumed at pos + 1
     void mtp_kv_row(int slot, int pos, int tok) {
+        if (cfg.q4) {
+            const int H4 = 4 * cfg.hidden;
+            HIP_CHECK(hipMemcpyAsync(q4_r.data(), hslot.data() + (size_t(slot) * HS + size_t(pos % HS)) * H4, size_t(H4) * 2, hipMemcpyDeviceToDevice, stream));
+            const int old = next0;
+            next0 = tok;
+            const int dummy_tok = 0;
+            q4_mtp_prefill_rows(&dummy_tok, 1, std::vector<Seg>{{slot, pos, 0, 1}});
+            next0 = old;
+            return;
+        }
         const QwenRuntimeConfig &c = cfg;
         const int H = c.hidden, A = c.nq * c.hd, Wq = c.nq * 2 * c.hd, Wk = c.nkv * c.hd, Wf = Wq + 2 * Wk;
         HIP_CHECK(hipMemcpyAsync(mh.data(), hslot.data() + (size_t(slot) * HS + size_t(pos % HS)) * H, size_t(H) * 2,
@@ -962,11 +1007,16 @@ struct QwenStage {
         std::vector<QPageLayer> t;
         for (LayerW *w : kv_layers())
             t.push_back({w->kc.data(), w->vc.data(), reinterpret_cast<uint8_t *>(w->ksc.data()),
-                         reinterpret_cast<uint8_t *>(w->vsc.data())});
+                         reinterpret_cast<uint8_t *>(w->vsc.data()), cfg.q4 ? reinterpret_cast<uint8_t *>(w->kidx.data()) : nullptr});
         n_xlayers = int(t.size());
         xlayers.resize(t.size());
         HIP_CHECK(hipMemcpy(xlayers.data(), t.data(), t.size() * sizeof(QPageLayer), hipMemcpyHostToDevice));
-        snap_h.resize(size_t(std::max(1, n_snap)) * cfg.hidden);
+        snap_h.resize(size_t(std::max(1, n_snap)) * hrow());
+        if (cfg.q4) {
+            snap_x.resize(size_t(std::max(1, n_snap)) * std::max<size_t>(1, snap_xbytes()));
+            xstg_x.resize(std::max<size_t>(1, snap_xbytes()));
+            snap_ple.assign(size_t(std::max(1, n_snap)), q4::PleSeqState{});
+        }
     }
     char *host_page(int p) const {
         return hblocks.at(size_t(p) / HBLK) + (size_t(p) % HBLK) * page_bytes();
@@ -998,7 +1048,7 @@ struct QwenStage {
             };
             if (save) {
                 HIP_CHECK(hipStreamWaitEvent(xs, xfree[b], 0));
-                q_kv_pack_pages(xlayers.data(), n_xlayers, list, pg_kb(), pg_vb(), pg_sb(), stg, false, xs);
+                q_kv_pack_pages(xlayers.data(), n_xlayers, list, pg_kb(), pg_vb(), pg_sb(), stg, false, xs, pg_xb());
                 HIP_CHECK(hipEventRecord(xready[b], xs));
                 HIP_CHECK(hipStreamWaitEvent(xc, xready[b], 0));
                 copies();
@@ -1008,7 +1058,7 @@ struct QwenStage {
                 copies();
                 HIP_CHECK(hipEventRecord(xready[b], xc));
                 HIP_CHECK(hipStreamWaitEvent(xs, xready[b], 0));
-                q_kv_pack_pages(xlayers.data(), n_xlayers, list, pg_kb(), pg_vb(), pg_sb(), stg, true, xs);
+                q_kv_pack_pages(xlayers.data(), n_xlayers, list, pg_kb(), pg_vb(), pg_sb(), stg, true, xs, pg_xb());
                 HIP_CHECK(hipEventRecord(xfree[b], xs));
             }
         }
@@ -1031,12 +1081,32 @@ struct QwenStage {
             off += n;
         });
         if (has_mtp) {
-            const size_t hb = size_t(cfg.hidden) * 2;
+            const size_t hb = hrow() * 2;
             if (save)
-                HIP_CHECK(hipMemcpyAsync(hp + off, snap_h.data() + size_t(e_or_slot) * cfg.hidden, hb, hipMemcpyDeviceToHost, xc));
+                HIP_CHECK(hipMemcpyAsync(hp + off, snap_h.data() + size_t(e_or_slot) * hrow(), hb, hipMemcpyDeviceToHost, xc));
             else if (pos > 0)
-                HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(e_or_slot) * HS + size_t((pos - 1) % HS)) * cfg.hidden, hp + off,
+                HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(e_or_slot) * HS + size_t((pos - 1) % HS)) * hrow(), hp + off,
                                          hb, hipMemcpyHostToDevice, xc));
+            off += hb;
+        }
+        if (cfg.q4) {
+            const size_t xb = snap_xbytes();
+            if (save) {
+                HIP_CHECK(hipMemcpyAsync(hp + off, snap_x.data() + size_t(e_or_slot) * xb, xb, hipMemcpyDeviceToHost, xc));
+                if (ple_on) {
+                    int32_t ids[2] = {snap_ple[size_t(e_or_slot)].prev[0], snap_ple[size_t(e_or_slot)].prev[1]};
+                    std::memcpy(hp + off + xb, ids, 8);
+                }
+            } else {
+                HIP_CHECK(hipMemcpyAsync(xstg_x.data(), hp + off, xb, hipMemcpyHostToDevice, xc));
+                q4_slot_extra(e_or_slot, xstg_x.data(), true, xc);
+                if (ple_on) {
+                    int32_t ids[2];
+                    std::memcpy(ids, hp + off + xb, 8);
+                    ple_sts[size_t(e_or_slot)].prev[0] = ids[0];
+                    ple_sts[size_t(e_or_slot)].prev[1] = ids[1];
+                }
+            }
         }
         HIP_CHECK(hipEventRecord(done, xc));
     }
