@@ -595,6 +595,7 @@ struct QwenStage {
     void load_q4(const std::filesystem::path &dir);
     void forward_chunk_q4(const int *tokens_h, int rows, int slot, int pos0);
     void q4_ar(const uint16_t *own, uint16_t *peer, int rows);
+    int q4_split_parts(int rows) const;                               // qwen4_prefill.inc: split prefill pass (0 = single pass)
     void q4_alloc_slots(int slots);
     void q4_decode_prepare(int B, int pass, int T);
     // MTP (hybrid QSA + MoE layer on the 4-stream residual)
@@ -651,6 +652,8 @@ struct QwenStage {
     std::vector<hipEvent_t> ev_a, ev_d;   // projections done -> scan, scan done -> out-projection (per part)
     int split_parts(int rows) const;
     void ar_round_start(ArRnd &r, int r0, int nr);
+    void q4_round_start(ArRnd &r, int r0, int nr);
+    void forward_layers_q4_split(const int *tokens_h, int rows, const std::vector<Seg> &sv, int parts);
     // fuse_ln: zero-centred norm weight of the NEXT op (fp8 / fp4 fused linears): the add and norm + quant run as one kernel
     // (returns true: h_norm / xq8 / xqs hold the part's normalised + quantised rows)
     bool ar_round_finish(ArRnd &r, const uint16_t *fuse_ln = nullptr);
@@ -1403,6 +1406,7 @@ void QwenStage::run_linear(const Linear &L, const uint16_t *x, int ldx, int rows
 }
 
 #include "qwen4_stage.inc"
+#include "qwen4_prefill.inc"
 
 void QwenStage::load(const std::filesystem::path &dir) {
     if (cfg.q4) {
