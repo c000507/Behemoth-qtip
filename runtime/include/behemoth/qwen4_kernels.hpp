@@ -16,13 +16,18 @@ namespace behemoth {
 constexpr int Q4_HIDDEN = 2048;
 constexpr int Q4_TOPK = 8;
 
-// Routing plan of one MoE layer: tokens sorted by expert. All arrays live in one caller-provided device buffer
-// (q4_moe_plan_bytes / q4_moe_plan_layout): no allocation inside the launch functions (graph-capture safe).
+// Pair slots of a token: the 8 routed experts, then (optionally) the shared expert as slot 8 with weight sigmoid(gate).
+// Everything below works on pairs (token, slot): pair index = token * slots + slot.
+//
+// Routing plan of one MoE layer: pairs sorted by expert (the shared expert is expert id Er = number of local routed
+// experts, holding all tokens). All arrays live in one caller-provided device buffer (q4_moe_plan_bytes /
+// q4_moe_plan_layout): no allocation inside the launch functions (graph-capture safe). Pairs with idx < 0 (experts that
+// live on another GPU in the expert-parallel layout) are dropped.
 struct Q4MoePlan {
-    int T = 0, P = 0, E = 0, tm = 0, nb = 0, maxtiles = 0;
+    int T = 0, P = 0, E = 0, tm = 0, nb = 0, maxtiles = 0;  // E = routed + shared experts of the plan
     int *counts = nullptr;   // [E] pairs per expert
     int *offs = nullptr;     // [E + 1] exclusive scan of counts
-    int *perm = nullptr;     // [P] sorted position -> pair index (token * 8 + k); order inside an expert = pair order
+    int *perm = nullptr;     // [P] sorted position -> pair index; order inside an expert = pair order
     int *tile_e = nullptr;   // [maxtiles] expert of tile
     int *tile_s = nullptr;   // [maxtiles] first sorted position of the tile
     int *tile_n = nullptr;   // [maxtiles] rows (<= tm)
@@ -30,56 +35,67 @@ struct Q4MoePlan {
     int *hist = nullptr;     // [nb][E] scratch
     int *blkoff = nullptr;   // [nb][E] scratch
 };
-size_t q4_moe_plan_bytes(int T, int E, int tm);
-void q4_moe_plan_layout(Q4MoePlan &p, void *base, int T, int E, int tm);
+// E: experts of the plan (<= 512), P = T * slots pairs
+size_t q4_moe_plan_bytes(int T, int slots, int E, int tm);
+void q4_moe_plan_layout(Q4MoePlan &p, void *base, int T, int slots, int E, int tm);
 
 // Router: logits[T][m] = x . w^T (bf16 WMMA, fp32 accumulate, rounded to bf16 like HF's bf16 Linear). w = bf16 [m][2048]:
 // rows 0..E-1 the router, row E the shared_expert_gate, the rest zero (m multiple of 16; the loader appends the rows).
 void q4_router_logits(const uint16_t *x, int ldx, int T, const uint16_t *w, int m, float *logits, hipStream_t st);
-// softmax over the first E logits (fp32), top-8 by probability (descending, ties -> lower index), renormalised;
-// sgate[t] = sigmoid(logits[t][E]).
-void q4_router_topk(const float *logits, int m, int E, int T, int *idx, float *wgt, float *sgate, hipStream_t st);
-// idx [T*8] -> plan (counting sort, deterministic; tiles of tm rows for the grouped GEMMs)
+// softmax over the first E logits (fp32), top-8 by probability (descending, ties -> lower index), renormalised. Writes
+// idx[t * slots + k] / wgt[t * slots + k] for k < 8; slots == 9: slot 8 = shared expert, idx = ep_n (or E when ep_n == 0),
+// wgt = sigmoid(logits[t][E]). Expert-parallel: ids are mapped to local ids e - ep_base (or -1 when not in
+// [ep_base, ep_base + ep_n)).
+void q4_router_topk(const float *logits, int m, int E, int T, int slots, int ep_base, int ep_n, int *idx, float *wgt, hipStream_t st);
+// idx [T * slots] -> plan (counting sort, deterministic; tiles of tm rows for the grouped GEMMs). One launch for T * slots <=
+// 2048 pairs, three above.
 void q4_moe_plan(const int *idx, Q4MoePlan &p, hipStream_t st);
-// single "expert" holding tokens 0..T-1 in order (shared expert)
-void q4_moe_plan_identity(Q4MoePlan &p, hipStream_t st);
+
+// q4_router_topk + q4_moe_plan in one launch when T * slots <= 4096 (decode), otherwise the two calls. Same outputs up to the
+// order of pairs inside an expert (arbitrary: no output bit depends on it).
+void q4_route_plan(const float *logits, int m, int E_router, int slots, int ep_base, int ep_n, int *idx, float *wgt, Q4MoePlan &p, hipStream_t st);
 
 // Expert weights of one layer on one GPU (local shard: intermediate Il = 512 / tp). Layouts (rows x K, row-major):
 //   wgu  [E][2*Il][2048] e4m3 = [gate rows | up rows],  sgu [E][2*Il/128][16] f32 (weight_scale_inv)
 //   wd   [E][2048][Il]   e4m3,                          sd  [E][16][Il/128]    f32
-// Il % 128 == 0. TP2 shards Il 512 -> 256 (gate/up: rows [r*256, +256) of each, down: columns [r*256, +256) -> the
-// 128x128 scale blocks stay whole); the down output is a partial sum.
+// Il % 128 == 0, Il <= 512. TP2 shards Il 512 -> 256 (gate/up: rows [r*256, +256) of each, down: columns [r*256, +256) ->
+// the 128x128 scale blocks stay whole); the down output is a partial sum. The shared expert has the same layout with E = 1
+// (bf16 weights re-quantised to fp8 at load); expert id Er of a plan selects it.
 struct Q4Experts {
     const uint8_t *wgu = nullptr, *wd = nullptr;
     const float *sgu = nullptr, *sd = nullptr;
     int E = 256, Il = 256;
 };
-// h[pos][Il] = bf16(silu(bf16(gate)) * bf16(up)), x8 / xs: q_act_quant rows of the tokens (row = perm[pos] / tokdiv).
+// h[pos][Il] = bf16(silu(bf16(gate)) * bf16(up)), x8 / xs: q_act_quant rows of the tokens (row = perm[pos] / slots).
 // small: decode-shaped (tile rows tm = 16 * MT, MT in {1,2,4}; plan with tm = 16 * MT), weights streamed by 8 K-split
 // waves per 16 features; big: prefill-shaped (tm = 128, WMMA 128x128 tiles through LDS).
-void q4_gateup_small(const Q4Experts &w, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int tokdiv, int mt,
+void q4_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots, int mt,
                      uint16_t *h, hipStream_t st);
-void q4_gateup_big(const Q4Experts &w, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int tokdiv, uint16_t *h,
-                   hipStream_t st);
+void q4_gateup_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots,
+                   uint16_t *h, hipStream_t st);
 // y[perm[pos]][2048] = bf16(down_e . h[pos]) (h8 / hs: q_act_quant of h, row = pos)
-void q4_down_small(const Q4Experts &w, const uint8_t *h8, const float *hs, const Q4MoePlan &p, int mt, uint16_t *y,
+void q4_down_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, int mt, uint16_t *y,
                    hipStream_t st);
-void q4_down_big(const Q4Experts &w, const uint8_t *h8, const float *hs, const Q4MoePlan &p, uint16_t *y, hipStream_t st);
-// out[t] = sum_k wgt[t][k] * y[t*8+k] + sgate[t] * ys[t]   (fixed k order, fp32 sums, one bf16 rounding); ys may be null
-void q4_moe_combine(const uint16_t *y, const float *wgt, const uint16_t *ys, const float *sgate, int T, uint16_t *out,
-                    hipStream_t st);
+// same with the quantisation of h fused into the kernel (h: the bf16 rows q4_gateup_* wrote): bit-identical to q_act_quant + q4_down_small
+void q4_down_small_fq(const Q4Experts &r, const Q4Experts &sh, const uint16_t *h, const Q4MoePlan &p, int mt, uint16_t *y, hipStream_t st);
+void q4_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, uint16_t *y,
+                 hipStream_t st);
+// out[t] = sum_k wgt[t * slots + k] * y[t * slots + k]   (fixed k order, fp32 sums, one bf16 rounding)
+void q4_moe_combine(const uint16_t *y, const float *wgt, int slots, int T, uint16_t *out, hipStream_t st);
 
 // Whole layer (single GPU's share of a TP rank; out is the partial to be all-reduced).
 struct Q4MoeWeights {
-    const uint16_t *router = nullptr;  // [router_rows][2048] bf16 (rows 0..E-1 router, row E shared gate, zero pad)
+    const uint16_t *router = nullptr;  // [router_rows][2048] bf16 (rows 0..E_global-1 router, row E_global shared gate, zero pad)
     int router_rows = 272;
-    Q4Experts routed;                  // E experts
-    Q4Experts shared;                  // E = 1 (the shared expert, fp8 re-quantised at load; same layouts)
+    int E_global = 256;                // router experts
+    Q4Experts routed;                  // local routed experts (E = E_global for TP, E_global / ep for expert parallel)
+    Q4Experts shared;                  // E = 1 (shared expert)
+    bool with_shared = true;           // false: this rank does not compute the shared expert (EP: rank 1)
+    int ep_base = 0;                   // expert parallel: first global expert id of this rank (routed.E local experts)
 };
-size_t q4_moe_workspace_bytes(int T, int E, int Il);
-// path: 0 auto (small kernels with tm = min(64, ..) up to Q4_MOE_BIG_MIN tokens, big above), 1 small, 2 big
-void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path,
-                    hipStream_t st);
+size_t q4_moe_workspace_bytes(int T, int E_local, int Il, bool with_shared);
+// path: 0 auto (small kernels up to Q4_MOE_BIG_MIN tokens, big above), 1 small, 2 big
+void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st);
 
 // ---------------------------------------------------------------------------------------- hyper-connection (HC)
 // 4 streams x 2048 = 8192-wide bf16 residual r[T][8192] (stream s = columns s*2048 ..). One HC module (attn / mlp of a layer,
@@ -89,21 +105,22 @@ void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *works
 //   lo   = bf16(silu((xn . down^T) / 4)),  gate = sigmoid(lo . up^T)
 //   mixed[d] = bf16( (1/4) * sum_s gate[s*2048+d] * xn[s*2048+d] )           -> block input
 //   inj[s]   = 2 * sigmoid((xn . inject[s]) / 4)                              -> r[s] += y * inj[s] after the block
+// The normalised stream xn[T][8192] is materialised once by the kernel that last wrote r (q4_hc_norm / q4_hc_expand /
+// q4_hc_write, with the gain of the HC that reads next) and consumed by q4_hc_read: no norm recomputation in the GEMMs.
 struct Q4Hc {
     const uint16_t *gain = nullptr, *down = nullptr, *up = nullptr, *inject = nullptr;
 };
 constexpr int Q4_HC_SPLITK = 8;
-size_t q4_hc_workspace_bytes(int T);  // partials + lo + inj
-// per-stream inverse rms of r: inv[T][4] (the writer kernel below produces these for the next HC; this one starts a chain)
-void q4_hc_stats(const uint16_t *r, int T, float *inv, hipStream_t st);
-// r[t][s*2048 + d] = x[t][d] for all s (embedding), plus its stats
-void q4_hc_expand(const uint16_t *x, int T, uint16_t *r, float *inv, hipStream_t st);
-// read: mixed[T][2048] bf16 and inj[T][4] f32 (null for the final mixer). inv from the previous write / stats.
-void q4_hc_read(const Q4Hc &hc, const uint16_t *r, const float *inv, int T, void *workspace, uint16_t *mixed, float *inj,
-                hipStream_t st);
-// write: r[t][s*2048+d] = bf16(r + y * inj[t][s]) with y = own + peer (fixed order, rank 0: own + peer; peer may be null)
-// and the stats of the new r for the next HC (inv_out[T][4]).
-void q4_hc_write(uint16_t *r, const uint16_t *own, const uint16_t *peer, int rank, const float *inj, int T, float *inv_out,
-                 hipStream_t st);
+size_t q4_hc_workspace_bytes(int T);  // partials + lo
+// xn = norm(r; gain)  (starts a chain, e.g. after the PLE injection modified r outside)
+void q4_hc_norm(const uint16_t *r, const uint16_t *gain, int T, uint16_t *xn, hipStream_t st);
+// r[t][s*2048 + d] = x[t][d] for all s (embedding), plus xn = norm(r; gain)
+void q4_hc_expand(const uint16_t *x, const uint16_t *gain, int T, uint16_t *r, uint16_t *xn, hipStream_t st);
+// read: mixed[T][2048] bf16 and inj[T][4] f32 (null for the final mixer)
+void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint16_t *mixed, float *inj, hipStream_t st);
+// write: r[t][s*2048+d] = bf16(r + y * inj[t][s]) with y = own + peer (fixed order, rank 0: own + peer; peer may be null),
+// and xn = norm(r_new; gain_next) for the HC that reads next.
+void q4_hc_write(uint16_t *r, const uint16_t *own, const uint16_t *peer, int rank, const float *inj, const uint16_t *gain_next, int T,
+                 uint16_t *xn, hipStream_t st);
 
 }  // namespace behemoth

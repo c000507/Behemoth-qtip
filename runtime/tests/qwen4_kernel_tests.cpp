@@ -169,74 +169,83 @@ static double silu_d(double x) { return x / (1.0 + std::exp(-x)); }
 
 // ------------------------------------------------------------------------------------------------------ router + plan
 static void test_router_plan(int T, int E, std::mt19937 &rng) {
-    const int m = 272;
+    const int m = 272, slots = 9;
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<uint16_t> x(size_t(T) * 2048), w(size_t(m) * 2048, 0);
     for (auto &v : x) v = f2bf(nd(rng) * 2.f);
     for (size_t i = 0; i < size_t(E + 1) * 2048; ++i) w[i] = f2bf(nd(rng) * 0.03f);
     DeviceBuffer<uint16_t> dx, dw;
-    DeviceBuffer<float> dl(size_t(T) * m), dwg(size_t(T) * 8), dsg{size_t(T)};
-    DeviceBuffer<int> didx(size_t(T) * 8);
+    DeviceBuffer<float> dl(size_t(T) * m), dwg(size_t(T) * slots);
+    DeviceBuffer<int> didx(size_t(T) * slots), didx_ep(size_t(T) * 8);
+    DeviceBuffer<float> dwg_ep(size_t(T) * 8);
     dx.upload(x);
     dw.upload(w);
     q4_router_logits(dx.data(), 2048, T, dw.data(), m, dl.data(), nullptr);
-    q4_router_topk(dl.data(), m, E, T, didx.data(), dwg.data(), dsg.data(), nullptr);
+    q4_router_topk(dl.data(), m, E, T, slots, 0, 0, didx.data(), dwg.data(), nullptr);
+    q4_router_topk(dl.data(), m, E, T, 8, E / 2, E / 2, didx_ep.data(), dwg_ep.data(), nullptr);  // expert-parallel rank 1
     HIP_CHECK(hipDeviceSynchronize());
     auto lg = dl.download();
     auto idx = didx.download();
     auto wg = dwg.download();
-    auto sg = dsg.download();
+    auto idx_ep = didx_ep.download();
     Err el, ew, es;
-    int setbad = 0, ordbad = 0;
+    int setbad = 0, ordbad = 0, epbad = 0;
     for (int t = 0; t < T; ++t) {
         for (int e = 0; e <= E; ++e) {
             double a = 0;
             for (int k = 0; k < 2048; ++k) a += double(bf2f(x[size_t(t) * 2048 + k])) * double(bf2f(w[size_t(e) * 2048 + k]));
             const double g = lg[size_t(t) * m + e];
-            // fp32-accumulated then bf16-rounded: within one bf16 ulp of the exact value
             el.add(g, rbf(a));
             if (std::fabs(g - a) > std::fabs(a) * 0.0079 + 1e-6) ++setbad;  // > 1 bf16 ulp (2^-7)
         }
-        // top-8 from the GPU logits in double
-        std::vector<double> p(E);
+        std::vector<double> p(size_t(E) + 0);
         double mx = -1e30, sum = 0;
         for (int e = 0; e < E; ++e) mx = std::max(mx, double(lg[size_t(t) * m + e]));
         for (int e = 0; e < E; ++e) sum += (p[size_t(e)] = std::exp(double(lg[size_t(t) * m + e]) - mx));
         for (auto &v : p) v /= sum;
-        std::vector<int> ord(E);
+        std::vector<int> ord(size_t(E) + 0);
         for (int e = 0; e < E; ++e) ord[size_t(e)] = e;
         std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return p[size_t(a)] > p[size_t(b)]; });
         double tot = 0;
         for (int k = 0; k < 8; ++k) tot += p[size_t(ord[size_t(k)])];
         for (int k = 0; k < 8; ++k) {
-            ordbad += idx[size_t(t) * 8 + k] != ord[size_t(k)];
-            ew.add(wg[size_t(t) * 8 + k], p[size_t(ord[size_t(k)])] / tot);
+            ordbad += idx[size_t(t) * slots + k] != ord[size_t(k)];
+            ew.add(wg[size_t(t) * slots + k], p[size_t(ord[size_t(k)])] / tot);
+            const int e = ord[size_t(k)] - E / 2;
+            epbad += idx_ep[size_t(t) * 8 + k] != (e >= 0 && e < E / 2 ? e : -1);
         }
-        es.add(sg[size_t(t)], 1.0 / (1.0 + std::exp(-double(lg[size_t(t) * m + E]))));
+        ordbad += idx[size_t(t) * slots + 8] != E;
+        es.add(wg[size_t(t) * slots + 8], 1.0 / (1.0 + std::exp(-double(lg[size_t(t) * m + E]))));
     }
     CHECK(setbad == 0, "router T %d: %d logits further than 1 bf16 ulp from the double reference", T, setbad);
     CHECK(ordbad == 0, "router T %d: %d top-8 slots differ from the CPU softmax/top-k of the same logits", T, ordbad);
+    CHECK(epbad == 0, "router T %d: %d expert-parallel ids wrong", T, epbad);
     CHECK(ew.maxabs < 2e-6, "router T %d: weight error %.3g", T, ew.maxabs);
     CHECK(es.maxabs < 2e-6, "router T %d: shared gate error %.3g", T, es.maxabs);
-    std::printf("router T %d E %d: logit err %.3g (max rel %.2e), top-8 ids exact, weight err %.2g, shared gate err %.2g\n", T, E, el.maxabs,
-                el.rel_max(), ew.maxabs, es.maxabs);
+    std::printf("router T %d E %d: logit err %.3g (max rel %.2e), top-8 ids exact (+ shared slot, EP remap), weight err %.2g, shared gate err %.2g\n", T,
+                E, el.maxabs, el.rel_max(), ew.maxabs, es.maxabs);
 }
-// plan: counting sort vs std::stable_sort; tiles. skew: fraction of pairs drawn from 4 hot experts
-static void test_plan(int T, int E, int tm, double skew, std::mt19937 &rng) {
-    std::vector<int> idx(size_t(T) * 8);
+// plan: counting sort vs std::stable_sort; tiles. E experts in the plan (slots 9: the last one is the shared expert), skew: fraction of
+// routed pairs drawn from 4 hot experts, drop: fraction of pairs set to -1
+static void test_plan(int T, int slots, int E, int tm, double skew, double drop, std::mt19937 &rng) {
+    const int P = T * slots, Er = slots == 9 ? E - 1 : E;
+    std::vector<int> idx(size_t(P) + 0);
     for (int t = 0; t < T; ++t) {
         std::vector<int> pick;
         while (pick.size() < 8) {
-            const int e = (std::uniform_real_distribution<double>(0, 1)(rng) < skew) ? int(rng() % std::min(4, E)) : int(rng() % E);
+            const int e = (std::uniform_real_distribution<double>(0, 1)(rng) < skew) ? int(rng() % std::min(4, Er)) : int(rng() % Er);
             if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
         }
-        for (int k = 0; k < 8; ++k) idx[size_t(t) * 8 + k] = pick[size_t(k)];
+        for (int k = 0; k < 8; ++k) idx[size_t(t) * slots + k] = pick[size_t(k)];
+        if (slots == 9) idx[size_t(t) * slots + 8] = Er;
     }
+    for (auto &e : idx)
+        if (std::uniform_real_distribution<double>(0, 1)(rng) < drop) e = -1;
     DeviceBuffer<int> didx;
     didx.upload(idx);
-    DeviceBuffer<char> dws(q4_moe_plan_bytes(T, E, tm));
+    DeviceBuffer<char> dws(q4_moe_plan_bytes(T, slots, E, tm));
     Q4MoePlan p;
-    q4_moe_plan_layout(p, dws.data(), T, E, tm);
+    q4_moe_plan_layout(p, dws.data(), T, slots, E, tm);
     q4_moe_plan(didx.data(), p, nullptr);
     HIP_CHECK(hipDeviceSynchronize());
     auto dl = [&](const int *d, size_t n) {
@@ -244,15 +253,26 @@ static void test_plan(int T, int E, int tm, double skew, std::mt19937 &rng) {
         HIP_CHECK(hipMemcpy(v.data(), d, n * 4, hipMemcpyDeviceToHost));
         return v;
     };
-    auto counts = dl(p.counts, size_t(E)), offs = dl(p.offs, size_t(E) + 1), perm = dl(p.perm, size_t(T) * 8);
+    auto counts = dl(p.counts, size_t(E)), offs = dl(p.offs, size_t(E) + 1), perm = dl(p.perm, size_t(P));
     auto nt = dl(p.ntiles, 1);
     auto te = dl(p.tile_e, size_t(p.maxtiles)), ts = dl(p.tile_s, size_t(p.maxtiles)), tn = dl(p.tile_n, size_t(p.maxtiles));
-    std::vector<int> ord(idx.size());
-    for (size_t i = 0; i < ord.size(); ++i) ord[i] = int(i);
+    std::vector<int> ord;
+    for (int i = 0; i < P; ++i)
+        if (idx[size_t(i)] >= 0) ord.push_back(i);
     std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return idx[size_t(a)] < idx[size_t(b)]; });
-    bool ok = true;
-    for (size_t i = 0; i < ord.size(); ++i) ok = ok && perm[i] == ord[i];
-    CHECK(ok, "plan T %d E %d: sorted permutation differs from stable sort", T, E);
+    bool ok = true;  // order inside an expert is arbitrary (atomics): compare each expert's segment as a set
+    {
+        size_t b = 0;
+        for (int e = 0; e < E; ++e) {
+            size_t c = 0;
+            while (b + c < ord.size() && idx[size_t(ord[b + c])] == e) ++c;
+            std::vector<int> seg(perm.begin() + long(b), perm.begin() + long(b + c));
+            std::sort(seg.begin(), seg.end());
+            for (size_t i = 0; i < c; ++i) ok = ok && seg[i] == ord[b + i];
+            b += c;
+        }
+    }
+    CHECK(ok, "plan T %d E %d: permutation differs from the stable sort (as per-expert sets)", T, E);
     int ntile_ref = 0, bad = 0, pos = 0;
     for (int e = 0; e < E; ++e) {
         const int c = int(std::count(idx.begin(), idx.end(), e));
@@ -265,7 +285,8 @@ static void test_plan(int T, int E, int tm, double skew, std::mt19937 &rng) {
     }
     bad += offs[size_t(E)] != pos || nt[0] != ntile_ref;
     CHECK(bad == 0, "plan T %d E %d tm %d: %d counts / offsets / tiles wrong", T, E, tm, bad);
-    std::printf("plan T %d E %d tm %d skew %.1f: %d tiles (max %d) matches the stable counting sort\n", T, E, tm, skew, nt[0], p.maxtiles);
+    std::printf("plan T %d slots %d E %d tm %d skew %.1f drop %.1f (%s): %d tiles (max %d) matches the stable counting sort\n", T, slots, E, tm, skew, drop,
+                P <= 2048 ? "1 launch" : "3 launches", nt[0], p.maxtiles);
 }
 
 // ------------------------------------------------------------------------------------------------------------- MoE
@@ -275,7 +296,7 @@ struct MoeCase {
 };
 static void test_moe(const MoeCase &c, const HostExperts &re, const HostExperts &se, const DevExperts &dre, const DevExperts &dse,
                      std::mt19937 &rng) {
-    const int T = c.T, E = c.E, Il = c.Il, P = T * 8, m = 272;
+    const int T = c.T, E = c.E, Il = c.Il, slots = 9, P = T * slots, m = 272;
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<uint16_t> x(size_t(T) * 2048), rw(size_t(m) * 2048, 0);
     for (auto &v : x) v = f2bf(nd(rng) * 1.5f);
@@ -286,47 +307,36 @@ static void test_moe(const MoeCase &c, const HostExperts &re, const HostExperts 
     const bool big = c.path == 2;
     const int mt = T <= 16 ? 1 : (T <= 32 ? 2 : 4), tm = big ? 128 : 16 * mt;
     // manual pipeline with all intermediates
-    DeviceBuffer<uint8_t> x8(size_t(T) * 2048), h8(size_t(P) * Il), h8s(size_t(T) * Il);
-    DeviceBuffer<float> xs(size_t(T) * 16), logits(size_t(T) * m), wgt{size_t(P)}, sg{size_t(T)}, hs(size_t(P) * Il / 128),
-        hss(size_t(T) * Il / 128);
+    DeviceBuffer<uint8_t> x8{size_t(T) * 2048}, h8{size_t(P) * Il};
+    DeviceBuffer<float> xs{size_t(T) * 16}, logits{size_t(T) * m}, wgt{size_t(P)}, hs{size_t(P) * Il / 128};
     DeviceBuffer<int> idx{size_t(P)};
-    DeviceBuffer<uint16_t> h(size_t(P) * Il), y(size_t(P) * 2048), hS(size_t(T) * Il), yS(size_t(T) * 2048), out(size_t(T) * 2048),
-        out2(size_t(T) * 2048);
-    DeviceBuffer<char> pw(q4_moe_plan_bytes(T, E, tm)), ps(q4_moe_plan_bytes(T, 1, tm));
-    DeviceBuffer<int> sperm{size_t(T)};
-    Q4MoePlan pr, pls;
-    q4_moe_plan_layout(pr, pw.data(), T, E, tm);
-    q4_moe_plan_layout(pls, ps.data(), T, 1, tm);
-    pls.perm = sperm.data();
+    DeviceBuffer<uint16_t> h{size_t(P) * Il}, y{size_t(P) * 2048}, out{size_t(T) * 2048}, out2{size_t(T) * 2048};
+    DeviceBuffer<char> pw{q4_moe_plan_bytes(T, slots, E + 1, tm)};
+    Q4MoePlan pl;
+    q4_moe_plan_layout(pl, pw.data(), T, slots, E + 1, tm);
     const Q4Experts qr = dre.view(E, Il), qs = dse.view(1, Il);
     q_act_quant(dx.data(), 2048, T, 2048, x8.data(), xs.data(), nullptr);
     q4_router_logits(dx.data(), 2048, T, drw.data(), m, logits.data(), nullptr);
-    q4_router_topk(logits.data(), m, E, T, idx.data(), wgt.data(), sg.data(), nullptr);
-    q4_moe_plan(idx.data(), pr, nullptr);
-    q4_moe_plan_identity(pls, nullptr);
+    q4_router_topk(logits.data(), m, E, T, slots, 0, 0, idx.data(), wgt.data(), nullptr);
+    q4_moe_plan(idx.data(), pl, nullptr);
     if (big) {
-        q4_gateup_big(qr, x8.data(), xs.data(), pr, 8, h.data(), nullptr);
+        q4_gateup_big(qr, qs, x8.data(), xs.data(), pl, slots, h.data(), nullptr);
         q_act_quant(h.data(), Il, P, Il, h8.data(), hs.data(), nullptr);
-        q4_down_big(qr, h8.data(), hs.data(), pr, y.data(), nullptr);
-        q4_gateup_big(qs, x8.data(), xs.data(), pls, 1, hS.data(), nullptr);
-        q_act_quant(hS.data(), Il, T, Il, h8s.data(), hss.data(), nullptr);
-        q4_down_big(qs, h8s.data(), hss.data(), pls, yS.data(), nullptr);
+        q4_down_big(qr, qs, h8.data(), hs.data(), pl, y.data(), nullptr);
     } else {
-        q4_gateup_small(qr, x8.data(), xs.data(), pr, 8, mt, h.data(), nullptr);
+        q4_gateup_small(qr, qs, x8.data(), xs.data(), pl, slots, mt, h.data(), nullptr);
         q_act_quant(h.data(), Il, P, Il, h8.data(), hs.data(), nullptr);
-        q4_down_small(qr, h8.data(), hs.data(), pr, mt, y.data(), nullptr);
-        q4_gateup_small(qs, x8.data(), xs.data(), pls, 1, mt, hS.data(), nullptr);
-        q_act_quant(hS.data(), Il, T, Il, h8s.data(), hss.data(), nullptr);
-        q4_down_small(qs, h8s.data(), hss.data(), pls, mt, yS.data(), nullptr);
+        q4_down_small(qr, qs, h8.data(), hs.data(), pl, mt, y.data(), nullptr);
     }
-    q4_moe_combine(y.data(), wgt.data(), yS.data(), sg.data(), T, out.data(), nullptr);
+    q4_moe_combine(y.data(), wgt.data(), slots, T, out.data(), nullptr);
     // the library entry point must give the same bits
     Q4MoeWeights mw;
     mw.router = drw.data();
     mw.router_rows = m;
+    mw.E_global = E;
     mw.routed = qr;
     mw.shared = qs;
-    DeviceBuffer<char> ws(q4_moe_workspace_bytes(T, E, Il));
+    DeviceBuffer<char> ws{q4_moe_workspace_bytes(T, E, Il, true)};
     q4_moe_forward(mw, dx.data(), T, ws.data(), out2.data(), c.path, nullptr);
     HIP_CHECK(hipDeviceSynchronize());
     auto o1 = out.download(), o2 = out2.download();
@@ -336,40 +346,38 @@ static void test_moe(const MoeCase &c, const HostExperts &re, const HostExperts 
     auto XS = xs.download();
     auto IDX = idx.download();
     auto WGT = wgt.download();
-    auto SG = sg.download();
     auto Hh = h.download();
     auto H8 = h8.download();
     auto HS = hs.download();
     auto Y = y.download();
-    auto HSh = hS.download();
-    auto H8s = h8s.download();
-    auto HSs = hss.download();
-    auto YS = yS.download();
-    std::vector<int> perm(size_t(P) + 0), offs(size_t(E) + 1);
-    HIP_CHECK(hipMemcpy(perm.data(), pr.perm, size_t(P) * 4, hipMemcpyDeviceToHost));
-    HIP_CHECK(hipMemcpy(offs.data(), pr.offs, size_t(E + 1) * 4, hipMemcpyDeviceToHost));
-    // stage references on sampled sorted rows
+    std::vector<int> perm(size_t(P) + 0), offs(size_t(E) + 2);
+    HIP_CHECK(hipMemcpy(perm.data(), pl.perm, size_t(P) * 4, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(offs.data(), pl.offs, size_t(E + 2) * 4, hipMemcpyDeviceToHost));
     std::vector<int> rows;
-    if (c.check_all || P <= 600)
+    if (c.check_all || P <= 700)
         for (int i = 0; i < P; ++i) rows.push_back(i);
-    else
+    else {
         for (int i = 0; i < 300; ++i) rows.push_back(int(rng() % P));
+        for (int i = 0; i < 40; ++i) rows.push_back(offs[size_t(E)] + int(rng() % T));  // shared expert rows
+    }
     std::vector<int> row_e(size_t(P) + 0);
-    for (int e = 0; e < E; ++e)
+    for (int e = 0; e <= E; ++e)
         for (int i = offs[size_t(e)]; i < offs[size_t(e) + 1]; ++i) row_e[size_t(i)] = e;
+    auto exp_of = [&](int e) -> std::pair<const HostExperts *, int> { return e == E ? std::make_pair(&se, 0) : std::make_pair(&re, e); };
     std::vector<Err> eg(rows.size()), ed(rows.size());
     parfor(long(rows.size()), [&](long ri) {
-        const int pos = rows[size_t(ri)], e = row_e[size_t(pos)], tok = perm[size_t(pos)] / 8, pair = perm[size_t(pos)];
+        const int pos = rows[size_t(ri)], e = row_e[size_t(pos)], pair = perm[size_t(pos)], tok = pair / slots;
+        const auto [he, el] = exp_of(e);
         const uint8_t *xr = &X8[size_t(tok) * 2048];
         const float *xsr = &XS[size_t(tok) * 16];
         for (int f = 0; f < Il; ++f) {
-            const double g = qdot(xr, xsr, &re.wgu[(size_t(e) * 2 * Il + f) * 2048], &re.sgu[(size_t(e) * 2 * Il / 128 + f / 128) * 16], 2048);
-            const double u = qdot(xr, xsr, &re.wgu[(size_t(e) * 2 * Il + Il + f) * 2048], &re.sgu[(size_t(e) * 2 * Il / 128 + (Il + f) / 128) * 16], 2048);
+            const double g = qdot(xr, xsr, &he->wgu[(size_t(el) * 2 * Il + f) * 2048], &he->sgu[(size_t(el) * 2 * Il / 128 + f / 128) * 16], 2048);
+            const double u = qdot(xr, xsr, &he->wgu[(size_t(el) * 2 * Il + Il + f) * 2048], &he->sgu[(size_t(el) * 2 * Il / 128 + (Il + f) / 128) * 16], 2048);
             eg[size_t(ri)].add(bf2f(Hh[size_t(pos) * Il + f]), rbf(silu_d(rbf(g)) * rbf(u)));
         }
         for (int j = 0; j < 2048; ++j) {  // down from the GPU's quantised h
-            const double v = qdot(&H8[size_t(pos) * Il], &HS[size_t(pos) * (Il / 128)], &re.wd[(size_t(e) * 2048 + j) * Il],
-                                  &re.sd[(size_t(e) * 16 + j / 128) * (Il / 128)], Il);
+            const double v = qdot(&H8[size_t(pos) * Il], &HS[size_t(pos) * (Il / 128)], &he->wd[(size_t(el) * 2048 + j) * Il],
+                                  &he->sd[(size_t(el) * 16 + j / 128) * (Il / 128)], Il);
             ed[size_t(ri)].add(bf2f(Y[size_t(pair) * 2048 + j]), rbf(v));
         }
     });
@@ -380,27 +388,11 @@ static void test_moe(const MoeCase &c, const HostExperts &re, const HostExperts 
     }
     CHECK(g1.rel_max() < 1e-2, "moe T %d path %d: gate/up max err / max|ref| %.3g", T, c.path, g1.rel_max());
     CHECK(d1.rel_max() < 1e-2, "moe T %d path %d: down max err / max|ref| %.3g", T, c.path, d1.rel_max());
-    // shared expert (all tokens, identity plan)
-    Err gs, ds;
-    const int nsh = std::min(T, 64);
-    for (int t = 0; t < nsh; ++t) {
-        for (int f = 0; f < Il; ++f) {
-            const double g = qdot(&X8[size_t(t) * 2048], &XS[size_t(t) * 16], &se.wgu[size_t(f) * 2048], &se.sgu[size_t(f / 128) * 16], 2048);
-            const double u = qdot(&X8[size_t(t) * 2048], &XS[size_t(t) * 16], &se.wgu[(size_t(Il) + f) * 2048], &se.sgu[size_t((Il + f) / 128) * 16], 2048);
-            gs.add(bf2f(HSh[size_t(t) * Il + f]), rbf(silu_d(rbf(g)) * rbf(u)));
-        }
-        for (int j = 0; j < 2048; ++j)
-            ds.add(bf2f(YS[size_t(t) * 2048 + j]),
-                   rbf(qdot(&H8s[size_t(t) * Il], &HSs[size_t(t) * (Il / 128)], &se.wd[size_t(j) * Il], &se.sd[size_t(j / 128) * (Il / 128)], Il)));
-    }
-    CHECK(gs.rel_max() < 1e-2 && ds.rel_max() < 1e-2, "moe T %d: shared expert err %.3g / %.3g", T, gs.rel_max(), ds.rel_max());
-    // combine (double from the GPU's y)
-    Err cb;
+    Err cb;  // combine (double from the GPU's y)
     for (int t = 0; t < std::min(T, 256); ++t)
         for (int j = 0; j < 2048; ++j) {
             double a = 0;
-            for (int k = 0; k < 8; ++k) a += double(WGT[size_t(t) * 8 + k]) * bf2f(Y[(size_t(t) * 8 + k) * 2048 + j]);
-            a += double(SG[size_t(t)]) * bf2f(YS[size_t(t) * 2048 + j]);
+            for (int k = 0; k < slots; ++k) a += double(WGT[size_t(t) * slots + k]) * bf2f(Y[(size_t(t) * slots + k) * 2048 + j]);
             cb.add(bf2f(o1[size_t(t) * 2048 + j]), rbf(a));
         }
     CHECK(cb.rel_max() < 6e-3, "moe T %d: combine err %.3g", T, cb.rel_max());
@@ -427,14 +419,13 @@ static void test_moe(const MoeCase &c, const HostExperts &re, const HostExperts 
                 acc[size_t(j)] += scale * a;
             }
         };
-        for (int k = 0; k < 8; ++k) expert(re, IDX[size_t(t) * 8 + k], double(WGT[size_t(t) * 8 + k]));
-        expert(se, 0, double(SG[size_t(t)]));
+        for (int k = 0; k < 8; ++k) expert(re, IDX[size_t(t) * slots + k], double(WGT[size_t(t) * slots + k]));
+        expert(se, 0, double(WGT[size_t(t) * slots + 8]));
         for (int j = 0; j < 2048; ++j) e2e.add(bf2f(o1[size_t(t) * 2048 + j]), acc[size_t(j)]);
     }
-    std::printf("moe T %d E %d Il %d %s: gate/up err %.2e, down err %.2e (max/max|ref|; rms %.1e / %.1e), shared %.2e/%.2e, combine %.2e; e2e vs exact-weight double "
-                "(%d tokens): rms rel %.3f max rel %.3f\n",
-                T, E, Il, big ? "big" : "small", g1.rel_max(), d1.rel_max(), g1.rel_rms(), d1.rel_rms(), gs.rel_max(), ds.rel_max(), cb.rel_max(), ne,
-                e2e.rel_rms(), e2e.rel_max());
+    std::printf("moe T %d E %d Il %d %s: gate/up err %.2e, down err %.2e (max/max|ref|; rms %.1e / %.1e), combine %.2e; e2e vs exact-weight double "
+                "(%d tokens, routed + shared): rms rel %.3f max rel %.3f\n",
+                T, E, Il, big ? "big" : "small", g1.rel_max(), d1.rel_max(), g1.rel_rms(), d1.rel_rms(), cb.rel_max(), ne, e2e.rel_rms(), e2e.rel_max());
     CHECK(e2e.rel_rms() < 0.06, "moe T %d: end-to-end rms error %.3f", T, e2e.rel_rms());
 }
 // per-token bits do not depend on the other tokens / tile shape (small path: T = 8 vs the first 8 rows of T = 48; MT = 1 vs 4)
@@ -444,15 +435,16 @@ static void test_moe_invariance(const DevExperts &dre, const DevExperts &dse, in
     std::vector<uint16_t> x(size_t(T2) * 2048), rw(size_t(m) * 2048, 0);
     for (auto &v : x) v = f2bf(nd(rng) * 1.5f);
     for (size_t i = 0; i < size_t(E + 1) * 2048; ++i) rw[i] = f2bf(nd(rng) * 0.05f);
-    DeviceBuffer<uint16_t> dx, drw, o1(size_t(T1) * 2048), o2(size_t(T2) * 2048);
+    DeviceBuffer<uint16_t> dx, drw, o1{size_t(T1) * 2048}, o2{size_t(T2) * 2048};
     dx.upload(x);
     drw.upload(rw);
     Q4MoeWeights mw;
     mw.router = drw.data();
     mw.router_rows = m;
+    mw.E_global = E;
     mw.routed = dre.view(E, Il);
     mw.shared = dse.view(1, Il);
-    DeviceBuffer<char> w1(q4_moe_workspace_bytes(T1, E, Il)), w2(q4_moe_workspace_bytes(T2, E, Il));
+    DeviceBuffer<char> w1{q4_moe_workspace_bytes(T1, E, Il, true)}, w2{q4_moe_workspace_bytes(T2, E, Il, true)};
     q4_moe_forward(mw, dx.data(), T1, w1.data(), o1.data(), 1, nullptr);
     q4_moe_forward(mw, dx.data(), T2, w2.data(), o2.data(), 1, nullptr);
     HIP_CHECK(hipDeviceSynchronize());
@@ -460,50 +452,99 @@ static void test_moe_invariance(const DevExperts &dre, const DevExperts &dse, in
     CHECK(std::memcmp(a.data(), b.data(), a.size() * 2) == 0, "moe invariance: token rows differ between T = %d and T = %d", T1, T2);
     std::printf("moe invariance: rows of T=%d (MT 1) bit-identical to the first %d rows of T=%d (MT 4)\n", T1, T1, T2);
 }
+// expert-parallel pair of ranks: the two partial outputs (local experts only, shared expert on rank 0) sum to the TP result
+static void test_moe_ep(int T, const HostExperts &re, const HostExperts &se, const DevExperts &dre, const DevExperts &dse, int E, int Il,
+                        std::mt19937 &rng) {
+    const int m = 272, h2 = E / 2;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> x(size_t(T) * 2048), rw(size_t(m) * 2048, 0);
+    for (auto &v : x) v = f2bf(nd(rng) * 1.5f);
+    for (size_t i = 0; i < size_t(E + 1) * 2048; ++i) rw[i] = f2bf(nd(rng) * 0.05f);
+    DeviceBuffer<uint16_t> dx, drw;
+    dx.upload(x);
+    drw.upload(rw);
+    // full model on one "GPU" (reference result)
+    Q4MoeWeights full;
+    full.router = drw.data();
+    full.router_rows = m;
+    full.E_global = E;
+    full.routed = dre.view(E, Il);
+    full.shared = dse.view(1, Il);
+    DeviceBuffer<uint16_t> o_full{size_t(T) * 2048}, o0{size_t(T) * 2048}, o1{size_t(T) * 2048};
+    DeviceBuffer<char> wf{q4_moe_workspace_bytes(T, E, Il, true)}, w0{q4_moe_workspace_bytes(T, h2, Il, true)}, w1{q4_moe_workspace_bytes(T, h2, Il, false)};
+    q4_moe_forward(full, dx.data(), T, wf.data(), o_full.data(), 1, nullptr);
+    // rank r holds experts [r*h2, (r+1)*h2): views into the same arrays
+    auto view = [&](int base) {
+        Q4Experts q = dre.view(h2, Il);
+        q.wgu += size_t(base) * 2 * Il * 2048;
+        q.wd += size_t(base) * 2048 * Il;
+        q.sgu += size_t(base) * 2 * Il / 128 * 16;
+        q.sd += size_t(base) * 16 * (Il / 128);
+        return q;
+    };
+    Q4MoeWeights r0 = full, r1 = full;
+    r0.routed = view(0);
+    r0.ep_base = 0;
+    r1.routed = view(h2);
+    r1.ep_base = h2;
+    r1.with_shared = false;
+    q4_moe_forward(r0, dx.data(), T, w0.data(), o0.data(), 1, nullptr);
+    q4_moe_forward(r1, dx.data(), T, w1.data(), o1.data(), 1, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    auto a = o_full.download(), b = o0.download(), c = o1.download();
+    Err e;
+    for (size_t i = 0; i < a.size(); ++i) e.add(double(bf2f(b[i])) + double(bf2f(c[i])), bf2f(a[i]));
+    CHECK(e.rel_max() < 1.5e-2, "moe EP T %d: rank0 + rank1 != TP/full result (%.3g)", T, e.rel_max());
+    std::printf("moe EP T %d: rank0 (experts 0..%d + shared) + rank1 vs full single-GPU result: max err / max|ref| %.2e (bf16 rounding of the two partials)\n", T,
+                h2 - 1, e.rel_max());
+}
 
 // -------------------------------------------------------------------------------------------------------------- HC
 static void test_hc(int T, bool final_mixer, std::mt19937 &rng) {
     std::normal_distribution<float> nd(0.f, 1.f);
     const int W = 8192;
-    std::vector<uint16_t> r(size_t(T) * W), gain(W), down(size_t(256) * W), up(size_t(W) * 256), inj_w(size_t(4) * W);
+    std::vector<uint16_t> r(size_t(T) * W), gain(W), gain2(W), down(size_t(256) * W), up(size_t(W) * 256), inj_w(size_t(4) * W);
     for (size_t i = 0; i < r.size(); ++i) r[i] = f2bf(nd(rng) * (1.f + float(i % W) / 2048.f));
-    for (int i = 0; i < W; ++i) gain[size_t(i)] = f2bf(final_mixer ? 2.4f + 0.3f * nd(rng) : 0.1f * nd(rng));
+    for (int i = 0; i < W; ++i) gain[size_t(i)] = f2bf(final_mixer ? 2.4f + 0.3f * nd(rng) : 0.1f * nd(rng)), gain2[size_t(i)] = f2bf(0.1f * nd(rng) - 0.05f);
     for (auto &v : down) v = f2bf(nd(rng) / std::sqrt(8192.f));
     for (auto &v : up) v = f2bf(nd(rng) * 0.5f / 16.f);
     for (auto &v : inj_w) v = f2bf(nd(rng) / std::sqrt(8192.f) * 3.f);
-    DeviceBuffer<uint16_t> dr, dg, dd, du, di, dmixed(size_t(T) * 2048);
-    DeviceBuffer<float> dinv(size_t(T) * 4), dinj(size_t(T) * 4);
+    DeviceBuffer<uint16_t> dr, dg, dg2, dd, du, di, dxn{size_t(T) * W}, dmixed{size_t(T) * 2048};
+    DeviceBuffer<float> dinj{size_t(T) * 4};
     dr.upload(r);
     dg.upload(gain);
+    dg2.upload(gain2);
     dd.upload(down);
     du.upload(up);
     di.upload(inj_w);
-    DeviceBuffer<char> ws(q4_hc_workspace_bytes(T));
+    DeviceBuffer<char> ws{q4_hc_workspace_bytes(T)};
     Q4Hc hc;
     hc.gain = dg.data();
     hc.down = dd.data();
     hc.up = du.data();
     hc.inject = final_mixer ? nullptr : di.data();
-    q4_hc_stats(dr.data(), T, dinv.data(), nullptr);
-    q4_hc_read(hc, dr.data(), dinv.data(), T, ws.data(), dmixed.data(), dinj.data(), nullptr);
+    q4_hc_norm(dr.data(), dg.data(), T, dxn.data(), nullptr);
+    q4_hc_read(hc, dxn.data(), T, ws.data(), dmixed.data(), dinj.data(), nullptr);
     HIP_CHECK(hipDeviceSynchronize());
-    auto inv = dinv.download();
+    auto xnh = dxn.download();
     auto mixed = dmixed.download();
     auto inj = dinj.download();
-    Err einv, emix, einj;
+    Err exn, emix, einj;
     for (int t = 0; t < T; ++t) {
         std::vector<double> xn(W);
         for (int s = 0; s < 4; ++s) {
             double ss = 0;
             for (int d = 0; d < 2048; ++d) ss += double(bf2f(r[size_t(t) * W + s * 2048 + d])) * bf2f(r[size_t(t) * W + s * 2048 + d]);
             const double iv = 1.0 / std::sqrt(ss / 2048 + 1e-6);
-            einv.add(inv[size_t(t) * 4 + s], iv);
-            for (int d = 0; d < 2048; ++d) xn[size_t(s * 2048 + d)] = rbf(double(bf2f(r[size_t(t) * W + s * 2048 + d])) * iv * (1.0 + bf2f(gain[size_t(s * 2048 + d)])));
+            for (int d = 0; d < 2048; ++d) {
+                xn[size_t(s * 2048 + d)] = rbf(double(bf2f(r[size_t(t) * W + s * 2048 + d])) * iv * (1.0 + bf2f(gain[size_t(s * 2048 + d)])));
+                exn.add(bf2f(xnh[size_t(t) * W + s * 2048 + d]), xn[size_t(s * 2048 + d)]);
+            }
         }
         std::vector<double> lo(256);
         for (int j = 0; j < 256; ++j) {
             double a = 0;
-            for (int k = 0; k < W; ++k) a += xn[size_t(k)] * bf2f(down[size_t(j) * W + k]);
+            for (int k = 0; k < W; ++k) a += double(bf2f(xnh[size_t(t) * W + k])) * bf2f(down[size_t(j) * W + k]);  // from the GPU's xn
             lo[size_t(j)] = rbf(silu_d(a / 4.0));
         }
         for (int d = 0; d < 2048; ++d) {
@@ -511,50 +552,56 @@ static void test_hc(int T, bool final_mixer, std::mt19937 &rng) {
             for (int s = 0; s < 4; ++s) {
                 double a = 0;
                 for (int j = 0; j < 256; ++j) a += lo[size_t(j)] * bf2f(up[size_t(s * 2048 + d) * 256 + j]);
-                mix += xn[size_t(s * 2048 + d)] / (1.0 + std::exp(-a));
+                mix += double(bf2f(xnh[size_t(t) * W + s * 2048 + d])) / (1.0 + std::exp(-a));
             }
             emix.add(bf2f(mixed[size_t(t) * 2048 + d]), rbf(mix / 4.0));
         }
         if (!final_mixer)
             for (int s = 0; s < 4; ++s) {
                 double a = 0;
-                for (int k = 0; k < W; ++k) a += xn[size_t(k)] * bf2f(inj_w[size_t(s) * W + k]);
+                for (int k = 0; k < W; ++k) a += double(bf2f(xnh[size_t(t) * W + k])) * bf2f(inj_w[size_t(s) * W + k]);
                 einj.add(inj[size_t(t) * 4 + s], 2.0 / (1.0 + std::exp(-a / 4.0)));
             }
     }
-    CHECK(einv.rel_max() < 1e-6, "hc stats T %d err %.3g", T, einv.rel_max());
+    CHECK(exn.rel_max() < 4.1e-3, "hc norm T %d err %.3g", T, exn.rel_max());  // <= 1 bf16 ulp
     CHECK(emix.rel_max() < 1.2e-2, "hc mixed T %d err %.3g (rms %.3g)", T, emix.rel_max(), emix.rel_rms());
     CHECK(final_mixer || einj.maxabs < 2e-3, "hc inj T %d err %.3g", T, einj.maxabs);
-    // write: r' = bf16(r + y * inj), with y = own + peer
+    // write: r' = bf16(r + y * inj) (y = own + peer), xn' = norm(r'; gain2)
     std::vector<uint16_t> own(size_t(T) * 2048), peer(size_t(T) * 2048);
     for (auto &v : own) v = f2bf(nd(rng));
     for (auto &v : peer) v = f2bf(nd(rng));
-    DeviceBuffer<uint16_t> dow, dpe;
+    DeviceBuffer<uint16_t> dow, dpe, dxn2{size_t(T) * W};
     dow.upload(own);
     dpe.upload(peer);
-    DeviceBuffer<float> dinv2(size_t(T) * 4);
-    q4_hc_write(dr.data(), dow.data(), dpe.data(), 0, dinj.data(), T, dinv2.data(), nullptr);
+    std::vector<float> ones(size_t(T) * 4, 1.f);
+    DeviceBuffer<float> dones;
+    dones.upload(final_mixer ? ones : inj);
+    q4_hc_write(dr.data(), dow.data(), dpe.data(), 0, dones.data(), dg2.data(), T, dxn2.data(), nullptr);
     HIP_CHECK(hipDeviceSynchronize());
     auto r2 = dr.download();
-    auto inv2 = dinv2.download();
-    size_t badw = 0;
-    Err einv2;
+    auto xn2 = dxn2.download();
+    Err ew, ex2;
     for (int t = 0; t < T; ++t)
         for (int s = 0; s < 4; ++s) {
             double ss = 0;
             for (int d = 0; d < 2048; ++d) {
                 const size_t i = size_t(t) * W + s * 2048 + d;
-                const float y = bf2f(own[size_t(t) * 2048 + d]) + bf2f(peer[size_t(t) * 2048 + d]);
-                const uint16_t ref = f2bf(bf2f(r[i]) + y * (final_mixer ? 0.f : inj[size_t(t) * 4 + s]));
-                if (!final_mixer) badw += ref != r2[i];
+                const double y = double(bf2f(own[size_t(t) * 2048 + d])) + double(bf2f(peer[size_t(t) * 2048 + d]));
+                const double ij = final_mixer ? 1.0 : double(inj[size_t(t) * 4 + s]);
+                const double exact = double(bf2f(r[i])) + y * ij;
+                ew.add(bf2f(r2[i]), exact);  // within one bf16 ulp (rounding of the fp32 sum, fma or not)
                 ss += double(bf2f(r2[i])) * bf2f(r2[i]);
             }
-            einv2.add(inv2[size_t(t) * 4 + s], 1.0 / std::sqrt(ss / 2048 + 1e-6));
+            const double iv = 1.0 / std::sqrt(ss / 2048 + 1e-6);
+            for (int d = 0; d < 2048; ++d) {
+                const size_t i = size_t(t) * W + s * 2048 + d;
+                ex2.add(bf2f(xn2[i]), double(bf2f(r2[i])) * iv * (1.0 + bf2f(gain2[size_t(s * 2048 + d)])));
+            }
         }
-    CHECK(badw == 0, "hc write T %d: %zu elements differ from bf16(r + y*inj)", T, badw);
-    CHECK(einv2.rel_max() < 1e-6, "hc write stats T %d err %.3g", T, einv2.rel_max());
-    std::printf("hc %s T %d: inv err %.1e, mixed err %.2e (rms %.1e), inj err %.1e, write exact, write-stats err %.1e\n",
-                final_mixer ? "final" : "block", T, einv.rel_max(), emix.rel_max(), emix.rel_rms(), einj.maxabs, einv2.rel_max());
+    CHECK(ew.rel_max() < 4.1e-3, "hc write T %d: r err %.3g", T, ew.rel_max());
+    CHECK(ex2.rel_max() < 4.1e-3, "hc write T %d: xn err %.3g", T, ex2.rel_max());
+    std::printf("hc %s T %d: xn err %.1e, mixed err %.2e (rms %.1e), inj err %.1e; write: r err %.1e, next xn err %.1e (max/max|ref|; bf16 ulp = 3.9e-3)\n",
+                final_mixer ? "final" : "block", T, exn.rel_max(), emix.rel_max(), emix.rel_rms(), einj.maxabs, ew.rel_max(), ex2.rel_max());
 }
 
 // ---------------------------------------------------------------------------------------- DeltaNet 16/32, sigmoid gate
@@ -707,19 +754,22 @@ int main(int argc, char **argv) {
         test_hc(5, false, rng);
         test_hc(33, false, rng);
         test_hc(64, true, rng);
+        test_hc(300, false, rng);
     }
     if (want("router")) {
         test_router_plan(1, 256, rng);
         test_router_plan(7, 256, rng);
         test_router_plan(200, 256, rng);
         test_router_plan(64, 128, rng);
-        test_plan(1, 256, 16, 0, rng);
-        test_plan(64, 256, 64, 0, rng);
-        test_plan(64, 256, 64, 0.6, rng);
-        test_plan(2048, 256, 128, 0, rng);
-        test_plan(2048, 256, 128, 0.5, rng);
-        test_plan(5000, 256, 16, 0.3, rng);
-        test_plan(100, 128, 32, 0, rng);
+        test_plan(1, 9, 257, 16, 0, 0, rng);
+        test_plan(64, 9, 257, 64, 0, 0, rng);
+        test_plan(64, 9, 257, 64, 0.6, 0, rng);
+        test_plan(200, 9, 257, 64, 0.2, 0, rng);
+        test_plan(2048, 9, 257, 128, 0, 0, rng);
+        test_plan(2048, 9, 257, 128, 0.5, 0, rng);
+        test_plan(5000, 9, 257, 16, 0.3, 0, rng);
+        test_plan(100, 8, 128, 32, 0, 0.5, rng);
+        test_plan(3000, 8, 129, 128, 0, 0.5, rng);
     }
     if (want("moe")) {
         std::printf("generating experts...\n");
@@ -734,6 +784,8 @@ int main(int argc, char **argv) {
         for (int T : {64, 300, 2048}) test_moe({T, 256, 256, 2, false}, re, se, dre, dse, rng);
         test_moe({200, 256, 256, 1, false}, re, se, dre, dse, rng);
         test_moe_invariance(dre, dse, 256, 256, rng);
+        for (int T : {1, 24, 200}) test_moe_ep(T, re, se, dre, dse, 256, 256, rng);
+        test_moe_ep(2048, re, se, dre, dse, 256, 256, rng);
         // expert-parallel shape: 128 local experts, Il = 512
         const HostExperts re2 = gen_experts(128, 512, 77), se2 = gen_experts(1, 512, 6000);
         DevExperts dre2, dse2;

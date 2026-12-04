@@ -64,13 +64,9 @@ __global__ __launch_bounds__(128) void q4_router_gemm_kernel(const uint16_t *__r
         o[1] = make_float4(s[4], s[5], s[6], s[7]);
     }
 }
-// one wave per token: logits row (E <= 256: lane owns e = lane + 32 i)
-__global__ __launch_bounds__(256) void q4_router_topk_kernel(const float *__restrict__ logits, int m, int E, int T, int *__restrict__ idx,
-                                                             float *__restrict__ wgt, float *__restrict__ sgate) {
-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int t = int(blockIdx.x) * 8 + wave;
-    if (t >= T) return;
-    const float *row = logits + size_t(t) * m;
+// softmax over E <= 256 logits of a row + top-8 for one wave (lane owns e = lane + 32 i); every lane returns the same vals / ids
+// (vals: renormalised weights)
+__device__ __forceinline__ void topk_wave(const float *__restrict__ row, int E, int lane, float *vals, int *ids) {
     float p[8];
     float mx = -3.0e38f;
 #pragma unroll
@@ -90,8 +86,6 @@ __global__ __launch_bounds__(256) void q4_router_topk_kernel(const float *__rest
     for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
 #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] = p[i] / sum;
-    float vals[8];
-    int ids[8];
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float bv = -1.f;
@@ -121,48 +115,52 @@ __global__ __launch_bounds__(256) void q4_router_topk_kernel(const float *__rest
     float tot = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) tot += vals[k];
-    if (lane == 0) {
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            idx[size_t(t) * 8 + k] = ids[k];
-            wgt[size_t(t) * 8 + k] = vals[k] / tot;
-        }
-        sgate[t] = 1.0f / (1.0f + expf(-row[E]));
+    for (int k = 0; k < 8; ++k) vals[k] = vals[k] / tot;
+}
+// the pair slots of one token (lane 0 writes): idx / wgt [slots]
+__device__ __forceinline__ void write_pairs(const float *row, int E, int slots, int ep_base, int ep_n, const float *vals, const int *ids, int *idx, float *wgt) {
+    const int nloc = ep_n ? ep_n : E;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int e = ids[k] - ep_base;
+        const bool local = e >= 0 && e < nloc;
+        idx[k] = local ? e : -1;
+        wgt[k] = local ? vals[k] : 0.f;  // dropped pairs: weight 0 (the combine skips them)
     }
+    if (slots == 9) {
+        idx[8] = nloc;  // shared expert
+        wgt[8] = 1.0f / (1.0f + expf(-row[E]));
+    }
+}
+// one wave per token: logits row (E <= 256)
+__global__ __launch_bounds__(256) void q4_router_topk_kernel(const float *__restrict__ logits, int m, int E, int T, int slots, int ep_base,
+                                                             int ep_n, int *__restrict__ idx, float *__restrict__ wgt) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int t = int(blockIdx.x) * 8 + wave;
+    if (t >= T) return;
+    const float *row = logits + size_t(t) * m;
+    float vals[8];
+    int ids[8];
+    topk_wave(row, E, lane, vals, ids);
+    if (lane == 0) write_pairs(row, E, slots, ep_base, ep_n, vals, ids, idx + size_t(t) * slots, wgt + size_t(t) * slots);
 }
 
 // ------------------------------------------------------------------------------------------------- sort / plan
-// pass 1: grid nb = ceil(P / 256), block 256: hist[b][e] = pairs of expert e in the block's 256 pairs
-__global__ __launch_bounds__(256) void q4_count_kernel(const int *__restrict__ idx, int P, int E, int *__restrict__ hist) {
-    __shared__ int sidx[256];
-    const int p = int(blockIdx.x) * 256 + threadIdx.x;
-    sidx[threadIdx.x] = p < P ? idx[p] : -1;
-    __syncthreads();
-    if (int(threadIdx.x) < E) {
-        int c = 0;
-        for (int j = 0; j < 256; ++j) c += sidx[j] == int(threadIdx.x);
-        hist[size_t(blockIdx.x) * E + threadIdx.x] = c;
-    }
-}
-// pass 2: one block, thread = expert: per-block offsets (in pair order), counts, exclusive scans, tile lists
-__global__ __launch_bounds__(256) void q4_scan_kernel(const int *__restrict__ hist, int nb, int E, int tm, int maxtiles, int *counts,
-                                                      int *offs, int *__restrict__ blkoff, int *tile_e, int *tile_s, int *tile_n,
-                                                      int *ntiles) {
-    __shared__ int sc[256], st[256];
-    const int e = threadIdx.x;
-    int run = 0;
-    if (e < E) {
-        for (int b = 0; b < nb; ++b) {
-            blkoff[size_t(b) * E + e] = run;
-            run += hist[size_t(b) * E + e];
-        }
-        counts[e] = run;
-    }
+// thread = expert (E <= 512). Counting sort with atomics: the order of pairs inside an expert is arbitrary (run-to-run), which does
+// not change any output bit: a pair's result does not depend on its row position / tile.
+constexpr int PCH = 512;
+constexpr int PSMALL = 4096;  // pairs handled by the single-block kernels
+// scan of the per-expert totals and tile lists: thread e owns expert e, run = its pair count; returns the exclusive offset
+__device__ __forceinline__ int plan_tiles(int e, int E, int run, int tm, int maxtiles, int *counts, int *offs, int *tile_e, int *tile_s,
+                                          int *tile_n, int *ntiles) {
+    __shared__ int sc[512], st[512];
     const int nt = (run + tm - 1) / tm;
+    if (e < E) counts[e] = run;
     sc[e] = e < E ? run : 0;
     st[e] = e < E ? nt : 0;
     __syncthreads();
-    for (int d = 1; d < 256; d <<= 1) {  // Hillis-Steele inclusive scans
+    for (int d = 1; d < 512; d <<= 1) {  // Hillis-Steele inclusive scans
         const int a = e >= d ? sc[e - d] : 0, b = e >= d ? st[e - d] : 0;
         __syncthreads();
         sc[e] += a;
@@ -183,36 +181,79 @@ __global__ __launch_bounds__(256) void q4_scan_kernel(const int *__restrict__ hi
         offs[E] = sc[E - 1];
         ntiles[0] = st[E - 1];
     }
+    return ex;
 }
-// pass 3: sorted position of every pair (deterministic: expert-major, pair order inside an expert)
-__global__ __launch_bounds__(256) void q4_scatter_kernel(const int *__restrict__ idx, int P, int E, const int *__restrict__ offs,
-                                                         const int *__restrict__ blkoff, int *__restrict__ perm) {
-    __shared__ int sidx[256];
-    const int p = int(blockIdx.x) * 256 + threadIdx.x;
-    sidx[threadIdx.x] = p < P ? idx[p] : -1;
+// counting + scan + scatter of the pairs in LDS (sidx[P]) by one block of 512 threads
+__device__ __forceinline__ void plan_block(const int *sidx, int P, int E, int tm, int maxtiles, int *counts, int *offs, int *perm, int *tile_e,
+                                           int *tile_s, int *tile_n, int *ntiles) {
+    __shared__ int cnt[512], cur[512];
+    const int e = threadIdx.x;
+    cnt[e] = 0;
+    cur[e] = 0;
     __syncthreads();
-    if (int(threadIdx.x) < E) {
-        int pos = offs[threadIdx.x] + blkoff[size_t(blockIdx.x) * E + threadIdx.x];
-        for (int j = 0; j < 256; ++j)
-            if (sidx[j] == int(threadIdx.x)) perm[pos++] = int(blockIdx.x) * 256 + j;
-    }
+    for (int i = e; i < P; i += 512)
+        if (sidx[i] >= 0) atomicAdd(&cnt[sidx[i]], 1);
+    __syncthreads();
+    const int ex = plan_tiles(e, E, cnt[e], tm, maxtiles, counts, offs, tile_e, tile_s, tile_n, ntiles);
+    cur[e] = ex;  // cursor
+    __syncthreads();
+    for (int i = e; i < P; i += 512)
+        if (sidx[i] >= 0) perm[atomicAdd(&cur[sidx[i]], 1)] = i;
 }
-__global__ void q4_identity_plan_kernel(int T, int tm, int maxtiles, int *perm, int *counts, int *offs, int *tile_e, int *tile_s, int *tile_n,
-                                        int *ntiles) {
-    const int i = int(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < T) perm[i] = i;
-    const int nt = (T + tm - 1) / tm;
-    if (i < nt && i < maxtiles) {
-        tile_e[i] = 0;
-        tile_s[i] = i * tm;
-        tile_n[i] = min(tm, T - i * tm);
+// single block, idx in global memory (P <= PSMALL)
+__global__ __launch_bounds__(512) void q4_plan_small_kernel(const int *__restrict__ idx, int P, int E, int tm, int maxtiles, int *counts, int *offs,
+                                                            int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
+    __shared__ int sidx[PSMALL];
+    for (int i = threadIdx.x; i < P; i += 512) sidx[i] = idx[i];
+    __syncthreads();
+    plan_block(sidx, P, E, tm, maxtiles, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
+}
+// router top-k fused with the plan (decode): 16 waves take the tokens, idx / wgt go to global memory for the combine
+__global__ __launch_bounds__(512) void q4_route_plan_kernel(const float *__restrict__ logits, int m, int E_router, int T, int slots, int ep_base, int ep_n,
+                                                            int E, int tm, int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts,
+                                                            int *offs, int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
+    __shared__ int sidx[PSMALL];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int t = wave; t < T; t += 16) {
+        const float *row = logits + size_t(t) * m;
+        float vals[8];
+        int ids[8];
+        topk_wave(row, E_router, lane, vals, ids);
+        if (lane == 0) {
+            int pi[9];
+            float pw[9];
+            write_pairs(row, E_router, slots, ep_base, ep_n, vals, ids, pi, pw);
+            for (int k = 0; k < slots; ++k) {
+                sidx[t * slots + k] = pi[k];
+                idx[size_t(t) * slots + k] = pi[k];
+                wgt[size_t(t) * slots + k] = pw[k];
+            }
+        }
     }
-    if (i == 0) {
-        ntiles[0] = nt;
-        counts[0] = T;
-        offs[0] = 0;
-        offs[1] = T;
-    }
+    __syncthreads();
+    plan_block(sidx, T * slots, E, tm, maxtiles, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
+}
+// multi-block: pass 1 (counts must be zeroed): LDS histogram of a chunk of 512 pairs, added to counts
+__global__ __launch_bounds__(512) void q4_count_kernel(const int *__restrict__ idx, int P, int E, int *__restrict__ counts) {
+    __shared__ int h[512];
+    h[threadIdx.x] = 0;
+    __syncthreads();
+    const int p = int(blockIdx.x) * PCH + threadIdx.x;
+    if (p < P && idx[p] >= 0) atomicAdd(&h[idx[p]], 1);
+    __syncthreads();
+    if (int(threadIdx.x) < E && h[threadIdx.x]) atomicAdd(&counts[threadIdx.x], h[threadIdx.x]);
+}
+// pass 2: one block: scan + tile lists, cursors
+__global__ __launch_bounds__(512) void q4_scan_kernel(int E, int tm, int maxtiles, int *counts, int *offs, int *__restrict__ cursor, int *tile_e,
+                                                      int *tile_s, int *tile_n, int *ntiles) {
+    const int e = threadIdx.x;
+    const int ex = plan_tiles(e, E, e < E ? counts[e] : 0, tm, maxtiles, counts, offs, tile_e, tile_s, tile_n, ntiles);
+    if (e < E) cursor[e] = ex;
+}
+// pass 3
+__global__ __launch_bounds__(512) void q4_scatter_kernel(const int *__restrict__ idx, int P, int *__restrict__ cursor, int *__restrict__ perm) {
+    const int p = int(blockIdx.x) * PCH + threadIdx.x;
+    if (p < P && idx[p] >= 0) perm[atomicAdd(&cursor[idx[p]], 1)] = p;
 }
 
 // --------------------------------------------------------------------------------- decode-shaped grouped GEMMs
@@ -224,7 +265,8 @@ __global__ void q4_identity_plan_kernel(int T, int tm, int maxtiles, int *perm, 
 // 16 K blocks (2 each), the tile's 16*MT tokens are read straight from global (rows via perm), partial sums meet in LDS
 // (fixed order) and the epilogue writes h = bf16(silu(bf16(g)) * bf16(u)) in sorted-row order.
 template <int MT>
-__global__ __launch_bounds__(256) void q4_gu_small_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int Il,
+__global__ __launch_bounds__(256) void q4_gu_small_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int Il, int Er,
+                                                          const uint8_t *__restrict__ w2, const float *__restrict__ ws2,
                                                           const uint8_t *__restrict__ x, const float *__restrict__ xs,
                                                           const int *__restrict__ perm, int tokdiv, const int *__restrict__ tile_e,
                                                           const int *__restrict__ tile_s, const int *__restrict__ tile_n,
@@ -236,11 +278,13 @@ __global__ __launch_bounds__(256) void q4_gu_small_kernel(const uint8_t *__restr
     const int e = tile_e[ti], s0 = tile_s[ti], nr = tile_n[ti];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, hh = lane >> 4;
     const int f0 = int(blockIdx.x) * 16;
-    const uint8_t *wg = w + (size_t(e) * 2 * Il + f0 + c) * H + 64 * hh;
-    const uint8_t *wu = wg + size_t(Il) * H;
     const int nsr = 2 * Il / 128;
-    const float *wsg = ws + (size_t(e) * nsr + f0 / 128) * NKB;
-    const float *wsu = ws + (size_t(e) * nsr + (Il + f0) / 128) * NKB;
+    const uint8_t *wb = e < Er ? w + size_t(e) * 2 * Il * H : w2;
+    const float *sb = e < Er ? ws + size_t(e) * nsr * NKB : ws2;
+    const uint8_t *wg = wb + size_t(f0 + c) * H + 64 * hh;
+    const uint8_t *wu = wg + size_t(Il) * H;
+    const float *wsg = sb + size_t(f0 / 128) * NKB;
+    const float *wsu = sb + size_t((Il + f0) / 128) * NKB;
     const uint8_t *xr[MT];
     const float *xsr[MT];
 #pragma unroll
@@ -323,37 +367,70 @@ __global__ __launch_bounds__(256) void q4_gu_small_kernel(const uint8_t *__restr
     }
 }
 
+// 4 floats -> 4 OCP e4m3 bytes (values already within +-448)
+__device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float d) {
+    int r = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
+    r = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, r, true);
+    return uint32_t(r);
+}
 // down: grid (2048 / 128, tiles), block 8 waves = 128 output features, each wave 16 features x the full K (Il); the epilogue
-// scatters bf16 rows to y[perm[pos]] (pair order: the combine reads token t's 8 rows contiguously)
-template <int MT>
-__global__ __launch_bounds__(256) void q4_dn_small_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int Il,
+// scatters bf16 rows to y[perm[pos]] (pair order: the combine reads token t's rows contiguously).
+// FQ: the activations are the bf16 rows h (not yet quantised): the block quantises its tile (per row x 128 columns, amax / 448:
+// the arithmetic of q_act_quant) into LDS while the weight loads are in flight -- no separate quant launch, no h8 / hs.
+template <int MT, bool FQ>
+__global__ __launch_bounds__(256) void q4_dn_small_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int Il, int Er,
+                                                          const uint8_t *__restrict__ w2, const float *__restrict__ ws2,
                                                           const uint8_t *__restrict__ hx, const float *__restrict__ hs,
-                                                          const int *__restrict__ perm, const int *__restrict__ tile_e,
-                                                          const int *__restrict__ tile_s, const int *__restrict__ tile_n,
-                                                          const int *__restrict__ ntiles, uint16_t *__restrict__ y) {
+                                                          const uint16_t *__restrict__ hbf, const int *__restrict__ perm,
+                                                          const int *__restrict__ tile_e, const int *__restrict__ tile_s,
+                                                          const int *__restrict__ tile_n, const int *__restrict__ ntiles, uint16_t *__restrict__ y) {
     constexpr int KBM = 4;  // Il <= 512
+    __shared__ __align__(16) uint8_t xq[FQ ? 16 * MT : 1][FQ ? 512 + 16 : 1];
+    __shared__ float xqs[FQ ? 16 * MT : 1][FQ ? KBM : 1];
     const int ti = int(blockIdx.y);
     if (ti >= ntiles[0]) return;
     const int e = tile_e[ti], s0 = tile_s[ti], nr = tile_n[ti];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, hh = lane >> 4;
     const int nkb = Il / 128;
     const int f0 = int(blockIdx.x) * 128 + wave * 16;
-    const uint8_t *wr = w + (size_t(e) * H + f0 + c) * Il + 64 * hh;
-    const float *wsr = ws + (size_t(e) * (H / 128) + f0 / 128) * nkb;
-    const uint8_t *xr[MT];
-    const float *xsr[MT];
-#pragma unroll
-    for (int t = 0; t < MT; ++t) {
-        const int j = min(16 * t + c, nr - 1);
-        xr[t] = hx + size_t(s0 + j) * Il + 64 * hh;
-        xsr[t] = hs + size_t(s0 + j) * nkb;
-    }
+    const uint8_t *wr = (e < Er ? w + size_t(e) * H * Il : w2) + size_t(f0 + c) * Il + 64 * hh;
+    const float *wsr = (e < Er ? ws + size_t(e) * (H / 128) * nkb : ws2) + size_t(f0 / 128) * nkb;
     u4v wc[KBM][4];
 #pragma unroll
     for (int kb = 0; kb < KBM; ++kb)
 #pragma unroll
         for (int j = 0; j < 4; ++j)
             if (kb < nkb) wc[kb][j] = *reinterpret_cast<const u4v *>(wr + size_t(kb) * 128 + 16 * j);
+    const uint8_t *xr[MT];
+    const float *xsr[MT];
+    if constexpr (FQ) {
+        // jobs = (row, 128-column block); a wave takes one job at a time (lane = 4 columns)
+        for (int job = wave; job < nr * nkb; job += 8) {
+            const int r = job / nkb, kb = job % nkb;
+            const uint2 u = *reinterpret_cast<const uint2 *>(hbf + size_t(s0 + r) * Il + kb * 128 + lane * 4);
+            const float v[4] = {bf2f(uint16_t(u.x)), bf2f(uint16_t(u.x >> 16)), bf2f(uint16_t(u.y)), bf2f(uint16_t(u.y >> 16))};
+            float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
+            const float sc = am > 0.f ? am / 448.0f : 1.0f;
+            float o[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) o[i] = fminf(448.f, fmaxf(-448.f, v[i] / sc));
+            *reinterpret_cast<uint32_t *>(&xq[r][kb * 128 + lane * 4]) = pack_fp8x4(o[0], o[1], o[2], o[3]);
+            if (lane == 0) xqs[r][kb] = sc;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const int j = min(16 * t + c, nr - 1);
+        if constexpr (FQ) {
+            xr[t] = &xq[j][64 * hh];
+            xsr[t] = &xqs[j][0];
+        } else {
+            xr[t] = hx + size_t(s0 + j) * Il + 64 * hh;
+            xsr[t] = hs + size_t(s0 + j) * nkb;
+        }
+    }
     v8f acc[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) acc[t] = zero8();
@@ -396,7 +473,8 @@ __global__ __launch_bounds__(256) void q4_dn_small_kernel(const uint8_t *__restr
 // epilogue h = bf16(silu(bf16 g) * bf16 u) in sorted-row order; else (down) bf16 rows scattered to y[perm[pos]].
 #define Q4_WROW(r) (GU ? ((((r) >> 4) & 1) ? F2 : 0) + f0 + (((r) >> 5) << 4) + ((r) & 15) : fb + (r))
 template <int TT, bool GU>
-__global__ __launch_bounds__(256) void q4_big_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int m, int n,
+__global__ __launch_bounds__(256) void q4_big_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int m, int n, int Er,
+                                                     const uint8_t *__restrict__ w2, const float *__restrict__ ws2,
                                                      const uint8_t *__restrict__ x, const float *__restrict__ xs,
                                                      const int *__restrict__ perm, int tokdiv, const int *__restrict__ tile_e,
                                                      const int *__restrict__ tile_s, const int *__restrict__ tile_n,
@@ -412,8 +490,13 @@ __global__ __launch_bounds__(256) void q4_big_kernel(const uint8_t *__restrict__
     const int nkb = n / 128;
     const int fb = int(blockIdx.y) * 128;
     const int F2 = m / 2, f0 = int(blockIdx.y) * 64;
-    w += size_t(e) * m * n;
-    ws += size_t(e) * (m / 128) * nkb;
+    if (e < Er) {
+        w += size_t(e) * m * n;
+        ws += size_t(e) * (m / 128) * nkb;
+    } else {
+        w = w2;
+        ws = ws2;
+    }
     for (int r = threadIdx.x; r < 32 * TT; r += 256) {
         const int pos = s0 + min(r, nr - 1);
         trow[r] = GU ? perm[pos] / tokdiv : pos;
@@ -505,32 +588,21 @@ __global__ __launch_bounds__(256) void q4_big_kernel(const uint8_t *__restrict__
 #undef Q4_GLOAD
 
 // ------------------------------------------------------------------------------------------------------ combine
-__global__ __launch_bounds__(256) void q4_combine_kernel(const uint16_t *__restrict__ y, const float *__restrict__ wgt,
-                                                         const uint16_t *__restrict__ ys, const float *__restrict__ sgate,
+__global__ __launch_bounds__(256) void q4_combine_kernel(const uint16_t *__restrict__ y, const float *__restrict__ wgt, int slots,
                                                          uint16_t *__restrict__ out) {
     const int t = int(blockIdx.x), col = threadIdx.x * 8;
     float acc[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] = 0.f;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const float wk = wgt[size_t(t) * 8 + k];
-        const uint4 v = *reinterpret_cast<const uint4 *>(y + (size_t(t) * 8 + k) * H + col);
+    for (int k = 0; k < slots; ++k) {
+        const float wk = wgt[size_t(t) * slots + k];
+        if (wk == 0.f) continue;  // dropped pair (expert on another GPU): its y row was never written
+        const uint4 v = *reinterpret_cast<const uint4 *>(y + (size_t(t) * slots + k) * H + col);
         const uint32_t vw[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             acc[2 * i] = fmaf(wk, bf2f(uint16_t(vw[i])), acc[2 * i]);
             acc[2 * i + 1] = fmaf(wk, bf2f(uint16_t(vw[i] >> 16)), acc[2 * i + 1]);
-        }
-    }
-    if (ys) {
-        const float sg = sgate[t];
-        const uint4 v = *reinterpret_cast<const uint4 *>(ys + size_t(t) * H + col);
-        const uint32_t vw[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            acc[2 * i] = fmaf(sg, bf2f(uint16_t(vw[i])), acc[2 * i]);
-            acc[2 * i + 1] = fmaf(sg, bf2f(uint16_t(vw[i] >> 16)), acc[2 * i + 1]);
         }
     }
     uint32_t o[4];
@@ -543,17 +615,17 @@ inline size_t al(size_t b) { return (b + 255) & ~size_t(255); }
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------- host launchers
-size_t q4_moe_plan_bytes(int T, int E, int tm) {
-    const int P = T * Q4_TOPK, nb = (P + 255) / 256, maxtiles = std::min(E, P) + P / tm + 1;
-    return al(size_t(E) * 4) * 2 + al(size_t(P) * 4) + al(size_t(maxtiles) * 4) * 3 + 256 + al(size_t(nb) * E * 4) * 2 + al(size_t(E + 1) * 4);
+size_t q4_moe_plan_bytes(int T, int slots, int E, int tm) {
+    const int P = T * slots, nb = (P + PCH - 1) / PCH, maxtiles = std::min(E, P) + P / tm + 1;
+    return al(size_t(E) * 4) + al(size_t(E + 1) * 4) + al(size_t(P) * 4) + al(size_t(maxtiles) * 4) * 3 + 256 + al(size_t(nb) * E * 4) * 2;
 }
-void q4_moe_plan_layout(Q4MoePlan &p, void *base, int T, int E, int tm) {
-    if (E > 256) throw std::runtime_error("q4_moe_plan: E <= 256");
+void q4_moe_plan_layout(Q4MoePlan &p, void *base, int T, int slots, int E, int tm) {
+    if (E > 512) throw std::runtime_error("q4_moe_plan: at most 512 experts");
     p.T = T;
     p.E = E;
     p.tm = tm;
-    p.P = T * Q4_TOPK;
-    p.nb = (p.P + 255) / 256;
+    p.P = T * slots;
+    p.nb = (p.P + PCH - 1) / PCH;
     p.maxtiles = std::min(E, p.P) + p.P / tm + 1;
     char *b = static_cast<char *>(base);
     auto take = [&](size_t bytes) {
@@ -575,32 +647,40 @@ void q4_router_logits(const uint16_t *x, int ldx, int T, const uint16_t *w, int 
     q4_router_gemm_kernel<<<dim3(unsigned(m / 16), unsigned((T + 15) / 16)), 128, 0, st>>>(w, x, ldx, T, logits, m);
     HIP_CHECK(hipGetLastError());
 }
-void q4_router_topk(const float *logits, int m, int E, int T, int *idx, float *wgt, float *sgate, hipStream_t st) {
-    q4_router_topk_kernel<<<unsigned((T + 7) / 8), 256, 0, st>>>(logits, m, E, T, idx, wgt, sgate);
+void q4_router_topk(const float *logits, int m, int E, int T, int slots, int ep_base, int ep_n, int *idx, float *wgt, hipStream_t st) {
+    q4_router_topk_kernel<<<unsigned((T + 7) / 8), 256, 0, st>>>(logits, m, E, T, slots, ep_base, ep_n, idx, wgt);
     HIP_CHECK(hipGetLastError());
 }
 void q4_moe_plan(const int *idx, Q4MoePlan &p, hipStream_t st) {
-    q4_count_kernel<<<unsigned(p.nb), 256, 0, st>>>(idx, p.P, p.E, p.hist);
-    q4_scan_kernel<<<1, 256, 0, st>>>(p.hist, p.nb, p.E, p.tm, p.maxtiles, p.counts, p.offs, p.blkoff, p.tile_e, p.tile_s, p.tile_n,
-                                      p.ntiles);
-    q4_scatter_kernel<<<unsigned(p.nb), 256, 0, st>>>(idx, p.P, p.E, p.offs, p.blkoff, p.perm);
+    if (p.P <= PSMALL) {
+        q4_plan_small_kernel<<<1, 512, 0, st>>>(idx, p.P, p.E, p.tm, p.maxtiles, p.counts, p.offs, p.perm, p.tile_e, p.tile_s, p.tile_n, p.ntiles);
+    } else {
+        HIP_CHECK(hipMemsetAsync(p.counts, 0, size_t(p.E) * 4, st));
+        q4_count_kernel<<<unsigned(p.nb), 512, 0, st>>>(idx, p.P, p.E, p.counts);
+        q4_scan_kernel<<<1, 512, 0, st>>>(p.E, p.tm, p.maxtiles, p.counts, p.offs, p.hist, p.tile_e, p.tile_s, p.tile_n, p.ntiles);
+        q4_scatter_kernel<<<unsigned(p.nb), 512, 0, st>>>(idx, p.P, p.hist, p.perm);
+    }
     HIP_CHECK(hipGetLastError());
 }
-void q4_moe_plan_identity(Q4MoePlan &p, hipStream_t st) {
-    const int n = std::max(p.T, 1);
-    q4_identity_plan_kernel<<<unsigned((n + 255) / 256), 256, 0, st>>>(p.T, p.tm, p.maxtiles, p.perm, p.counts, p.offs, p.tile_e,
-                                                                        p.tile_s, p.tile_n, p.ntiles);
+void q4_route_plan(const float *logits, int m, int E_router, int slots, int ep_base, int ep_n, int *idx, float *wgt, Q4MoePlan &p, hipStream_t st) {
+    if (p.P > PSMALL) {
+        q4_router_topk(logits, m, E_router, p.T, slots, ep_base, ep_n, idx, wgt, st);
+        q4_moe_plan(idx, p, st);
+        return;
+    }
+    q4_route_plan_kernel<<<1, 512, 0, st>>>(logits, m, E_router, p.T, slots, ep_base, ep_n, p.E, p.tm, p.maxtiles, idx, wgt, p.counts, p.offs, p.perm,
+                                             p.tile_e, p.tile_s, p.tile_n, p.ntiles);
     HIP_CHECK(hipGetLastError());
 }
 static void check_experts(const Q4Experts &w) {
     if (w.Il % 128 || w.Il > 512) throw std::runtime_error("q4 experts: Il must be a multiple of 128 and <= 512");
 }
-void q4_gateup_small(const Q4Experts &w, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int tokdiv, int mt, uint16_t *h,
-                     hipStream_t st) {
-    check_experts(w);
+void q4_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots, int mt,
+                     uint16_t *h, hipStream_t st) {
+    check_experts(r);
     if (p.tm != 16 * mt) throw std::runtime_error("q4_gateup_small: plan tm must be 16 * mt");
-    const dim3 grid(unsigned(w.Il / 16), unsigned(p.maxtiles));
-#define L(M) q4_gu_small_kernel<M><<<grid, 256, 0, st>>>(w.wgu, w.sgu, w.Il, x8, xs, p.perm, tokdiv, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h)
+    const dim3 grid(unsigned(r.Il / 16), unsigned(p.maxtiles));
+#define L(M) q4_gu_small_kernel<M><<<grid, 256, 0, st>>>(r.wgu, r.sgu, r.Il, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h)
     if (mt == 1) L(1);
     else if (mt == 2) L(2);
     else if (mt == 4) L(4);
@@ -608,18 +688,20 @@ void q4_gateup_small(const Q4Experts &w, const uint8_t *x8, const float *xs, con
 #undef L
     HIP_CHECK(hipGetLastError());
 }
-void q4_gateup_big(const Q4Experts &w, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int tokdiv, uint16_t *h, hipStream_t st) {
-    check_experts(w);
-    if (p.tm != 128 || w.Il % 64) throw std::runtime_error("q4_gateup_big: plan tm must be 128");
-    q4_big_kernel<4, true><<<dim3(unsigned(p.maxtiles), unsigned(w.Il / 64)), 256, 0, st>>>(
-        w.wgu, w.sgu, 2 * w.Il, H, x8, xs, p.perm, tokdiv, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h, w.Il);
+void q4_gateup_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots, uint16_t *h,
+                   hipStream_t st) {
+    check_experts(r);
+    if (p.tm != 128 || r.Il % 64) throw std::runtime_error("q4_gateup_big: plan tm must be 128");
+    q4_big_kernel<4, true><<<dim3(unsigned(p.maxtiles), unsigned(r.Il / 64)), 256, 0, st>>>(
+        r.wgu, r.sgu, 2 * r.Il, H, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h, r.Il);
     HIP_CHECK(hipGetLastError());
 }
-void q4_down_small(const Q4Experts &w, const uint8_t *h8, const float *hs, const Q4MoePlan &p, int mt, uint16_t *y, hipStream_t st) {
-    check_experts(w);
+void q4_down_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, int mt, uint16_t *y,
+                   hipStream_t st) {
+    check_experts(r);
     if (p.tm != 16 * mt) throw std::runtime_error("q4_down_small: plan tm must be 16 * mt");
     const dim3 grid(unsigned(H / 128), unsigned(p.maxtiles));
-#define L(M) q4_dn_small_kernel<M><<<grid, 256, 0, st>>>(w.wd, w.sd, w.Il, h8, hs, p.perm, p.tile_e, p.tile_s, p.tile_n, p.ntiles, y)
+#define L(M) q4_dn_small_kernel<M, false><<<grid, 256, 0, st>>>(r.wd, r.sd, r.Il, r.E, sh.wd, sh.sd, h8, hs, nullptr, p.perm, p.tile_e, p.tile_s, p.tile_n, p.ntiles, y)
     if (mt == 1) L(1);
     else if (mt == 2) L(2);
     else if (mt == 4) L(4);
@@ -627,28 +709,40 @@ void q4_down_small(const Q4Experts &w, const uint8_t *h8, const float *hs, const
 #undef L
     HIP_CHECK(hipGetLastError());
 }
-void q4_down_big(const Q4Experts &w, const uint8_t *h8, const float *hs, const Q4MoePlan &p, uint16_t *y, hipStream_t st) {
-    check_experts(w);
-    if (p.tm != 128) throw std::runtime_error("q4_down_big: plan tm must be 128");
-    // x rows of the down GEMM are the sorted rows themselves (tokdiv unused: GU = false takes pos)
-    q4_big_kernel<4, false><<<dim3(unsigned(p.maxtiles), unsigned(H / 128)), 256, 0, st>>>(
-        w.wd, w.sd, H, w.Il, h8, hs, p.perm, 1, p.tile_e, p.tile_s, p.tile_n, p.ntiles, y, H);
+void q4_down_small_fq(const Q4Experts &r, const Q4Experts &sh, const uint16_t *h, const Q4MoePlan &p, int mt, uint16_t *y, hipStream_t st) {
+    check_experts(r);
+    if (p.tm != 16 * mt) throw std::runtime_error("q4_down_small_fq: plan tm must be 16 * mt");
+    const dim3 grid(unsigned(H / 128), unsigned(p.maxtiles));
+#define L(M) q4_dn_small_kernel<M, true><<<grid, 256, 0, st>>>(r.wd, r.sd, r.Il, r.E, sh.wd, sh.sd, nullptr, nullptr, h, p.perm, p.tile_e, p.tile_s, p.tile_n, p.ntiles, y)
+    if (mt == 1) L(1);
+    else if (mt == 2) L(2);
+    else if (mt == 4) L(4);
+    else throw std::runtime_error("q4_down_small_fq: mt in {1, 2, 4}");
+#undef L
     HIP_CHECK(hipGetLastError());
 }
-void q4_moe_combine(const uint16_t *y, const float *wgt, const uint16_t *ys, const float *sgate, int T, uint16_t *out, hipStream_t st) {
-    q4_combine_kernel<<<unsigned(T), 256, 0, st>>>(y, wgt, ys, sgate, out);
+void q4_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, uint16_t *y,
+                 hipStream_t st) {
+    check_experts(r);
+    if (p.tm != 128) throw std::runtime_error("q4_down_big: plan tm must be 128");
+    q4_big_kernel<4, false><<<dim3(unsigned(p.maxtiles), unsigned(H / 128)), 256, 0, st>>>(
+        r.wd, r.sd, H, r.Il, r.E, sh.wd, sh.sd, h8, hs, p.perm, 1, p.tile_e, p.tile_s, p.tile_n, p.ntiles, y, H);
+    HIP_CHECK(hipGetLastError());
+}
+void q4_moe_combine(const uint16_t *y, const float *wgt, int slots, int T, uint16_t *out, hipStream_t st) {
+    q4_combine_kernel<<<unsigned(T), 256, 0, st>>>(y, wgt, slots, out);
     HIP_CHECK(hipGetLastError());
 }
 
 // ----------------------------------------------------------------------------------------------- whole layer
 namespace {
 struct MoeWs {
-    size_t x8, xs, logits, idx, wgt, sg, planR, planS, h, h8, hs, y, hS, h8S, hsS, yS, total;
-    int rows;
+    size_t x8, xs, logits, idx, wgt, plan, h, h8, hs, y, total;
 };
-MoeWs ws_layout(int T, int E, int Il, int m) {
+MoeWs ws_layout(int T, int El, int Il, int m, bool shared) {
     MoeWs w{};
-    const size_t P = size_t(T) * Q4_TOPK;
+    const int slots = shared ? 9 : 8;
+    const size_t P = size_t(T) * slots;
     size_t o = 0;
     auto take = [&](size_t b) {
         const size_t r = o;
@@ -660,66 +754,50 @@ MoeWs ws_layout(int T, int E, int Il, int m) {
     w.logits = take(size_t(T) * m * 4);
     w.idx = take(P * 4);
     w.wgt = take(P * 4);
-    w.sg = take(size_t(T) * 4);
-    w.planR = take(q4_moe_plan_bytes(T, E, 16));
-    w.planS = take(q4_moe_plan_bytes(T, 1, 16) + size_t(T) * 4 + 4096);
+    w.plan = take(q4_moe_plan_bytes(T, slots, El + (shared ? 1 : 0), 16));
     w.h = take(P * Il * 2);
     w.h8 = take(P * Il);
     w.hs = take(P * (Il / 128) * 4);
     w.y = take(P * H * 2);
-    w.hS = take(size_t(T) * Il * 2);
-    w.h8S = take(size_t(T) * Il);
-    w.hsS = take(size_t(T) * (Il / 128) * 4);
-    w.yS = take(size_t(T) * H * 2);
     w.total = o;
     return w;
 }
 }  // namespace
-size_t q4_moe_workspace_bytes(int T, int E, int Il) { return ws_layout(T, E, Il, 272).total; }
+size_t q4_moe_workspace_bytes(int T, int E_local, int Il, bool with_shared) { return ws_layout(T, E_local, Il, 272, with_shared).total; }
 
 void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st) {
     static const int big_min = std::getenv("Q4_MOE_BIG_MIN") ? std::atoi(std::getenv("Q4_MOE_BIG_MIN")) : 1024;
-    const int E = w.routed.E, Il = w.routed.Il;
-    const MoeWs L = ws_layout(T, E, Il, w.router_rows);
+    const int El = w.routed.E, Il = w.routed.Il, slots = w.with_shared ? 9 : 8, P = T * slots;
+    const MoeWs L = ws_layout(T, El, Il, w.router_rows, w.with_shared);
     char *ws = static_cast<char *>(workspace);
     const bool big = path == 2 || (path == 0 && T >= big_min);
     const int mt = T <= 16 ? 1 : (T <= 32 ? 2 : 4), tm = big ? 128 : 16 * mt;
     uint8_t *x8 = reinterpret_cast<uint8_t *>(ws + L.x8);
     float *xs = reinterpret_cast<float *>(ws + L.xs), *logits = reinterpret_cast<float *>(ws + L.logits);
     int *idx = reinterpret_cast<int *>(ws + L.idx);
-    float *wgt = reinterpret_cast<float *>(ws + L.wgt), *sg = reinterpret_cast<float *>(ws + L.sg);
-    Q4MoePlan pr, ps;
-    q4_moe_plan_layout(pr, ws + L.planR, T, E, tm);
-    q4_moe_plan_layout(ps, ws + L.planS, T, 1, tm);
-    ps.perm = reinterpret_cast<int *>(ws + L.planS + q4_moe_plan_bytes(T, 1, 16));  // T ints (the layout's perm holds P)
+    float *wgt = reinterpret_cast<float *>(ws + L.wgt);
+    Q4MoePlan pl;
+    q4_moe_plan_layout(pl, ws + L.plan, T, slots, El + (w.with_shared ? 1 : 0), tm);
     uint16_t *h = reinterpret_cast<uint16_t *>(ws + L.h), *y = reinterpret_cast<uint16_t *>(ws + L.y);
     uint8_t *h8 = reinterpret_cast<uint8_t *>(ws + L.h8);
     float *hs = reinterpret_cast<float *>(ws + L.hs);
-    uint16_t *hS = reinterpret_cast<uint16_t *>(ws + L.hS), *yS = reinterpret_cast<uint16_t *>(ws + L.yS);
-    uint8_t *h8S = reinterpret_cast<uint8_t *>(ws + L.h8S);
-    float *hsS = reinterpret_cast<float *>(ws + L.hsS);
 
     q_act_quant(x, H, T, H, x8, xs, st);
     q4_router_logits(x, H, T, w.router, w.router_rows, logits, st);
-    q4_router_topk(logits, w.router_rows, E, T, idx, wgt, sg, st);
-    q4_moe_plan(idx, pr, st);
-    q4_moe_plan_identity(ps, st);
-    const int P = T * Q4_TOPK;
+    q4_route_plan(logits, w.router_rows, w.E_global, slots, w.ep_base, w.routed.E == w.E_global ? 0 : w.routed.E, idx, wgt, pl, st);
     if (big) {
-        q4_gateup_big(w.routed, x8, xs, pr, Q4_TOPK, h, st);
-        q_act_quant(h, w.routed.Il, P, w.routed.Il, h8, hs, st);
-        q4_down_big(w.routed, h8, hs, pr, y, st);
-        q4_gateup_big(w.shared, x8, xs, ps, 1, hS, st);
-        q_act_quant(hS, w.shared.Il, T, w.shared.Il, h8S, hsS, st);
-        q4_down_big(w.shared, h8S, hsS, ps, yS, st);
+        q4_gateup_big(w.routed, w.shared, x8, xs, pl, slots, h, st);
+        q_act_quant(h, Il, P, Il, h8, hs, st);
+        q4_down_big(w.routed, w.shared, h8, hs, pl, y, st);
     } else {
-        q4_gateup_small(w.routed, x8, xs, pr, Q4_TOPK, mt, h, st);
-        q_act_quant(h, w.routed.Il, P, w.routed.Il, h8, hs, st);
-        q4_down_small(w.routed, h8, hs, pr, mt, y, st);
-        q4_gateup_small(w.shared, x8, xs, ps, 1, mt, hS, st);
-        q_act_quant(hS, w.shared.Il, T, w.shared.Il, h8S, hsS, st);
-        q4_down_small(w.shared, h8S, hsS, ps, mt, yS, st);
+        q4_gateup_small(w.routed, w.shared, x8, xs, pl, slots, mt, h, st);
+        if (mt <= 2) {
+            q4_down_small_fq(w.routed, w.shared, h, pl, mt, y, st);  // fused quant: wins up to 32 tokens
+        } else {
+            q_act_quant(h, Il, P, Il, h8, hs, st);  // 64-row tiles: the per-block redundant quantisation costs more than the launch
+            q4_down_small(w.routed, w.shared, h8, hs, pl, mt, y, st);
+        }
     }
-    q4_moe_combine(y, wgt, yS, sg, T, out, st);
+    q4_moe_combine(y, wgt, slots, T, out, st);
 }
 }  // namespace behemoth
