@@ -34,6 +34,7 @@
 #include "qwen4_pack.hpp"
 #include "qwen4_ngram.hpp"
 #include "behemoth/qwen4_ple.hpp"
+#include "behemoth/qwen4_sparse.hpp"
 
 static bool env_zero(const char *name) {  // opt-out switch: QWEN_X=0 disables, unset / anything else enables
     const char *e = std::getenv(name);
@@ -258,7 +259,9 @@ struct QwenStage {
         DeviceBuffer<uint8_t> q4_sh_w;                          // shared expert fp8: wgu [2Il][2048] | wd [2048][Il]
         DeviceBuffer<float> q4_sh_s;                            // scales: sgu [2Il/128][16] | sd [16][Il/128]
         Q4MoeWeights q4_moe;
-        DeviceBuffer<uint16_t> idx_qk, idx_qln, idx_kln;        // indexer (replicated)
+        DeviceBuffer<uint16_t> idx_qln, idx_kln;                // indexer norms (replicated)
+        Linear idx_lin;                                         // indexer qk projection [640][2048] bf16
+        DeviceBuffer<uint16_t> kidx, idx_ring;                  // compressed group-key pool [pages*16][128], raw-key ring [slots][8][128]
     };
     // KV cache element types (QWEN_KV = bf16 | k8v16 | fp8 (K and V e4m3) | k16v8), read once at pool setup
     bool kv_k8 = false, kv_v8 = false;
@@ -592,9 +595,24 @@ struct QwenStage {
     void load_q4(const std::filesystem::path &dir);
     void forward_chunk_q4(const int *tokens_h, int rows, int slot, int pos0);
     void q4_ar(const uint16_t *own, uint16_t *peer, int rows);
+    int q4_split_parts(int rows) const;                               // qwen4_prefill.inc: split prefill pass (0 = single pass)
     void q4_alloc_slots(int slots);
-    void q4_decode_prepare(int B);
+    void q4_decode_prepare(int B, int pass, int T);
+    // MTP (hybrid QSA + MoE layer on the 4-stream residual)
+    Linear mtp_fce, mtp_fch;
+    DeviceBuffer<uint16_t> mtp_ne, mtp_nh, mtp_fg, mtp_fd, mtp_fu, q4_mr, q4_hg, ple_pend;
+    DeviceBuffer<float> mtp_ee, mtp_hh;
+    Q4Hc mtp_hc_final;
+    std::vector<std::vector<int>> ple_pend_tok;
+    void q4_mtp_build(int rows, const int *tok_d, const uint16_t *h_src, bool graph);
+    void q4_mtp_layer_decode(int B, bool kv_only);
+    void q4_ar_write(uint16_t *r, const float *inj, const uint16_t *gain_next, int rows, bool fused = false);
+    void q4_spec_commit(int slot, int nacc);
     void decode_enqueue_q4(int B, int pass, int T);
+    DeviceBuffer<uint16_t> q4_qkb, q4_qidx;                     // sparse attention scratch: indexer qk bf16 [R][640], queries [R][4][128]
+    DeviceBuffer<float> q4_zidx, q4_sel_scr, q4_attn_scr;
+    DeviceBuffer<int> q4_sel, q4_rslot, q4_rpos;
+    size_t q4_sel_scr_bytes = 0, q4_attn_scr_bytes = 0;
     DeviceBuffer<uint16_t> q4_r, q4_mixed, q4_own, q4_peer;     // hc residual [R][8192], block input [R][2048], partials
     DeviceBuffer<uint16_t> q4_xn;                               // normalised hc residual [R][8192] (v2 HC API)
     DeviceBuffer<float> q4_inj;                                 // [R][4]
@@ -621,6 +639,7 @@ struct QwenStage {
     };
     std::vector<Seg> segs;
     void q4_ple_apply(const int *tokens_h, int rows, const std::vector<Seg> &sv);
+    void q4_mtp_prefill_rows(const int *tokens_h, int rows, const std::vector<Seg> &sv);
     // split prefill pass (prefill_big, TP2): the rows run as parts, software-pipelined so that the all-reduce of one
     // part (bf16 round kernel, D2H DMA, flag, peer H2D DMA on ar_cs) overlaps the compute of the other parts
     struct ArRnd {
@@ -633,6 +652,8 @@ struct QwenStage {
     std::vector<hipEvent_t> ev_a, ev_d;   // projections done -> scan, scan done -> out-projection (per part)
     int split_parts(int rows) const;
     void ar_round_start(ArRnd &r, int r0, int nr);
+    void q4_round_start(ArRnd &r, int r0, int nr);
+    void forward_layers_q4_split(const int *tokens_h, int rows, const std::vector<Seg> &sv, int parts);
     // fuse_ln: zero-centred norm weight of the NEXT op (fp8 / fp4 fused linears): the add and norm + quant run as one kernel
     // (returns true: h_norm / xq8 / xqs hold the part's normalised + quantised rows)
     bool ar_round_finish(ArRnd &r, const uint16_t *fuse_ln = nullptr);
@@ -683,6 +704,11 @@ struct QwenStage {
         for (int L = l_begin; L < l_end; ++L)
             if (cfg.is_full(L)) b += size_t(PAGE) * (k_row_bytes() + v_row_bytes());
         if (has_mtp) b += size_t(PAGE) * (k_row_bytes() + v_row_bytes());
+        if (cfg.q4) {
+            for (int L = l_begin; L < l_end; ++L)
+                if (cfg.is_full(L)) b += q4s_kidx_page_bytes();
+            if (has_mtp) b += q4s_kidx_page_bytes();
+        }
         return b;
     }
     // full-attention layers with KV pages (the MTP layer included)
@@ -710,6 +736,12 @@ struct QwenStage {
             w.vsc.resize(kv_v8 ? rows * cfg.nkv : 0);
             if (kv_k8) HIP_CHECK(hipMemset(w.ksc.data(), 0, w.ksc.bytes()));
             if (kv_v8) HIP_CHECK(hipMemset(w.vsc.data(), 0, w.vsc.bytes()));
+            if (cfg.q4) {  // sparse attention: compressed group keys (16 groups per KV page) and the open-group raw-key ring per slot
+                w.kidx.resize(size_t(pages) * 16 * 128);
+                w.idx_ring.resize(size_t(slots) * 8 * 128);
+                HIP_CHECK(hipMemset(w.kidx.data(), 0, w.kidx.bytes()));
+                HIP_CHECK(hipMemset(w.idx_ring.data(), 0, w.idx_ring.bytes()));
+            }
         }
         for (int L = l_begin; L < l_end; ++L) {
             LayerW &w = layers[size_t(L)];
@@ -718,16 +750,22 @@ struct QwenStage {
             w.dstate.resize(size_t(entries) * cfg.lin_nv * cfg.lin_kd * cfg.lin_vd);
         }
         if (has_mtp) {
-            hslot.resize(size_t(slots) * HS * cfg.hidden);
+            const size_t hw = cfg.q4 ? size_t(4) * cfg.hidden : size_t(cfg.hidden);
+            hslot.resize(size_t(slots) * HS * hw);
             HIP_CHECK(hipMemset(hslot.data(), 0, hslot.bytes()));
-            mchain.resize(size_t(slots) * cfg.hidden);
+            mchain.resize(size_t(slots) * hw);
             HIP_CHECK(hipMemset(mchain.data(), 0, mchain.bytes()));
         }
         ptab_d.resize(size_t(slots) * mp);
         HIP_CHECK(hipMemset(ptab_d.data(), 0, ptab_d.bytes()));
     }
     void reset_slot(int slot) {
-        if (cfg.q4) q4_ple_reset(slot);
+        if (cfg.q4) {
+            q4_ple_reset(slot);
+            for (int L = l_begin; L < l_end; ++L)
+                if (layers[size_t(L)].full && layers[size_t(L)].idx_ring.size())
+                    HIP_CHECK(hipMemsetAsync(layers[size_t(L)].idx_ring.data() + size_t(slot) * 8 * 128, 0, size_t(8) * 128 * 2, stream));
+        }
         for (int L = l_begin; L < l_end; ++L) {
             LayerW &w = layers[size_t(L)];
             if (w.full) continue;
@@ -743,8 +781,8 @@ struct QwenStage {
         const size_t pe = size_t(PAGE) * cfg.nkv * cfg.hd;  // elements per page
         const size_t pk = pe * (kv_k8 ? 1 : 2), pv = pe * (kv_v8 ? 1 : 2), ps = size_t(PAGE) * cfg.nkv;
         if (has_mtp)
-            HIP_CHECK(hipMemcpyAsync(hslot.data() + size_t(dst) * HS * cfg.hidden, hslot.data() + size_t(src) * HS * cfg.hidden,
-                                     size_t(HS) * cfg.hidden * 2, hipMemcpyDeviceToDevice, stream));
+            HIP_CHECK(hipMemcpyAsync(hslot.data() + size_t(dst) * HS * cfg.hidden * (cfg.q4 ? 4 : 1), hslot.data() + size_t(src) * HS * cfg.hidden * (cfg.q4 ? 4 : 1),
+                                     size_t(HS) * cfg.hidden * (cfg.q4 ? 4 : 1) * 2, hipMemcpyDeviceToDevice, stream));
         std::vector<LayerW *> all;
         for (int L = l_begin; L < l_end; ++L) all.push_back(&layers[size_t(L)]);
         if (has_mtp) all.push_back(&mtpw);
@@ -762,7 +800,13 @@ struct QwenStage {
                     if (kv_v8)
                         HIP_CHECK(hipMemcpyAsync(w.vsc.data() + dp[i] * ps, w.vsc.data() + sp[i] * ps, ps * 4,
                                                  hipMemcpyDeviceToDevice, stream));
+                    if (cfg.q4 && w.kidx.size())
+                        HIP_CHECK(hipMemcpyAsync(w.kidx.data() + dp[i] * 16 * 128, w.kidx.data() + sp[i] * 16 * 128, size_t(16) * 128 * 2,
+                                                 hipMemcpyDeviceToDevice, stream));
                 }
+                if (cfg.q4 && w.idx_ring.size())
+                    HIP_CHECK(hipMemcpyAsync(w.idx_ring.data() + size_t(dst) * 8 * 128, w.idx_ring.data() + size_t(src) * 8 * 128,
+                                             size_t(8) * 128 * 2, hipMemcpyDeviceToDevice, stream));
             } else {
                 HIP_CHECK(hipMemcpyAsync(w.ring.data() + size_t(sent(dst)) * rn, w.ring.data() + size_t(sent(src)) * rn, rn * 4,
                                          hipMemcpyDeviceToDevice, stream));
@@ -771,6 +815,11 @@ struct QwenStage {
                 HIP_CHECK(hipMemcpyAsync(db + size_t(sent(dst)) * sn * es, db + size_t(sent(src)) * sn * es, sn * es,
                                          hipMemcpyDeviceToDevice, stream));
             }
+        }
+        if (cfg.q4 && ple_on) {  // PLE: hash context + 9-row conv history of the slot
+            ple_sts[size_t(dst)] = ple_sts[size_t(src)];
+            HIP_CHECK(hipMemcpyAsync(ple_hslots.data() + size_t(dst) * 9 * 4 * cfg.hidden, ple_hslots.data() + size_t(src) * 9 * 4 * cfg.hidden,
+                                     size_t(9) * 4 * cfg.hidden * 2, hipMemcpyDeviceToDevice, stream));
         }
         HIP_CHECK(hipStreamSynchronize(stream));
     }
@@ -831,12 +880,39 @@ struct QwenStage {
     size_t dstate_es() const { return std::getenv("QWEN_DSTATE_BF16") ? 2 : 4; }
     size_t ring_n() const { return size_t(cfg.conv_dim()) * cfg.conv_k; }
     size_t dstate_n() const { return size_t(cfg.lin_nv) * cfg.lin_kd * cfg.lin_vd; }
-    size_t snap_bytes() const {  // host layout: per DeltaNet layer [ring f32 | state] + MTP hidden row
+    size_t hrow() const { return cfg.q4 ? size_t(4) * cfg.hidden : size_t(cfg.hidden); }  // hslot / snap_h row width (elements)
+    // qwen4 extra snapshot state (device block): PLE conv ring [9][4H] + the indexer raw-key ring [8][128] of every KV layer (MTP included)
+    DeviceBuffer<uint8_t> snap_x, xstg_x;
+    std::vector<q4::PleSeqState> snap_ple;  // hash context of the GPU snapshot entries
+    size_t snap_xbytes() const {
+        if (!cfg.q4) return 0;
+        size_t b = ple_on ? size_t(9) * 4 * cfg.hidden * 2 : 0;
+        for (int L = l_begin; L < l_end; ++L)
+            if (cfg.is_full(L)) b += size_t(8) * 128 * 2;
+        if (has_mtp) b += size_t(8) * 128 * 2;
+        return b;
+    }
+    size_t pg_xb() const { return cfg.q4 ? q4s_kidx_page_bytes() : 0; }
+    size_t snap_bytes() const {  // host layout: per DeltaNet layer [ring f32 | state] + MTP hidden row (+ qwen4: extra block + 2 hash ids)
         size_t b = 0;
         for (int L = l_begin; L < l_end; ++L)
             if (!cfg.is_full(L)) b += ring_n() * 4 + dstate_n() * dstate_es();
-        if (has_mtp) b += size_t(cfg.hidden) * 2;
+        if (has_mtp) b += hrow() * 2;
+        if (cfg.q4) b += snap_xbytes() + 8;
         return b;
+    }
+    // qwen4 extra state of `slot` <-> block at `blk` (device); dir 0: slot -> block, 1: block -> slot
+    void q4_slot_extra(int slot, uint8_t *blk, bool to_slot, hipStream_t s) {
+        size_t off = 0;
+        auto cp = [&](uint8_t *slot_p, size_t n) {
+            if (to_slot) HIP_CHECK(hipMemcpyAsync(slot_p, blk + off, n, hipMemcpyDeviceToDevice, s));
+            else HIP_CHECK(hipMemcpyAsync(blk + off, slot_p, n, hipMemcpyDeviceToDevice, s));
+            off += n;
+        };
+        if (ple_on) cp(reinterpret_cast<uint8_t *>(ple_hslots.data()) + size_t(slot) * 9 * 4 * cfg.hidden * 2, size_t(9) * 4 * cfg.hidden * 2);
+        for (int L = l_begin; L < l_end; ++L)
+            if (cfg.is_full(L)) cp(reinterpret_cast<uint8_t *>(layers[size_t(L)].idx_ring.data()) + size_t(slot) * 8 * 128 * 2, size_t(8) * 128 * 2);
+        if (has_mtp) cp(reinterpret_cast<uint8_t *>(mtpw.idx_ring.data()) + size_t(slot) * 8 * 128 * 2, size_t(8) * 128 * 2);
     }
     // pieces of a snapshot: (device address of state entry `e`, bytes), host order
     template <class F> void snap_pieces(int e, F f) {
@@ -856,9 +932,13 @@ struct QwenStage {
             HIP_CHECK(hipMemcpyAsync(dst[i++], p, n, hipMemcpyDeviceToDevice, stream));
         });
         if (has_mtp && pos > 0)
-            HIP_CHECK(hipMemcpyAsync(snap_h.data() + size_t(e) * cfg.hidden,
-                                     hslot.data() + (size_t(slot) * HS + size_t((pos - 1) % HS)) * cfg.hidden,
-                                     size_t(cfg.hidden) * 2, hipMemcpyDeviceToDevice, stream));
+            HIP_CHECK(hipMemcpyAsync(snap_h.data() + size_t(e) * hrow(),
+                                     hslot.data() + (size_t(slot) * HS + size_t((pos - 1) % HS)) * hrow(),
+                                     hrow() * 2, hipMemcpyDeviceToDevice, stream));
+        if (cfg.q4) {
+            q4_slot_extra(slot, snap_x.data() + size_t(e) * snap_xbytes(), false, stream);
+            if (ple_on) snap_ple[size_t(e)] = ple_sts[size_t(slot)];
+        }
     }
     void snap_load(int e, int slot, int pos) {
         std::vector<char *> src;
@@ -868,13 +948,27 @@ struct QwenStage {
             HIP_CHECK(hipMemcpyAsync(p, src[i++], n, hipMemcpyDeviceToDevice, stream));
         });
         if (has_mtp && pos > 0)
-            HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(slot) * HS + size_t((pos - 1) % HS)) * cfg.hidden,
-                                     snap_h.data() + size_t(e) * cfg.hidden, size_t(cfg.hidden) * 2,
+            HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(slot) * HS + size_t((pos - 1) % HS)) * hrow(),
+                                     snap_h.data() + size_t(e) * hrow(), hrow() * 2,
                                      hipMemcpyDeviceToDevice, stream));
+        if (cfg.q4) {
+            q4_slot_extra(slot, snap_x.data() + size_t(e) * snap_xbytes(), true, stream);
+            if (ple_on) ple_sts[size_t(slot)] = snap_ple[size_t(e)];
+        }
     }
     // MTP K/V of position pos = (hidden of pos from hslot, token tok): what the prefill writes for
     // a chunk's last row, for a sequence resumed at pos + 1
     void mtp_kv_row(int slot, int pos, int tok) {
+        if (cfg.q4) {
+            const int H4 = 4 * cfg.hidden;
+            HIP_CHECK(hipMemcpyAsync(q4_r.data(), hslot.data() + (size_t(slot) * HS + size_t(pos % HS)) * H4, size_t(H4) * 2, hipMemcpyDeviceToDevice, stream));
+            const int old = next0;
+            next0 = tok;
+            const int dummy_tok = 0;
+            q4_mtp_prefill_rows(&dummy_tok, 1, std::vector<Seg>{{slot, pos, 0, 1}});
+            next0 = old;
+            return;
+        }
         const QwenRuntimeConfig &c = cfg;
         const int H = c.hidden, A = c.nq * c.hd, Wq = c.nq * 2 * c.hd, Wk = c.nkv * c.hd, Wf = Wq + 2 * Wk;
         HIP_CHECK(hipMemcpyAsync(mh.data(), hslot.data() + (size_t(slot) * HS + size_t(pos % HS)) * H, size_t(H) * 2,
@@ -916,11 +1010,16 @@ struct QwenStage {
         std::vector<QPageLayer> t;
         for (LayerW *w : kv_layers())
             t.push_back({w->kc.data(), w->vc.data(), reinterpret_cast<uint8_t *>(w->ksc.data()),
-                         reinterpret_cast<uint8_t *>(w->vsc.data())});
+                         reinterpret_cast<uint8_t *>(w->vsc.data()), cfg.q4 ? reinterpret_cast<uint8_t *>(w->kidx.data()) : nullptr});
         n_xlayers = int(t.size());
         xlayers.resize(t.size());
         HIP_CHECK(hipMemcpy(xlayers.data(), t.data(), t.size() * sizeof(QPageLayer), hipMemcpyHostToDevice));
-        snap_h.resize(size_t(std::max(1, n_snap)) * cfg.hidden);
+        snap_h.resize(size_t(std::max(1, n_snap)) * hrow());
+        if (cfg.q4) {
+            snap_x.resize(size_t(std::max(1, n_snap)) * std::max<size_t>(1, snap_xbytes()));
+            xstg_x.resize(std::max<size_t>(1, snap_xbytes()));
+            snap_ple.assign(size_t(std::max(1, n_snap)), q4::PleSeqState{});
+        }
     }
     char *host_page(int p) const {
         return hblocks.at(size_t(p) / HBLK) + (size_t(p) % HBLK) * page_bytes();
@@ -952,7 +1051,7 @@ struct QwenStage {
             };
             if (save) {
                 HIP_CHECK(hipStreamWaitEvent(xs, xfree[b], 0));
-                q_kv_pack_pages(xlayers.data(), n_xlayers, list, pg_kb(), pg_vb(), pg_sb(), stg, false, xs);
+                q_kv_pack_pages(xlayers.data(), n_xlayers, list, pg_kb(), pg_vb(), pg_sb(), stg, false, xs, pg_xb());
                 HIP_CHECK(hipEventRecord(xready[b], xs));
                 HIP_CHECK(hipStreamWaitEvent(xc, xready[b], 0));
                 copies();
@@ -962,7 +1061,7 @@ struct QwenStage {
                 copies();
                 HIP_CHECK(hipEventRecord(xready[b], xc));
                 HIP_CHECK(hipStreamWaitEvent(xs, xready[b], 0));
-                q_kv_pack_pages(xlayers.data(), n_xlayers, list, pg_kb(), pg_vb(), pg_sb(), stg, true, xs);
+                q_kv_pack_pages(xlayers.data(), n_xlayers, list, pg_kb(), pg_vb(), pg_sb(), stg, true, xs, pg_xb());
                 HIP_CHECK(hipEventRecord(xfree[b], xs));
             }
         }
@@ -985,12 +1084,32 @@ struct QwenStage {
             off += n;
         });
         if (has_mtp) {
-            const size_t hb = size_t(cfg.hidden) * 2;
+            const size_t hb = hrow() * 2;
             if (save)
-                HIP_CHECK(hipMemcpyAsync(hp + off, snap_h.data() + size_t(e_or_slot) * cfg.hidden, hb, hipMemcpyDeviceToHost, xc));
+                HIP_CHECK(hipMemcpyAsync(hp + off, snap_h.data() + size_t(e_or_slot) * hrow(), hb, hipMemcpyDeviceToHost, xc));
             else if (pos > 0)
-                HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(e_or_slot) * HS + size_t((pos - 1) % HS)) * cfg.hidden, hp + off,
+                HIP_CHECK(hipMemcpyAsync(hslot.data() + (size_t(e_or_slot) * HS + size_t((pos - 1) % HS)) * hrow(), hp + off,
                                          hb, hipMemcpyHostToDevice, xc));
+            off += hb;
+        }
+        if (cfg.q4) {
+            const size_t xb = snap_xbytes();
+            if (save) {
+                HIP_CHECK(hipMemcpyAsync(hp + off, snap_x.data() + size_t(e_or_slot) * xb, xb, hipMemcpyDeviceToHost, xc));
+                if (ple_on) {
+                    int32_t ids[2] = {snap_ple[size_t(e_or_slot)].prev[0], snap_ple[size_t(e_or_slot)].prev[1]};
+                    std::memcpy(hp + off + xb, ids, 8);
+                }
+            } else {
+                HIP_CHECK(hipMemcpyAsync(xstg_x.data(), hp + off, xb, hipMemcpyHostToDevice, xc));
+                q4_slot_extra(e_or_slot, xstg_x.data(), true, xc);
+                if (ple_on) {
+                    int32_t ids[2];
+                    std::memcpy(ids, hp + off + xb, 8);
+                    ple_sts[size_t(e_or_slot)].prev[0] = ids[0];
+                    ple_sts[size_t(e_or_slot)].prev[1] = ids[1];
+                }
+            }
         }
         HIP_CHECK(hipEventRecord(done, xc));
     }
@@ -1287,6 +1406,7 @@ void QwenStage::run_linear(const Linear &L, const uint16_t *x, int ldx, int rows
 }
 
 #include "qwen4_stage.inc"
+#include "qwen4_prefill.inc"
 
 void QwenStage::load(const std::filesystem::path &dir) {
     if (cfg.q4) {
@@ -2512,7 +2632,7 @@ void QwenStage::decode_enqueue(int B, int pass, int T) {
 }
 
 void QwenStage::decode_launch(int B, int pass, int T) {
-    if (cfg.q4) q4_decode_prepare(B);
+    if (cfg.q4) q4_decode_prepare(B, pass, T);
     static const bool no_graph = std::getenv("QWEN_NO_GRAPH") != nullptr;
     if (no_graph) {
         decode_enqueue(B, pass, T);
@@ -3188,6 +3308,11 @@ struct QwenModel::Impl {
             const Pend &p = pend[i];
             const int j = std::max(0, std::min(p.k, acc[i]));
             seq_len[size_t(p.slot)] = p.L + 1 + j;
+            if (cfg.q4)
+                for (auto &s : st) {
+                    HIP_CHECK(hipSetDevice(s->device));
+                    s->q4_spec_commit(p.slot, j + 1);
+                }
             for (int t = 0; t < p.k; ++t) {
                 if (t == j) {
                     sfree.push_back(phys[size_t(p.slot)]);

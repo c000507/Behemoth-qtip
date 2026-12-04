@@ -209,9 +209,9 @@ __global__ __launch_bounds__(512) void q4_plan_small_kernel(const int *__restric
     plan_block(sidx, P, E, tm, maxtiles, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
 }
 // router top-k fused with the plan (decode): 16 waves take the tokens, idx / wgt go to global memory for the combine
-__global__ __launch_bounds__(512) void q4_route_plan_kernel(const float *__restrict__ logits, int m, int E_router, int T, int slots, int ep_base, int ep_n,
-                                                            int E, int tm, int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts,
-                                                            int *offs, int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
+__device__ __forceinline__ void route_plan_body(const float *__restrict__ logits, int m, int E_router, int T, int slots, int ep_base, int ep_n, int E,
+                                                int tm, int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts, int *offs,
+                                                int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
     __shared__ int sidx[PSMALL];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int t = wave; t < T; t += 16) {
@@ -233,6 +233,56 @@ __global__ __launch_bounds__(512) void q4_route_plan_kernel(const float *__restr
     __syncthreads();
     plan_block(sidx, T * slots, E, tm, maxtiles, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
 }
+__global__ __launch_bounds__(512) void q4_route_plan_kernel(const float *__restrict__ logits, int m, int E_router, int T, int slots, int ep_base, int ep_n,
+                                                            int E, int tm, int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts,
+                                                            int *offs, int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
+    route_plan_body(logits, m, E_router, T, slots, ep_base, ep_n, E, tm, maxtiles, idx, wgt, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
+}
+// router GEMM (T <= 16 rows; one 16-feature tile per block, 16 waves split K by 128) + route / plan in the LAST block to finish: one launch
+// instead of two (decode). The self-resetting counter is a module global (one fused router per device stream at a time).
+__device__ unsigned g_router_ctr = 0;
+__global__ __launch_bounds__(512) void q4_router_fused_kernel(const uint16_t *__restrict__ w, const uint16_t *__restrict__ x, int ldx, int T, int m,
+                                                              float *__restrict__ logits, int E_router, int slots, int ep_base, int ep_n, int E, int tm,
+                                                              int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts, int *offs,
+                                                              int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
+    __shared__ float red[16][32][8];
+    __shared__ int is_last;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+    const int f0 = int(blockIdx.x) * 16;
+    const uint16_t *wr = w + size_t(f0 + c) * H + 8 * h + wave * 128;
+    const uint16_t *xr = x + size_t(min(c, T - 1)) * ldx + 8 * h + wave * 128;
+    u4v a[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) a[i] = *reinterpret_cast<const u4v *>(wr + 16 * i);
+    v8f acc = zero8();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc = wmma_bf(a[i], *reinterpret_cast<const u4v *>(xr + 16 * i), acc);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) red[wave][lane][i] = acc[i];
+    __syncthreads();
+    if (wave == 0 && c < T) {
+        float s[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float v = 0.f;
+#pragma unroll
+            for (int q = 0; q < 16; ++q) v += red[q][lane][i];
+            s[i] = bf2f(f2bf(v));
+        }
+        float4 *o = reinterpret_cast<float4 *>(logits + size_t(c) * m + f0 + 8 * h);
+        o[0] = make_float4(s[0], s[1], s[2], s[3]);
+        o[1] = make_float4(s[4], s[5], s[6], s[7]);
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) is_last = atomicAdd(&g_router_ctr, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+    if (threadIdx.x == 0) g_router_ctr = 0;
+    route_plan_body(logits, m, E_router, T, slots, ep_base, ep_n, E, tm, maxtiles, idx, wgt, counts, offs, perm, tile_e, tile_s, tile_n, ntiles);
+}
+
 // multi-block: pass 1 (counts must be zeroed): LDS histogram of a chunk of 512 pairs, added to counts
 __global__ __launch_bounds__(512) void q4_count_kernel(const int *__restrict__ idx, int P, int E, int *__restrict__ counts) {
     __shared__ int h[512];
@@ -677,6 +727,13 @@ void q4_moe_plan(const int *idx, Q4MoePlan &p, hipStream_t st) {
     }
     HIP_CHECK(hipGetLastError());
 }
+void q4_router_fused(const uint16_t *x, int ldx, const uint16_t *w, int m, float *logits, int E_router, int slots, int ep_base, int ep_n, int *idx,
+                     float *wgt, Q4MoePlan &p, hipStream_t st) {
+    if (p.T > 16 || p.P > PSMALL || m % 16) throw std::runtime_error("q4_router_fused: T <= 16");
+    q4_router_fused_kernel<<<unsigned(m / 16), 512, 0, st>>>(w, x, ldx, p.T, m, logits, E_router, slots, ep_base, ep_n, p.E, p.tm, p.maxtiles, idx, wgt,
+                                                             p.counts, p.offs, p.perm, p.tile_e, p.tile_s, p.tile_n, p.ntiles);
+    HIP_CHECK(hipGetLastError());
+}
 void q4_route_plan(const float *logits, int m, int E_router, int slots, int ep_base, int ep_n, int *idx, float *wgt, Q4MoePlan &p, hipStream_t st) {
     if (p.P > PSMALL) {
         q4_router_topk(logits, m, E_router, p.T, slots, ep_base, ep_n, idx, wgt, st);
@@ -798,9 +855,15 @@ void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *works
     uint8_t *h8 = reinterpret_cast<uint8_t *>(ws + L.h8);
     float *hs = reinterpret_cast<float *>(ws + L.hs);
 
+    static const bool fuse_router = std::getenv("QWEN4_MOE_FUSE") != nullptr;  // item 4: router GEMM + route + plan in one launch (T <= 16)
     q_act_quant(x, H, T, H, x8, xs, st);
-    q4_router_logits(x, H, T, w.router, w.router_rows, logits, st);
-    q4_route_plan(logits, w.router_rows, w.E_global, slots, w.ep_base, w.routed.E == w.E_global ? 0 : w.routed.E, idx, wgt, pl, st);
+    const int ep_n = w.routed.E == w.E_global ? 0 : w.routed.E;
+    if (fuse_router && T <= 16 && P <= 4096) {
+        q4_router_fused(x, H, w.router, w.router_rows, logits, w.E_global, slots, w.ep_base, ep_n, idx, wgt, pl, st);
+    } else {
+        q4_router_logits(x, H, T, w.router, w.router_rows, logits, st);
+        q4_route_plan(logits, w.router_rows, w.E_global, slots, w.ep_base, ep_n, idx, wgt, pl, st);
+    }
     if (big) {
         q4_gateup_big(w.routed, w.shared, x8, xs, pl, slots, h, st);
         q_act_quant(h, Il, P, Il, h8, hs, st);

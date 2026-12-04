@@ -1,6 +1,7 @@
 // Qwen4-35B-A3B hyper-connection (4-stream gated residual) kernels. Layouts / math: include/behemoth/qwen4_kernels.hpp.
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 #include "behemoth/gpu.hpp"
@@ -200,10 +201,14 @@ __global__ __launch_bounds__(256) void q4_hc_act_kernel(const float *__restrict_
 // gate = sigmoid(lo . up^T), mixed = bf16(mean_s gate * xn). grid (2048 / 64, token tile groups), block 8 waves = 4 groups of 16
 // features x 2 K halves (128 each); the 4 streams of a feature group are 4 WMMA row tiles whose fragments stay in registers
 // over the MTT token tiles of the block.
-template <int MTT>
+// FA (T <= 16, MTT 1): the split-K partials of [lo | inject] are reduced here (silu / sigmoid) instead of by q4_hc_act_kernel: lo goes to LDS
+// (no global round trip, one launch less), block column 0 writes inj.
+template <int MTT, bool FA>
 __global__ __launch_bounds__(256) void q4_hc_mix_kernel(const uint16_t *__restrict__ xn, const uint16_t *__restrict__ up,
-                                                        const uint16_t *__restrict__ lo, int T, uint16_t *__restrict__ mixed) {
+                                                        const uint16_t *__restrict__ lo, int T, uint16_t *__restrict__ mixed,
+                                                        const float *__restrict__ part, float *__restrict__ inj) {
     __shared__ float red[4][HC][32][8];
+    __shared__ __align__(16) uint16_t lo_s[FA ? 16 : 1][FA ? LR + 8 : 1];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
     const int dg = wave & 3, kh = wave >> 2;
     const int d0 = int(blockIdx.x) * 64 + dg * 16;
@@ -214,12 +219,24 @@ __global__ __launch_bounds__(256) void q4_hc_mix_kernel(const uint16_t *__restri
 #pragma unroll
         for (int i = 0; i < 8; ++i) a[s][i] = *reinterpret_cast<const u4v *>(ur + 16 * i);
     }
+    if constexpr (FA) {
+        for (int i = 0; i < T; ++i) {
+            float v = 0.f, b = 0.f;
+            for (int ks = 0; ks < Q4_HC_SPLITK; ++ks) {
+                v += part[(size_t(ks) * T + i) * 272 + threadIdx.x];
+                if (inj && blockIdx.x == 0 && threadIdx.x < HC) b += part[(size_t(ks) * T + i) * 272 + LR + threadIdx.x];
+            }
+            lo_s[i][threadIdx.x] = f2bf(silu_f(v * 0.25f));
+            if (inj && blockIdx.x == 0 && threadIdx.x < HC) inj[size_t(i) * HC + threadIdx.x] = 2.0f * sigm(b * 0.25f);
+        }
+        __syncthreads();
+    }
 #pragma unroll
     for (int q = 0; q < MTT; ++q) {
         const int t0 = (int(blockIdx.y) * MTT + q) * 16;
         if (t0 >= T) break;
         const int tok = min(t0 + c, T - 1);
-        const uint16_t *lr = lo + size_t(tok) * LR + kh * 128 + 8 * h;
+        const uint16_t *lr = FA ? &lo_s[min(c, T - 1)][kh * 128 + 8 * h] : lo + size_t(tok) * LR + kh * 128 + 8 * h;
         v8f acc[HC];
 #pragma unroll
         for (int s = 0; s < HC; ++s) acc[s] = zero8();
@@ -277,11 +294,17 @@ void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint
     } else {
         q4_hc_down_kernel<4><<<dim3(has_inj ? 17u : 16u, Q4_HC_SPLITK, unsigned((tt + 3) / 4)), 128, 0, st>>>(xn, hc.down, hc.inject, T, part);
     }
+    static const bool fuse = std::getenv("QWEN4_HC_FUSE") != nullptr;  // item 3: act fused into the mix kernel (T <= 16)
+    if (fuse && T <= 4) {
+        q4_hc_mix_kernel<1, true><<<dim3(D / 64, 1u), 256, 0, st>>>(xn, hc.up, lo, T, mixed, part, has_inj ? inj : nullptr);
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
     q4_hc_act_kernel<<<unsigned(T), 256, 0, st>>>(part, T, lo, has_inj ? inj : nullptr);
     if (T <= 64) {
-        q4_hc_mix_kernel<1><<<dim3(D / 64, unsigned(tt)), 256, 0, st>>>(xn, hc.up, lo, T, mixed);
+        q4_hc_mix_kernel<1, false><<<dim3(D / 64, unsigned(tt)), 256, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr);
     } else {
-        q4_hc_mix_kernel<4><<<dim3(D / 64, unsigned((tt + 3) / 4)), 256, 0, st>>>(xn, hc.up, lo, T, mixed);
+        q4_hc_mix_kernel<4, false><<<dim3(D / 64, unsigned((tt + 3) / 4)), 256, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr);
     }
     HIP_CHECK(hipGetLastError());
 }

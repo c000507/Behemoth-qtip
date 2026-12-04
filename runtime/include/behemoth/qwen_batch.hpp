@@ -217,14 +217,15 @@ namespace behemoth {
 // v + p * vb, K / V scales at ks + p * sb / vs + p * sb (sb = 0: no scale arrays). Sizes multiples of 16.
 struct QPageLayer {
     uint8_t *k = nullptr, *v = nullptr, *ks = nullptr, *vs = nullptr;
+    uint8_t *x = nullptr;  // optional extra per-page section of xb bytes (qwen4: compressed indexer keys)
 };
 constexpr int Q_PAGE_XFER_MAX = 64;  // pages per pack / unpack launch
 struct QPageList {
     int n = 0;
     int ids[Q_PAGE_XFER_MAX]{};
 };
-// staging page i = [layer 0: K | V | KS | VS][layer 1 ...] (kb + vb + 2 sb bytes per layer). unpack:
+// staging page i = [layer 0: K | V | KS | VS | X][layer 1 ...] (kb + vb + 2 sb + xb bytes per layer). unpack:
 // staging -> pool. layers: device array [nl].
 void q_kv_pack_pages(const QPageLayer *layers, int nl, const QPageList &pages, size_t kb, size_t vb, size_t sb,
-                     uint8_t *staging, bool unpack, hipStream_t st);
+                     uint8_t *staging, bool unpack, hipStream_t st, size_t xb = 0);
 }  // namespace behemoth

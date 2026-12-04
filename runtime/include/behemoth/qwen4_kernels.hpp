@@ -65,6 +65,11 @@ struct Q4ArMirror {
     int nslot = 0;
 };
 
+// router logits GEMM (T <= 16, T * slots <= 4096) + q4_route_plan in ONE launch (last block to finish routes); same outputs as q4_router_logits +
+// q4_route_plan. q4_moe_forward uses it for T <= 16 when QWEN4_MOE_FUSE is set.
+void q4_router_fused(const uint16_t *x, int ldx, const uint16_t *w, int m, float *logits, int E_router, int slots, int ep_base, int ep_n, int *idx,
+                     float *wgt, Q4MoePlan &p, hipStream_t st);
+
 // Expert weights of one layer on one GPU (local shard: intermediate Il = 512 / tp). Layouts (rows x K, row-major):
 //   wgu  [E][2*Il][2048] e4m3 = [gate rows | up rows],  sgu [E][2*Il/128][16] f32 (weight_scale_inv)
 //   wd   [E][2048][Il]   e4m3,                          sd  [E][16][Il/128]    f32

@@ -303,6 +303,7 @@ int main(int argc, char **argv) {
                 std::vector<std::vector<behemoth::QwenCand>> cs(size_t(NV), std::vector<behemoth::QwenCand>(static_cast<size_t>(K)));
                 for (int v = 0; v < NV; ++v) {
                     setenv("QWEN_PF_PARTS", modes[v], 1);
+                    setenv("QWEN4_PF_PARTS", modes[v], 1);  // qwen4 split pass (1 = single pass)
                     m.seq_start(v);
                     for (int p = 0; p < split_test;) {
                         const int n = std::min(m.chunk(), split_test - p);
@@ -313,7 +314,13 @@ int main(int argc, char **argv) {
                     }
                 }
                 unsetenv("QWEN_PF_PARTS");
+                unsetenv("QWEN4_PF_PARTS");
                 int bad = 0;
+                for (int v = 1; v < NV; ++v) {
+                    double md = 0; int same = 0;
+                    for (int i = 0; i < K; ++i) { md = std::max(md, double(std::fabs(cs[0][size_t(i)].logit - cs[size_t(v)][size_t(i)].logit))); same += cs[0][size_t(i)].id == cs[size_t(v)][size_t(i)].id; }
+                    std::printf("split-test: parts %s vs 1: top-%d ids equal %d, max |dlogit| %.5f\n", modes[v], K, same, md);
+                }
                 for (int v = 1; v < NV; ++v)
                     for (int i = 0; i < K; ++i)
                         if (cs[0][size_t(i)].id != cs[size_t(v)][size_t(i)].id || std::memcmp(&cs[0][size_t(i)].logit, &cs[size_t(v)][size_t(i)].logit, 4)) ++bad;
