@@ -109,3 +109,22 @@
   * Cause: the hipBLASLt bf16 GEMM used for the prefill projections is not invariant to the row's position / the pass's row count (the 27B serving path avoids it for this reason). Fix direction: fp8 (or a row-invariant bf16) prefill linears by default. Quality gate for fp8 linears still open (see below).
 - Intermittent fault, separate from the above: identical runs differ (prose0 ppl 10.006 .. 10.312 over 12 identical runs; long0 ppl default 3.2366 / 3.2231 / 3.2274, fp8 linears 3.2778 / 3.2764 / 3.2433; fp8 serve-ppl 2.019 vs 2.205 (reference 2.074)) and ~1 in 12 (kernel agent: ~20%) short runs end in NaN.
   `QWEN4_NANCHK=1` (per-stage NaN scan of the prefill pass) located the first bad stage of a NaN run at **rank 1, layer 0, MoE output** (5808 non-finite of 179 x 2048), everything checked before it (attention hc mixed, out-proj, exchange, residual) finite. Handed to the kernel agent (MoE / hc kernels) with the repro; extra checks on the MLP hc read were added to separate hc from MoE.
+
+## Determinism fix, row-invariant prefill, MTP + prefix-cache verification, server run (2026-12-04/05)
+- Root cause of the run-to-run variation and the intermittent NaN: `q4::Checkpoint::map_file` was not thread safe (pack_experts runs 8 threads per rank, both ranks load concurrently; the pointer was
+  published before `data_off`): ~10% of the packed expert blobs per process read from the safetensors header instead of the tensor. Fixed (mutex + publish last, commit b109b86, kernel agent).
+  After the fix identical processes are bit-identical (prose ppl 10.0945 x8, long0 3.2274 x3 bf16 / 3.2724 x3 fp8-linears, serve-ppl 2.0566 x2).
+- Batched == alone: prefill projections now use the row-invariant `q4_gemm_bf16` (64-row blocks) instead of hipBLASLt, whose result depended on the row's position / the pass's row count (packed prefill of identical
+  prompts differed per segment from layer 0, 6.5e-4, amplified through DeltaNet + 40 layers). packcheck 4 x 100: 0 segments differ, equal to a separate prefill; `--batch-test` 4/4 and 8/8 identical; distinct-row rowcheck
+  B=4 40 steps 0 mismatches. (`QWEN4_HIPBLASLT_PREFILL=1` restores the old path for benchmarking.)
+- Prefix cache tests (w24, N/P = 900/320, 1500/700, 3000/2100, 4200/3000, without and with the MTP head): GPU snapshot + pages + tail == cold split at P (bits), host tier restore into permuted pages (bits),
+  greedy tokens identical, MTP greedy after restore == plain, 64-aligned split invariance (bits): all PASS in all 4 configs (below and above 2050). The tolerance checks for UNALIGNED cold splits vs an unsplit prefill
+  failed in 5 of 12 cases at default (logit shifts 1 to 3.5: DeltaNet 64-grid chunk restart + this network's noise amplification) and passed at N=1500/3000 under FULL; they are not a cache-correctness property.
+- MTP (alone and batched, distinct prompts, vs plain greedy): B=2 k=1 2/2, B=4 k=2 4/4, B=8 k=3 8/8; prompts > 2050 tokens (2262 to 3300 tokens): B=4 k=2 4/4, B=8 k=3 8/8; acceptance d1 0.73 to 0.87, d2 0.37 to 0.47, d3 0.28 to 0.29.
+- fp8 switches: all 12 switch combinations run (an fp8 + MTP fault was my bug: MTP decode code used bf16 weights that FP8_LIN does not upload). Decode step ms B=1/4/16 (ctx 1024, MTP head loaded, k=0):
+  defaults 9.29/10.05/13.00; FP8_LIN=lm,idx 8.88/9.58/12.46; FP8_LIN=all 8.17/8.80/11.59; FULL 6.88/7.80/10.88 (145 tok/s plain B=1); FULL + MTP k=1 8.83 ms, 2.00 tok/step, 226 tok/s B=1, 770 agg B=4, 1503 agg B=16.
+- Quality gate (ppl, TP2; CPU fp32 reference 9.955 / 2.0739): default short 10.2089, long0 3.2168, serve 4007+254 2.1616, serve 16+1500 4.5318; lm,idx 10.3142 / 3.2389 / 2.1272 / -; FULL 10.3774 / 3.2724 / 2.1795 / 4.6280
+  (FULL vs default +1.7% short, +1.7% long, +0.8% 254-step, +2.1% 1500-step). Under FULL: greedy MTP == plain (B=4 k=2 4/4), prefix tests PASS.
+- Server run (port 8031): FULL env + MTP k=1 + prefix cache (host tier 64 GB, 128 snapshots) + max-context 200000 (script /mnt/nvme/q4/srv_full.sh): KV pool 1,421,056 tokens (7 sequences at 200k, 44 at 32k, 16 slots at 8k).
+  qwen_tool_test 13/13; needle 9/9 (35k, 107k, 192k tokens, depths 0.1/0.5/0.9); cold prefill ~6.5 to 7.0k tok/s; agent replay (23 turns to 64k): hits 22/22, cached/prompt 0.926, mean TTFT 0.56 s;
+  turn-2 restore TTFT 0.04 / 0.04 / 0.06 / 0.11 s at 2k / 8k / 28k / 96k vs cold 0.31 / 1.3 / 4.45 / 15.0 s; loadtest 182 tok/s (1 stream), 488 agg (4), 911 agg (16), 921 agg (32, 16 slots).
