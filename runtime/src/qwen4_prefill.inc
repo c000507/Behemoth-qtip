@@ -4,17 +4,17 @@
 //                       -> o_proj partial -> exchange round
 //   phase B (per MoE group of parts): finish the attention rounds + hc_write of its parts -> hc_read -> MoE (all rows of the
 //                       group, expert weights streamed once per group) -> exchange round (finished in the next layer's phase A)
-// Env: QWEN4_PF_PARTS (default 4; <= 1 = old single pass), QWEN4_PF_MOE_GROUPS (MoE row groups, default rows / 4096 rounded up, >= 1),
-// QWEN4_PF_SPLIT_MIN (min rows for a split pass, default 1024).
+// Env: QWEN4_PF_PARTS (default 4 from 3072 rows, else 2; <= 1 = old single pass), QWEN4_PF_MOE_GROUPS (MoE row groups, default rows / 2048, >= 1),
+// QWEN4_PF_SPLIT_MIN (min rows for a split pass, default 1536).
 
 int QwenStage::q4_split_parts(int rows) const {
     if (tp_size != 2 || !tp_peer) return 0;
     static const bool off = std::getenv("QWEN4_PF_OFF") || std::getenv("QWEN_DUMP_LAYERS");
     if (off) return 0;
     const char *pe = std::getenv("QWEN4_PF_PARTS");
-    const int want = pe ? std::atoi(pe) : 4;
+    const int want = pe ? std::atoi(pe) : rows >= 3072 ? 4 : 2;
     const char *me = std::getenv("QWEN4_PF_SPLIT_MIN");
-    const int minrows = me ? std::atoi(me) : 1024;
+    const int minrows = me ? std::atoi(me) : 1536;
     if (want < 2 || rows < minrows) return 0;
     return std::max(1, std::min({want, 8, rows / 256}));
 }
@@ -90,7 +90,7 @@ void QwenStage::forward_layers_q4_split(const int *tokens_h, int rows, const std
     // MoE groups: consecutive parts
     int ng = 1;
     if (const char *ge = std::getenv("QWEN4_PF_MOE_GROUPS")) ng = std::atoi(ge);
-    else ng = (rows + 4095) / 4096;
+    else ng = rows / 2048;
     ng = std::max(1, std::min(ng, np));
     std::vector<int> gfirst(size_t(ng) + 1);
     for (int g = 0; g <= ng; ++g) gfirst[size_t(g)] = g * np / ng;
@@ -124,17 +124,28 @@ void QwenStage::forward_layers_q4_split(const int *tokens_h, int rows, const std
             q_sv_cast(z.data(), ones_f.data(), q.data() + size_t(r0) * Wq, nr, Wq, Wf, stream);
             q_sv_cast(z.data() + Wq, ones_f.data(), k.data() + size_t(r0) * Wk, nr, Wk, Wf, stream);
             q_sv_cast(z.data() + Wq + Wk, ones_f.data(), v.data() + size_t(r0) * Wk, nr, Wk, Wf, stream);
+            run_linear(w.idx_lin, MIX + size_t(r0) * H, H, nr, q4_zidx.data());
+            q_f32_to_bf16(q4_zidx.data(), q4_qkb.data() + size_t(r0) * 640, long(nr) * 640, stream);
             for (const Seg &sg : pp.sg) {
                 const size_t g0 = size_t(r0 + sg.row0);
+                int *rs = q4_rslot.data() + g0, *rp = q4_rpos.data() + g0;
+                q4s_fill_rows(rs, rp, sg.n, sg.slot, sg.pos0, stream);
+                q4s_index_append(q4_qkb.data() + g0 * 640, 640, rs, rp, sg.n, w.idx_qln.data(), w.idx_kln.data(), c.eps, c.theta, ptab_d.data(),
+                                 maxpages, w.kidx.data(), w.idx_ring.data(), q4_qidx.data() + g0 * 512, stream);
                 const int *spt = ptab_d.data() + size_t(sg.slot) * maxpages;
                 q_qk_norm_rope(q.data() + g0 * Wq, k.data() + g0 * Wk, v.data() + g0 * Wk, gate.data() + g0 * A, kvc(w), sg.n, sg.pos0, c.nq, c.nkv,
                                c.hd, c.rot_dim, c.theta, w.q_norm.data(), w.k_norm.data(), c.eps, stream, spt);
-                if (sg.n >= 16)
-                    q_flash_prefill(q.data() + g0 * Wq, kvc(w), gate.data() + g0 * A, attn_out.data() + g0 * A, sg.n, sg.pos0, c.nq, c.nkv, c.hd,
-                                    1.0f / std::sqrt(float(c.hd)), spt, attn_part.data(), attn_part.size(), stream);
-                else
-                    q_attn_split(q.data() + g0 * Wq, kvc(w), gate.data() + g0 * A, attn_out.data() + g0 * A, sg.n, sg.pos0, c.nq, c.nkv, c.hd,
-                                 1.0f / std::sqrt(float(c.hd)), attn_part.data(), attn_part.size(), stream, spt);
+                q4s_select(q4_qidx.data() + g0 * 512, rs, rp, sg.n, 16, ptab_d.data(), maxpages, w.kidx.data(), c.max_context, q4_sel_scr.data(),
+                           q4_sel_scr_bytes, q4_sel.data() + g0 * 512, stream);
+                Q4sQView qv;
+                qv.q = q.data() + g0 * Wq;
+                qv.q_row = Wq;
+                qv.q_head = 2 * c.hd;
+                qv.gate = gate.data() + g0 * A;
+                qv.g_row = A;
+                qv.g_head = c.hd;
+                q4s_attn(qv, kvc(w), rs, rp, sg.n, q4_sel.data() + g0 * 512, ptab_d.data(), maxpages, c.nq, c.nkv, 1.0f / 16.0f, q4_attn_scr.data(),
+                         q4_attn_scr_bytes, attn_out.data() + g0 * A, stream);
             }
             run_linear(w.lo, attn_out.data() + size_t(r0) * A, A, nr, z.data());
         } else {
