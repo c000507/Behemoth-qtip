@@ -401,6 +401,7 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
         Q4Hc hca{w.hca_g.data(), w.hca_d.data(), w.hca_u.data(), w.hca_i.data()};
         q4_hc_read(hca, q4_xn.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
         q4_chk(stream, tp_rank, L, "attn-hc mixed", q4_mixed.data(), size_t(rows) * H, false);
+        q4_chk(stream, tp_rank, L, "attn-hc inj", q4_inj.data(), size_t(rows) * 4, true);
         if (w.full) {
             const int Wq = c.nq * 2 * c.hd, Wk = c.nkv * c.hd, Wf = Wq + 2 * Wk;
             run_linear(w.f_qkv, q4_mixed.data(), H, rows, z.data());
@@ -451,6 +452,9 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
         // ---- MoE (routed + shared); the rank's partial is exchanged and summed in the HC write
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
         q4_hc_read(hcm, q4_xn.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
+        q4_chk(stream, tp_rank, L, "mlp-hc xn", q4_xn.data(), size_t(rows) * 4 * H, false);
+        q4_chk(stream, tp_rank, L, "mlp-hc mixed", q4_mixed.data(), size_t(rows) * H, false);
+        q4_chk(stream, tp_rank, L, "mlp-hc inj", q4_inj.data(), size_t(rows) * 4, true);
         q4_moe_forward(w.q4_moe, q4_mixed.data(), rows, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream);
         q4_chk(stream, tp_rank, L, "moe out", q4_own.data(), size_t(rows) * H, false);
         exch_write(q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain);
