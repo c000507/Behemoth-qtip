@@ -101,6 +101,24 @@ class Worker:
             with self.qlock:
                 self.queues.pop(rid, None)
 
+    def check_response_format(self, rf, timeout=20.0):
+        """Compile a response_format in the worker (schema errors -> message, else None)."""
+        rid = "check-" + uuid.uuid4().hex[:12]
+        q = queue.Queue()
+        with self.qlock:
+            self.queues[rid] = q
+        try:
+            self._send({"check": rid, "response_format": rf})
+            msg = q.get(timeout=timeout)
+            if msg is None:
+                return "worker exited"
+            return None if msg.get("check") == "ok" else str(msg.get("error", "invalid response_format"))
+        except queue.Empty:
+            return "response_format check timed out"
+        finally:
+            with self.qlock:
+                self.queues.pop(rid, None)
+
     def generate(self, rid, req):
         """Yields ("t", id) per token, then ("done", info)."""
         q = queue.Queue()

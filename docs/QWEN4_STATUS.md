@@ -128,3 +128,42 @@
 - Server run (port 8031): FULL env + MTP k=1 + prefix cache (host tier 64 GB, 128 snapshots) + max-context 200000 (script /mnt/nvme/q4/srv_full.sh): KV pool 1,421,056 tokens (7 sequences at 200k, 44 at 32k, 16 slots at 8k).
   qwen_tool_test 13/13; needle 9/9 (35k, 107k, 192k tokens, depths 0.1/0.5/0.9); cold prefill ~6.5 to 7.0k tok/s; agent replay (23 turns to 64k): hits 22/22, cached/prompt 0.926, mean TTFT 0.56 s;
   turn-2 restore TTFT 0.04 / 0.04 / 0.06 / 0.11 s at 2k / 8k / 28k / 96k vs cold 0.31 / 1.3 / 4.45 / 15.0 s; loadtest 182 tok/s (1 stream), 488 agg (4), 911 agg (16), 921 agg (32, 16 slots).
+
+## Structured outputs (response_format) on the Qwen4 server (2026-12-05)
+
+OpenAI `response_format` `{"type":"json_object"}` and `{"type":"json_schema","json_schema":{"name","strict","schema"}}` on
+`/v1/chat/completions` (stream and non-stream). Reused from the Behemoth grammar core: `json_schema.cpp` (JSON schema -> GBNF,
+exact integer ranges, enum/const, anyOf/oneOf, $ref/$defs, minItems/maxItems, ...; unsupported keywords throw) and the
+`gbnf.cpp` pushdown matcher (memoized state transitions). New: `runtime/src/qwen_constraint.cpp` (+ header): byte-level
+constraint over the real tiktoken vocabulary (`tiktoken.model` read by the worker: ids < 248320 map to raw bytes, specials to
+none; a codepoint may be split across tokens, partial UTF-8 is carried). The old 32768-id `Vocabulary`/bitset is not used.
+
+Mask application. Only the top-64 candidates of a row reach the host (GPU `q_topk`), so no full-vocabulary mask is built:
+the sampler sees the candidates the grammar accepts (per-candidate byte stepping, ~8 us/step on the CPU, memoized in the
+matcher). Greedy = the highest-logit allowed candidate = exactly the masked argmax whenever one is in the top 64. Sampling
+renormalises over the allowed candidates of the top 64 (temperature/top-p/top-k apply to them). If none of the 64 is allowed,
+the lowest-id allowed token is forced (vocabulary scan; in practice a structural token such as `"`, `}`, `,`). Approximation:
+a long-tail allowed token below rank 64 is never sampled (a mask before `q_topk` would remove it; not done: it needs a
+per-row mask upload into the HIP-graph decode).
+End: when the root value is complete only the stop ids are allowed (no trailing whitespace); stop ids are rejected before.
+
+MTP. Constrained sequences speculate. The verify pass is judged under the grammar state advanced over the drafts: row t's
+candidates are filtered by the state after drafts 0..t-1, and the filtered distributions go through the unchanged
+`spec_verify` (greedy exact match / min(1,p/q) with residual resampling), so an unmasked draft can never be accepted (its
+filtered probability is 0). Drafts are drawn from the MTP distribution filtered by the grammar state after the earlier drafts
+(better acceptance, valid proposal). The real constraint advances only on accepted tokens (`accept()`), grammar state is
+per request and never cached; the prefix cache stores KV/snapshots only, so hits are unaffected. Batching: the filter is per
+row/request, mixed constrained and free sequences share the same steps and graphs (nothing in the GPU path changed).
+
+Thinking. If the prompt ends inside `<think>` (default adaptive thinking) the request is gated: tokens are unconstrained until
+the `</think>` id, then only the answer is constrained (up to 8 whitespace bytes allowed before it). With thinking off the
+constraint starts at the first token. A reasoning budget that ends before `</think>` returns finish_reason "length" with no
+content. `tool_choice` required / forced function is NOT constrained (arguments are Qwen4 XML `<parameter=..>` blocks, not
+JSON; not cheap).
+
+Validation. The server sends `{"check":id,"response_format":..}` to the worker (compiled in its reader thread, cached by
+text, 16 grammars): schema errors answer HTTP 400 `invalid_request_error` before any generation. The worker also reports
+`invalid response_format` as a request error.
+
+Tests (`runtime/tools/qwen_constraint_fuzz.cpp` CPU fuzz: 7 schemas x 300 random-candidate walks, all completed answers valid
+under jsonschema; `so_test.py` against 8031, scratchpad copy in /mnt/nvme/q4/so): see the run results in the report.

@@ -385,6 +385,25 @@ def build_request(chat, body):
     return ids, thinking, tools, parse_tools, prefill
 
 
+def parse_response_format(rf):
+    """OpenAI response_format -> the worker's form, or None (text / absent). Raises ValueError (HTTP 400)."""
+    if rf is None:
+        return None
+    if not isinstance(rf, dict):
+        raise ValueError("response_format must be an object")
+    ty = rf.get("type")
+    if ty in (None, "text"):
+        return None
+    if ty == "json_object":
+        return {"type": "json_object"}
+    if ty == "json_schema":
+        js = rf.get("json_schema")
+        if not isinstance(js, dict) or not isinstance(js.get("schema"), (dict, bool)):
+            raise ValueError("json_schema.schema (an object) is required")
+        return {"type": "json_schema", "json_schema": {"name": js.get("name", "schema"), "schema": js["schema"]}}
+    raise ValueError(f"unsupported response_format type {ty!r}")
+
+
 def handle_chat(h, ctx, body):
     """Serve one /v1/chat/completions request for a Qwen4 checkpoint.
     h: the BaseHTTPRequestHandler (uses h._json, h.wfile, h.send_*); ctx: dict(chat, worker, name, ...)."""
@@ -398,6 +417,20 @@ def handle_chat(h, ctx, body):
            "top_p": float(body.get("top_p", 0.95)), "top_k": int(body.get("top_k", 20)), "stop": chat.stop_ids}
     if body.get("seed") is not None:
         req["seed"] = int(body["seed"])
+    try:
+        rf = parse_response_format(body.get("response_format"))
+        if rf is not None:
+            err = worker.check_response_format(rf)
+            if err:
+                raise ValueError(err)
+    except ValueError as e:
+        return h._json(400, {"error": {"message": f"invalid response_format: {e}", "type": "invalid_request_error",
+                                       "param": "response_format"}})
+    if rf is not None:
+        # constrain only the final answer: reasoning (prompt ended inside <think>) runs free until </think>
+        req["response_format"] = rf
+        req["gate"] = "wait" if thinking else "open"
+        req["think_close"] = chat.id_think_c
     stream = bool(body.get("stream"))
     rid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(__import__("time").time())
