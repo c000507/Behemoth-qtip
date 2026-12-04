@@ -149,10 +149,10 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
     q4_mixed.resize(size_t(R) * H);
     q4_own.resize(size_t(R) * H);
     q4_peer.resize(size_t(R) * H);
-    q4_inv.resize(size_t(R) * 4);
+    q4_xn.resize(size_t(R) * 4 * H);
     q4_inj.resize(size_t(R) * 4);
     q4_hc_ws.resize(q4_hc_workspace_bytes(R));
-    q4_moe_ws.resize(q4_moe_workspace_bytes(R, qc.experts, Il));
+    q4_moe_ws.resize(q4_moe_workspace_bytes(R, qc.experts, Il, true));
     q.resize(size_t(R) * cfg.nq * 2 * cfg.hd);
     k.resize(size_t(R) * cfg.nkv * cfg.hd);
     v.resize(size_t(R) * cfg.nkv * cfg.hd);
@@ -195,17 +195,17 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
     if (rows > chunk) throw std::runtime_error("qwen4: rows > chunk");
     HIP_CHECK(hipMemcpyAsync(tokens_d.data(), tokens_h, size_t(rows) * 4, hipMemcpyHostToDevice, stream));
     q_embed_gather(embed.data(), tokens_d.data(), state.data(), rows, H, stream);
-    q4_hc_expand(state.data(), rows, q4_r.data(), q4_inv.data(), stream);
+    q4_hc_expand(state.data(), layers[size_t(l_begin)].hca_g.data(), rows, q4_r.data(), q4_xn.data(), stream);
     const char *dump = std::getenv("QWEN_DUMP_LAYERS");
-    auto exch_write = [&](const float *inj) {
+    auto exch_write = [&](const float *inj, const uint16_t *gain_next) {
         if (tp_size > 1) q4_exchange(q4_own.data(), q4_peer.data(), rows);
-        q4_hc_write(q4_r.data(), q4_own.data(), tp_size > 1 ? q4_peer.data() : nullptr, tp_rank, inj, rows, q4_inv.data(), stream);
+        q4_hc_write(q4_r.data(), q4_own.data(), tp_size > 1 ? q4_peer.data() : nullptr, tp_rank, inj, gain_next, rows, q4_xn.data(), stream);
     };
     for (int L = l_begin; L < l_end; ++L) {
         LayerW &w = layers[size_t(L)];
         // ---- token mixer
         Q4Hc hca{w.hca_g.data(), w.hca_d.data(), w.hca_u.data(), w.hca_i.data()};
-        q4_hc_read(hca, q4_r.data(), q4_inv.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
+        q4_hc_read(hca, q4_xn.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
         if (w.full) {
             const int Wq = c.nq * 2 * c.hd, Wk = c.nkv * c.hd, Wf = Wq + 2 * Wk;
             run_linear(w.f_qkv, q4_mixed.data(), H, rows, z.data());
@@ -233,12 +233,12 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
             run_linear(w.l_out, o_in.data(), V, rows, z.data());
         }
         q_f32_to_bf16(z.data(), q4_own.data(), long(rows) * H, stream);
-        exch_write(q4_inj.data());
+        exch_write(q4_inj.data(), w.hcm_g.data());
         // ---- MoE (routed + shared); the rank's partial is exchanged and summed in the HC write
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
-        q4_hc_read(hcm, q4_r.data(), q4_inv.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
+        q4_hc_read(hcm, q4_xn.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
         q4_moe_forward(w.q4_moe, q4_mixed.data(), rows, q4_moe_ws.data(), q4_own.data(), 0, stream);
-        exch_write(q4_inj.data());
+        exch_write(q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain);
         if (dump && tp_rank == 0 && pos0 == 0) {
             HIP_CHECK(hipStreamSynchronize(stream));
             std::vector<uint16_t> h(size_t(rows) * 4 * H);
@@ -248,6 +248,6 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
         }
     }
     // final mixer: the hidden rows land in `state` (lm_head_enqueue does not norm them for qwen4)
-    q4_hc_read(q4_hc_final, q4_r.data(), q4_inv.data(), rows, q4_hc_ws.data(), state.data(), nullptr, stream);
+    q4_hc_read(q4_hc_final, q4_xn.data(), rows, q4_hc_ws.data(), state.data(), nullptr, stream);
     HIP_CHECK(hipEventRecord(done_ev, stream));
 }

@@ -591,7 +591,8 @@ struct QwenStage {
     void forward_chunk_q4(const int *tokens_h, int rows, int slot, int pos0);
     void q4_exchange(const uint16_t *own, uint16_t *peer_dev, int rows);
     DeviceBuffer<uint16_t> q4_r, q4_mixed, q4_own, q4_peer;     // hc residual [R][8192], block input [R][2048], partials
-    DeviceBuffer<float> q4_inv, q4_inj;                         // [R][4] each
+    DeviceBuffer<uint16_t> q4_xn;                               // normalised hc residual [R][8192] (v2 HC API)
+    DeviceBuffer<float> q4_inj;                                 // [R][4]
     DeviceBuffer<uint8_t> q4_hc_ws, q4_moe_ws;
     uint8_t *q4_hbuf = nullptr;                                 // pinned host staging of the partial exchange
     Q4Hc q4_hc_final;

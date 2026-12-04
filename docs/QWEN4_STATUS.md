@@ -42,3 +42,14 @@
 - First GPU window (w1, 15:01-15:05, prod restarted): the engine loaded both ranks (20.21 GB each) and faulted in `q4_hc_mix_kernel`
   (memory fault, first layer) of the kernel agent's committed `qwen4_hc.hip` (commit message says untested on GPU). Their working tree has
   a large uncommitted refactor of qwen4_hc/qwen4_moe (new slots / expert-parallel API), so I did not overlay it.
+
+## Stage 2: dense-attention text path on real weights (done, no PLE, positions <= 2050)
+- Merged qwen4-kernels 15aaf6b (GPU-validated HC v2 / MoE kernels); engine adapted to the v2 HC API (xn buffer, gain_next).
+- Run (window w2, TP2 on .229, 179-token prose passage, `qwen_eval --ppl`, load 27.6 s): **ppl 63.57** vs CPU reference (fp32, no PLE) 62.62
+  and the reference executed in plain bf16 (`--round-bf16`) 64.20: the engine is inside the bf16 noise band (+1.5% vs fp32).
+- Per-layer residual stream relative error vs the fp32 reference (engine / bf16-emulated reference): L0 1.7% / 0.4%, L8 3.9% / 1.4%,
+  L16 8.0% / 4.4%, L24 16% / 11.5%, L39 15.7% / 11.3%; activation rms matches to 0.2% at every layer. The error grows like noise through
+  the 40 layers (and top-k router flips), it is not a localised fault. The engine is ~3-4x the bf16 noise early on (fp8 expert activations
+  per token x 128, fp8 shared expert), which is the expected cost of the W8A8 MoE path.
+- Throughput of this first (unoptimised, host-staged exchange, no graphs) path: 197 tok/s prefill on 179 tokens.
+- Tooling: /mnt/nvme/q4/win.sh (flock gpu_window2.lock; fixed: prod server must not inherit the lock fd), cmp_layers.py, ref_prose0_nople*.pt.
