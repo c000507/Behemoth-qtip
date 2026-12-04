@@ -154,7 +154,6 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         }
         ple_host = std::make_unique<q4::NgramHost>(q4::NgramHash::from_checkpoint(ck, qc, cfg.ple_layer), table);
         if (ple_host->token_bytes() != size_t(H)) throw std::runtime_error("qwen4: n-gram row bytes != hidden");
-        ple_st.reset(ple_host->hash());
     }
     if (std::getenv("QWEN_MEMDBG")) {
         size_t fr = 0, tot = 0;
@@ -167,6 +166,7 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
     state.resize(size_t(R) * H);
     q4_r.resize(size_t(R) * 4 * H);
     q4_mixed.resize(size_t(R) * H);
+    eX.resize(size_t(std::max(R, 64)) * H);  // cand_rows scratch
     q4_own.resize(size_t(R) * H);
     q4_peer.resize(size_t(R) * H);
     q4_xn.resize(size_t(R) * 4 * H);
@@ -188,7 +188,11 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         std::vector<float> ones(ones_f.size(), 1.0f);
         ones_f.upload(ones);
     }
-    if (tp_size > 1) HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&q4_hbuf), size_t(R) * H * 2));
+    if (tp_size > 1) {  // device-flag exchange of the bf16 partials (q_ar_push_b16 / q_ar_pull_copy), host slots from alloc_ar_host()
+        ar_slot_bytes = long(std::max(R, 64)) * H * 4;
+        ar_ctr.resize(4);
+        HIP_CHECK(hipMemset(ar_ctr.data(), 0, ar_ctr.bytes()));
+    }
     if (ple_on) {
         ple_fp8.resize(size_t(R) * H);
         ple_emb.resize(size_t(R) * H);
@@ -198,7 +202,8 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         ple_hist.resize(size_t(9 + R) * 4 * H);
         ple_hnext.resize(size_t(9) * 4 * H);
         HIP_CHECK(hipMemset(ple_hist.data(), 0, ple_hist.bytes()));
-        HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&ple_pin), size_t(R) * H));
+        ple_gvn.resize(size_t(std::max(R, 64)) * 4 * H);
+        HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&ple_pin), size_t(std::max(R, 64)) * H));
         HIP_CHECK(hipEventCreateWithFlags(&ple_ev, hipEventDisableTiming));
         HIP_CHECK(hipEventRecord(ple_ev, stream));
     }
@@ -207,36 +212,72 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
     logits_h.resize(size_t(cfg.vocab));
 }
 
-// Exchange the bf16 block-output partial sums of the two TP ranks through pinned host memory (host barrier twice). The peer's
-// partial lands in peer_dev (device); both ranks then add own + peer in the same (rank) order.
-void QwenStage::q4_exchange(const uint16_t *own, uint16_t *peer_dev, int rows) {
-    const size_t nb = size_t(rows) * cfg.hidden * 2;
-    HIP_CHECK(hipMemcpyAsync(q4_hbuf, own, nb, hipMemcpyDeviceToHost, stream));
-    HIP_CHECK(hipStreamSynchronize(stream));
-    tp_bar->arrive_and_wait();  // both partials are in host memory
-    HIP_CHECK(hipMemcpyAsync(peer_dev, tp_peer->q4_hbuf, nb, hipMemcpyHostToDevice, stream));
-    HIP_CHECK(hipStreamSynchronize(stream));
-    tp_bar->arrive_and_wait();  // both copies done: the host buffers may be rewritten
+
+// per-slot PLE state: hash context (host) + 9-row conv history (device); called from alloc_pools
+void QwenStage::q4_alloc_slots(int slots) {
+    if (!ple_on) return;
+    ple_hslots.resize(size_t(slots) * 9 * 4 * cfg.hidden);
+    HIP_CHECK(hipMemset(ple_hslots.data(), 0, ple_hslots.bytes()));
+    ple_sts.assign(size_t(slots), q4::PleSeqState(ple_host->hash()));
+}
+void QwenStage::q4_ple_reset(int slot) {
+    if (!ple_on || slot < 0 || size_t(slot) >= ple_sts.size()) return;
+    ple_sts[size_t(slot)].reset(ple_host->hash());
+    HIP_CHECK(hipMemsetAsync(ple_hslots.data() + size_t(slot) * 9 * 4 * cfg.hidden, 0, size_t(9) * 4 * cfg.hidden * 2, stream));
+}
+
+// Sum of the two ranks' bf16 partials: own -> host slot, peer's slot -> peer (device-flag protocol, graph capturable)
+void QwenStage::q4_ar(const uint16_t *own, uint16_t *peer, int rows) {
+    const long n = long(rows) * cfg.hidden;
+    q_ar_push_b16(own, n, ar_host, ar_slot_bytes, ar_flags, ar_ctr.data(), ar_ctr.data() + 1, AR_SLOTS, stream);
+    q_ar_pull_copy(peer, tp_peer->ar_host, ar_slot_bytes, n, tp_peer->ar_flags, ar_ctr.data(), ar_ctr.data() + 2, AR_SLOTS, stream);
+    ++ar_hseq;
+}
+
+// PLE injection into the hc residual (start of layer cfg.ple_layer) for a prefill pass of packed segments: host n-gram gather (per
+// slot hash state), key / value projections of all rows, then per segment: gate + normed rows with the slot's 9-row history, conv add.
+void QwenStage::q4_ple_apply(const int *tokens_h, int rows, const std::vector<Seg> &sv) {
+    const int H = cfg.hidden, W = 4 * H;
+    HIP_CHECK(hipEventSynchronize(ple_ev));  // the previous pass' H2D has consumed the pinned rows
+    for (const Seg &sg : sv) ple_host->stage(ple_sts[size_t(sg.slot)], tokens_h + sg.row0, size_t(sg.n), ple_pin + size_t(sg.row0) * H, true, 4);
+    HIP_CHECK(hipMemcpyAsync(ple_fp8.data(), ple_pin, size_t(rows) * H, hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipEventRecord(ple_ev, stream));
+    q4_ple_dequant(ple_fp8.data(), ple_host->table().scale(), long(rows) * H, ple_emb.data(), stream);
+    run_linear(ple_key, ple_emb.data(), H, rows, ple_keyf.data());
+    run_linear(ple_val, ple_emb.data(), H, rows, ple_valf.data());
+    for (const Seg &sg : sv) {
+        uint16_t *hs = ple_hslots.data() + size_t(sg.slot) * 9 * W;
+        HIP_CHECK(hipMemcpyAsync(ple_hist.data(), hs, size_t(9) * W * 2, hipMemcpyDeviceToDevice, stream));
+        uint16_t *r = q4_r.data() + size_t(sg.row0) * W;
+        q4_ple_gate(ple_keyf.data() + size_t(sg.row0) * W, ple_valf.data() + size_t(sg.row0) * H, r, ple_nk.data(), ple_nq.data(), ple_nc.data(),
+                    sg.n, ple_gv.data() + size_t(sg.row0) * W, ple_hist.data(), 9, stream);
+        q4_ple_conv_add(ple_cw.data(), ple_gv.data() + size_t(sg.row0) * W, ple_hist.data(), sg.n, r, stream);
+        q4_ple_hist_next(ple_hist.data(), sg.n, ple_hnext.data(), stream);
+        HIP_CHECK(hipMemcpyAsync(hs, ple_hnext.data(), size_t(9) * W * 2, hipMemcpyDeviceToDevice, stream));
+    }
+    q4_hc_norm(q4_r.data(), layers[size_t(cfg.ple_layer)].hca_g.data(), rows, q4_xn.data(), stream);
 }
 
 void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int pos0) {
     const QwenRuntimeConfig &c = cfg;
     const int H = c.hidden, A = c.nq * c.hd, V = c.value_dim();
+    const std::vector<Seg> sv = segs.empty() ? std::vector<Seg>{{slot, pos0, 0, rows}} : segs;
     static const bool allow_dense = std::getenv("QWEN4_ALLOW_DENSE") != nullptr;
-    if (pos0 + rows > 2051 && !allow_dense)
-        throw std::runtime_error("qwen4: positions beyond 2050 need the QSA sparse selection (stage 4); QWEN4_ALLOW_DENSE=1 runs dense anyway");
+    for (const Seg &sg : sv)
+        if (sg.pos0 + sg.n > 2051 && !allow_dense)
+            throw std::runtime_error("qwen4: positions beyond 2050 need the QSA sparse selection (stage 4); QWEN4_ALLOW_DENSE=1 runs dense anyway");
     if (rows > chunk) throw std::runtime_error("qwen4: rows > chunk");
     HIP_CHECK(hipMemcpyAsync(tokens_d.data(), tokens_h, size_t(rows) * 4, hipMemcpyHostToDevice, stream));
     q_embed_gather(embed.data(), tokens_d.data(), state.data(), rows, H, stream);
     q4_hc_expand(state.data(), layers[size_t(l_begin)].hca_g.data(), rows, q4_r.data(), q4_xn.data(), stream);
     const char *dump = std::getenv("QWEN_DUMP_LAYERS");
     auto exch_write = [&](const float *inj, const uint16_t *gain_next) {
-        if (tp_size > 1) q4_exchange(q4_own.data(), q4_peer.data(), rows);
+        if (tp_size > 1) q4_ar(q4_own.data(), q4_peer.data(), rows);
         q4_hc_write(q4_r.data(), q4_own.data(), tp_size > 1 ? q4_peer.data() : nullptr, tp_rank, inj, gain_next, rows, q4_xn.data(), stream);
     };
     for (int L = l_begin; L < l_end; ++L) {
         LayerW &w = layers[size_t(L)];
-        if (ple_on && L == c.ple_layer) q4_ple_apply(tokens_h, rows);
+        if (ple_on && L == c.ple_layer) q4_ple_apply(tokens_h, rows, sv);
         // ---- token mixer
         Q4Hc hca{w.hca_g.data(), w.hca_d.data(), w.hca_u.data(), w.hca_i.data()};
         q4_hc_read(hca, q4_xn.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
@@ -246,24 +287,30 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
             q_sv_cast(z.data(), ones_f.data(), q.data(), rows, Wq, Wf, stream);
             q_sv_cast(z.data() + Wq, ones_f.data(), k.data(), rows, Wk, Wf, stream);
             q_sv_cast(z.data() + Wq + Wk, ones_f.data(), v.data(), rows, Wk, Wf, stream);
-            const int *spt = ptab_d.data() + size_t(slot) * maxpages;
-            q_qk_norm_rope(q.data(), k.data(), v.data(), gate.data(), kvc(w), rows, pos0, c.nq, c.nkv, c.hd, c.rot_dim, c.theta,
-                           w.q_norm.data(), w.k_norm.data(), c.eps, stream, spt);
-            if (rows >= 16)
-                q_flash_prefill(q.data(), kvc(w), gate.data(), attn_out.data(), rows, pos0, c.nq, c.nkv, c.hd,
-                                1.0f / std::sqrt(float(c.hd)), spt, attn_part.data(), attn_part.size(), stream);
-            else
-                q_attn_split(q.data(), kvc(w), gate.data(), attn_out.data(), rows, pos0, c.nq, c.nkv, c.hd,
-                             1.0f / std::sqrt(float(c.hd)), attn_part.data(), attn_part.size(), stream, spt);
+            for (const Seg &sg : sv) {
+                const int *spt = ptab_d.data() + size_t(sg.slot) * maxpages;
+                q_qk_norm_rope(q.data() + size_t(sg.row0) * Wq, k.data() + size_t(sg.row0) * Wk, v.data() + size_t(sg.row0) * Wk,
+                               gate.data() + size_t(sg.row0) * A, kvc(w), sg.n, sg.pos0, c.nq, c.nkv, c.hd, c.rot_dim, c.theta,
+                               w.q_norm.data(), w.k_norm.data(), c.eps, stream, spt);
+                if (sg.n >= 16)
+                    q_flash_prefill(q.data() + size_t(sg.row0) * Wq, kvc(w), gate.data() + size_t(sg.row0) * A,
+                                    attn_out.data() + size_t(sg.row0) * A, sg.n, sg.pos0, c.nq, c.nkv, c.hd, 1.0f / std::sqrt(float(c.hd)), spt,
+                                    attn_part.data(), attn_part.size(), stream);
+                else
+                    q_attn_split(q.data() + size_t(sg.row0) * Wq, kvc(w), gate.data() + size_t(sg.row0) * A,
+                                 attn_out.data() + size_t(sg.row0) * A, sg.n, sg.pos0, c.nq, c.nkv, c.hd, 1.0f / std::sqrt(float(c.hd)),
+                                 attn_part.data(), attn_part.size(), stream, spt);
+            }
             run_linear(w.lo, attn_out.data(), A, rows, z.data());
         } else {
             const int Wq = c.conv_dim(), nv = c.lin_nv, Wz = Wq + V + 2 * nv;
             run_linear(w.f_qkvz, q4_mixed.data(), H, rows, z.data(), Wz);
             q_bf16_gemv_any(w.w_ba.data(), 2 * nv, H, q4_mixed.data(), H, rows, z.data() + Wq + V, Wz, stream);
-            q_delta_chunk2(z.data(), w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(),
-                           w.ring.data() + size_t(sent(slot)) * c.conv_dim() * c.conv_k,
-                           w.dstate.data() + size_t(sent(slot)) * c.lin_nv * c.lin_kd * c.lin_vd, o_in.data(), z2.data(), rows, pos0,
-                           Wq, V, c.lin_nk, nv, c.conv_k, c.eps, stream);
+            for (const Seg &sg : sv)
+                q_delta_chunk2(z.data() + size_t(sg.row0) * Wz, w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(),
+                               w.ring.data() + size_t(sent(sg.slot)) * c.conv_dim() * c.conv_k,
+                               w.dstate.data() + size_t(sent(sg.slot)) * c.lin_nv * c.lin_kd * c.lin_vd, o_in.data() + size_t(sg.row0) * V,
+                               z2.data(), sg.n, sg.pos0, Wq, V, c.lin_nk, nv, c.conv_k, c.eps, stream);
             run_linear(w.l_out, o_in.data(), V, rows, z.data());
         }
         q_f32_to_bf16(z.data(), q4_own.data(), long(rows) * H, stream);
@@ -273,7 +320,7 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
         q4_hc_read(hcm, q4_xn.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
         q4_moe_forward(w.q4_moe, q4_mixed.data(), rows, q4_moe_ws.data(), q4_own.data(), 0, stream);
         exch_write(q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain);
-        if (dump && tp_rank == 0 && pos0 == 0) {
+        if (dump && tp_rank == 0 && sv.size() == 1 && pos0 == 0) {
             HIP_CHECK(hipStreamSynchronize(stream));
             std::vector<uint16_t> h(size_t(rows) * 4 * H);
             HIP_CHECK(hipMemcpy(h.data(), q4_r.data(), h.size() * 2, hipMemcpyDeviceToHost));
@@ -281,33 +328,77 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
             f.write(reinterpret_cast<const char *>(h.data()), std::streamsize(h.size() * 2));
         }
     }
-    // final mixer: the hidden rows land in `state` (lm_head_enqueue does not norm them for qwen4)
+    // final mixer: the hidden rows land in `state` (lm_head_enqueue / cand_rows do not norm them for qwen4)
     q4_hc_read(q4_hc_final, q4_xn.data(), rows, q4_hc_ws.data(), state.data(), nullptr, stream);
     HIP_CHECK(hipEventRecord(done_ev, stream));
 }
 
-// fresh sequence: hash context = eos, conv history = 0 (legacy single sequence)
-void QwenStage::q4_ple_reset() {
+// ---- batched decode (one token per row, rows of distinct slots; meta as the 27B decode pass)
+// host part, before every launch: n-gram rows of the new tokens (per slot hash state) -> device
+void QwenStage::q4_decode_prepare(int B) {
     if (!ple_on) return;
-    ple_st.reset(ple_host->hash());
-    HIP_CHECK(hipMemsetAsync(ple_hist.data(), 0, size_t(9) * 4 * cfg.hidden * 2, stream));
+    const int H = cfg.hidden;
+    HIP_CHECK(hipEventSynchronize(ple_ev));
+    for (int i = 0; i < B; ++i) {
+        const int32_t tok = meta_h[i];
+        ple_host->stage(ple_sts[size_t(meta_h[bmax + i])], &tok, 1, ple_pin + size_t(i) * H, true, 1);
+    }
+    HIP_CHECK(hipMemcpyAsync(ple_fp8.data(), ple_pin, size_t(B) * H, hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipEventRecord(ple_ev, stream));
 }
 
-// PLE injection into the hc residual (start of layer cfg.ple_layer): gather the 16 n-gram rows of every token (host), then
-// key / value projections, gate, normed conv with the 9-row history, r += gv + silu(conv); finally xn for the layer's HC read.
-void QwenStage::q4_ple_apply(const int *tokens_h, int rows) {
-    const int H = cfg.hidden;
-    HIP_CHECK(hipEventSynchronize(ple_ev));  // the previous chunk's H2D has consumed the pinned rows
-    ple_host->stage(ple_st, tokens_h, size_t(rows), ple_pin, true, 4);
-    HIP_CHECK(hipMemcpyAsync(ple_fp8.data(), ple_pin, size_t(rows) * H, hipMemcpyHostToDevice, stream));
-    HIP_CHECK(hipEventRecord(ple_ev, stream));
-    q4_ple_dequant(ple_fp8.data(), ple_host->table().scale(), long(rows) * H, ple_emb.data(), stream);
-    run_linear(ple_key, ple_emb.data(), H, rows, ple_keyf.data());
-    run_linear(ple_val, ple_emb.data(), H, rows, ple_valf.data());
-    q4_ple_gate(ple_keyf.data(), ple_valf.data(), q4_r.data(), ple_nk.data(), ple_nq.data(), ple_nc.data(), rows, ple_gv.data(),
-                ple_hist.data(), stream);
-    q4_ple_conv_add(ple_cw.data(), ple_gv.data(), ple_hist.data(), rows, q4_r.data(), stream);
-    q4_ple_hist_next(ple_hist.data(), rows, ple_hnext.data(), stream);
-    HIP_CHECK(hipMemcpyAsync(ple_hist.data(), ple_hnext.data(), size_t(9) * 4 * H * 2, hipMemcpyDeviceToDevice, stream));
-    q4_hc_norm(q4_r.data(), layers[size_t(cfg.ple_layer)].hca_g.data(), rows, q4_xn.data(), stream);
+void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
+    if (pass != PLAIN || T != 1) throw std::runtime_error("qwen4: only plain decode passes are implemented");
+    const QwenRuntimeConfig &c = cfg;
+    const int H = c.hidden, A = c.nq * c.hd, V = c.value_dim();
+    const int *meta = meta_d.data();
+    HIP_CHECK(hipMemcpyAsync(meta_d.data(), meta_h, size_t(NMETA) * bmax * 4, hipMemcpyHostToDevice, stream));
+    auto gemv = [&](const Linear &Lw, const uint16_t *x, int ldx, float *y, int ldy) {
+        q_bf16_gemv_any(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, stream);
+    };
+    q_embed_gather(embed.data(), meta, state.data(), B, H, stream);
+    q4_hc_expand(state.data(), layers[size_t(l_begin)].hca_g.data(), B, q4_r.data(), q4_xn.data(), stream);
+    auto exch_write = [&](const float *inj, const uint16_t *gain_next) {
+        if (tp_size > 1) q4_ar(q4_own.data(), q4_peer.data(), B);
+        q4_hc_write(q4_r.data(), q4_own.data(), tp_size > 1 ? q4_peer.data() : nullptr, tp_rank, inj, gain_next, B, q4_xn.data(), stream);
+    };
+    for (int L = l_begin; L < l_end; ++L) {
+        LayerW &w = layers[size_t(L)];
+        if (ple_on && L == c.ple_layer) {
+            q4_ple_dequant(ple_fp8.data(), ple_host->table().scale(), long(B) * H, ple_emb.data(), stream);
+            gemv(ple_key, ple_emb.data(), H, ple_keyf.data(), ple_key.m);
+            gemv(ple_val, ple_emb.data(), H, ple_valf.data(), ple_val.m);
+            q4_ple_gate(ple_keyf.data(), ple_valf.data(), q4_r.data(), ple_nk.data(), ple_nq.data(), ple_nc.data(), B, ple_gv.data(), ple_gvn.data(), 0, stream);
+            q4_ple_decode(ple_cw.data(), ple_gv.data(), ple_gvn.data(), ple_hslots.data(), meta + bmax, B, q4_r.data(), stream);
+            q4_hc_norm(q4_r.data(), w.hca_g.data(), B, q4_xn.data(), stream);
+        }
+        Q4Hc hca{w.hca_g.data(), w.hca_d.data(), w.hca_u.data(), w.hca_i.data()};
+        q4_hc_read(hca, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
+        float *zr = z2.data();
+        if (w.full) {
+            const int Wf = c.nq * 2 * c.hd + 2 * c.nkv * c.hd;
+            gemv(w.f_qkv, q4_mixed.data(), H, z.data(), Wf);
+            q_rope_b(z.data(), Wf, bq.data(), bG.data(), kvc(w), meta, bmax, B, ptab_d.data(), maxpages, c.nq, c.nkv, c.hd, c.rot_dim, c.theta,
+                     w.q_norm.data(), w.k_norm.data(), c.eps, stream);
+            q_attn_bt(bq.data(), kvc(w), bG.data(), battn.data(), meta, bmax, B, 1, ptab_d.data(), maxpages, c.nq, c.nkv, c.max_context,
+                      1.0f / std::sqrt(float(c.hd)), battn_scr.data(), stream, nullptr, nullptr, B);
+            gemv(w.lo, battn.data(), A, zr, w.lo.m);
+        } else {
+            const int Wq = c.conv_dim(), nv = c.lin_nv, Wz = Wq + V + 2 * nv;
+            gemv(w.f_qkvz, q4_mixed.data(), H, z.data(), Wz);
+            q_bf16_gemv_any(w.w_ba.data(), 2 * nv, H, q4_mixed.data(), H, B, z.data() + Wq + V, Wz, stream);
+            q_delta_b(z.data(), w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(), w.ring.data(), w.dstate.data(), o_in.data(), meta, bmax, B, Wq, V,
+                      c.lin_nk, nv, c.conv_k, c.eps, stream);
+            gemv(w.l_out, o_in.data(), V, zr, w.l_out.m);
+        }
+        q_f32_to_bf16(zr, q4_own.data(), long(B) * H, stream);
+        exch_write(q4_inj.data(), w.hcm_g.data());
+        Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
+        q4_hc_read(hcm, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
+        q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), 0, stream);
+        exch_write(q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain);
+    }
+    q4_hc_read(q4_hc_final, q4_xn.data(), B, q4_hc_ws.data(), state.data(), nullptr, stream);
+    q_bf16_gemv_any(lm_head_w.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, stream);
+    topk_rows(B);
 }

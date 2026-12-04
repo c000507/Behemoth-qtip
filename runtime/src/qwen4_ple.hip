@@ -39,7 +39,7 @@ __device__ __forceinline__ float stream_sum(float v) {
     return t;
 }
 __global__ __launch_bounds__(1024) void ple_gate_kernel(const float *key, const float *val, const uint16_t *r, const uint16_t *nk,
-                                                        const uint16_t *nq, const uint16_t *nc, uint16_t *gv, uint16_t *hist) {
+                                                        const uint16_t *nq, const uint16_t *nc, uint16_t *gv, uint16_t *hist, int row_off) {
     const int t = blockIdx.x, s = threadIdx.x >> 8, d0 = (threadIdx.x & 255) * 8, col = s * D + d0;
     float kv[8], rv[8], vv[8];
     for (int i = 0; i < 8; ++i) {
@@ -64,7 +64,7 @@ __global__ __launch_bounds__(1024) void ple_gate_kernel(const float *key, const 
         ss += g[i] * g[i];
     }
     const float ginv = rsqrtf(stream_sum(ss) / float(D) + 1e-6f);
-    for (int i = 0; i < 8; ++i) hist[size_t(HIST + t) * W + col + i] = f2bf(g[i] * ginv * (1.0f + bf2f(nc[col + i])));
+    for (int i = 0; i < 8; ++i) hist[size_t(row_off + t) * W + col + i] = f2bf(g[i] * ginv * (1.0f + bf2f(nc[col + i])));
 }
 __global__ void ple_conv_add_kernel(const uint16_t *cw, const uint16_t *gv, const uint16_t *hist, uint16_t *r) {
     const int t = blockIdx.x, c = blockIdx.y * blockDim.x + threadIdx.x;
@@ -72,6 +72,21 @@ __global__ void ple_conv_add_kernel(const uint16_t *cw, const uint16_t *gv, cons
     for (int k = 0; k < 4; ++k) acc += bf2f(cw[size_t(c) * 4 + k]) * bf2f(hist[size_t(HIST + t - 3 * (3 - k)) * W + c]);
     const float cv = acc / (1.0f + __expf(-acc));
     r[size_t(t) * W + c] = f2bf(bf2f(r[size_t(t) * W + c]) + (bf2f(gv[size_t(t) * W + c]) + cv));
+}
+// decode rows (one token per row, rows of different slots): taps t-9, t-6, t-3 from the slot's history ring [9][W] (row 8 = t-1),
+// tap t = gvn of this row; the ring then shifts by one and takes gvn.
+__global__ void ple_decode_kernel(const uint16_t *cw, const uint16_t *gv, const uint16_t *gvn, uint16_t *hslots, const int *slots, uint16_t *r) {
+    const int b = blockIdx.x, c = blockIdx.y * blockDim.x + threadIdx.x;
+    uint16_t *h = hslots + size_t(slots[b]) * HIST * W + c;
+    uint16_t hv[HIST];
+    for (int j = 0; j < HIST; ++j) hv[j] = h[size_t(j) * W];
+    const uint16_t cur = gvn[size_t(b) * W + c];
+    const float acc = bf2f(cw[size_t(c) * 4 + 0]) * bf2f(hv[0]) + bf2f(cw[size_t(c) * 4 + 1]) * bf2f(hv[3]) +
+                      bf2f(cw[size_t(c) * 4 + 2]) * bf2f(hv[6]) + bf2f(cw[size_t(c) * 4 + 3]) * bf2f(cur);
+    const float cv = acc / (1.0f + __expf(-acc));
+    r[size_t(b) * W + c] = f2bf(bf2f(r[size_t(b) * W + c]) + (bf2f(gv[size_t(b) * W + c]) + cv));
+    for (int j = 0; j + 1 < HIST; ++j) h[size_t(j) * W] = hv[j + 1];
+    h[size_t(HIST - 1) * W] = cur;
 }
 __global__ void ple_hist_next_kernel(const uint16_t *hist, int T, uint16_t *hnext) {
     const int i = blockIdx.x, c = blockIdx.y * blockDim.x + threadIdx.x;
@@ -84,12 +99,17 @@ void q4_ple_dequant(const uint8_t *fp8, float scale, long n, uint16_t *emb, hipS
     HIP_CHECK(hipGetLastError());
 }
 void q4_ple_gate(const float *key, const float *val, const uint16_t *r, const uint16_t *nk, const uint16_t *nq, const uint16_t *nc, int T,
-                 uint16_t *gv, uint16_t *hist, hipStream_t st) {
-    ple_gate_kernel<<<unsigned(T), 1024, 0, st>>>(key, val, r, nk, nq, nc, gv, hist);
+                 uint16_t *gv, uint16_t *hist, int row_off, hipStream_t st) {
+    ple_gate_kernel<<<unsigned(T), 1024, 0, st>>>(key, val, r, nk, nq, nc, gv, hist, row_off);
     HIP_CHECK(hipGetLastError());
 }
 void q4_ple_conv_add(const uint16_t *cw, const uint16_t *gv, const uint16_t *hist, int T, uint16_t *r, hipStream_t st) {
     ple_conv_add_kernel<<<dim3(unsigned(T), W / 256), 256, 0, st>>>(cw, gv, hist, r);
+    HIP_CHECK(hipGetLastError());
+}
+void q4_ple_decode(const uint16_t *cw, const uint16_t *gv, const uint16_t *gvn, uint16_t *hslots, const int *slots, int B, uint16_t *r,
+                   hipStream_t st) {
+    ple_decode_kernel<<<dim3(unsigned(B), W / 256), 256, 0, st>>>(cw, gv, gvn, hslots, slots, r);
     HIP_CHECK(hipGetLastError());
 }
 void q4_ple_hist_next(const uint16_t *hist, int T, uint16_t *hnext, hipStream_t st) {

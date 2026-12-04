@@ -64,3 +64,19 @@
   62.62), 204 tok/s (unoptimised path). Without PLE the model is at ppl 63.6, so the n-gram path is carrying the quality as expected.
 - Open for serving: per-slot PLE state (hash ids + 9-row history per slot / snapshot entry / MTP verify row), chunk-boundary correctness of the history (chunked prefill
   copies the last 9 rows; to be gated by a split-vs-single-chunk test in stage 5).
+
+## Stage 5 (MVP): batched serving on port 8031 (no MTP, no prefix cache yet, context <= 2048 until the sparse selection lands)
+- Serving pieces: `decode_enqueue_q4` (batched decode pass: bf16 GEMV decode linears, `q_rope_b` + `q_attn_bt` over the paged fp8 KV, `q_delta_b`, HC / MoE kernels,
+  final mixer + bf16 lm_head + top-k), HIP-graph captured per bucket by the existing `decode_launch`; prefill passes carry packed segments (attention / DeltaNet / PLE per
+  segment); PLE per slot (host hash state + device 9-row history ring; decode kernel `q4_ple_decode`); the host-barrier exchange is replaced by a device-flag
+  exchange of bf16 partials (`q_ar_push_b16` / `q_ar_pull_copy`, graph capturable). Server: the 27B OpenAI server with the host branch's `--chat-format qwen4`
+  (auto-detected), script /mnt/nvme/q4/srv.sh start|stop|log (port 8031, worker bin/q4_worker, 16 slots, fp8 KV, chunk 512).
+- Correctness: serving-path ppl (prefill 16 + 160 teacher-forced batched decode steps, top-64 truncated) 8.62 vs CPU reference 8.84 over the same predictions;
+  `qwen_tool_test` 13/13 on 8031 (single / typed / parallel / multi-turn / streaming / tool_choice), coherent code generation.
+- Speed (first serving numbers, 2 x R9700, TP2, fp8 KV, plain decode, no MTP):
+
+  | batch | decode step | per-seq tok/s | aggregate tok/s (`--bench-ks 0`, ctx 512 / 1536) | end-to-end server (`loadtest.py`, 256 tokens) |
+  |---|---|---|---|---|
+  | 1 | 9.95 / 10.06 ms | 100 | 100 | 99.6 |
+  | 4 | 13.5 / 13.6 ms | 74 | 297 / 294 | 245.8 |
+  | 16 | 16.4 / 16.5 ms | 61 | 975 / 967 | 670.2 (TTFT p50 0.22 s) |

@@ -591,7 +591,10 @@ struct QwenStage {
     // ---- Qwen4 (qwen4_stage.inc)
     void load_q4(const std::filesystem::path &dir);
     void forward_chunk_q4(const int *tokens_h, int rows, int slot, int pos0);
-    void q4_exchange(const uint16_t *own, uint16_t *peer_dev, int rows);
+    void q4_ar(const uint16_t *own, uint16_t *peer, int rows);
+    void q4_alloc_slots(int slots);
+    void q4_decode_prepare(int B);
+    void decode_enqueue_q4(int B, int pass, int T);
     DeviceBuffer<uint16_t> q4_r, q4_mixed, q4_own, q4_peer;     // hc residual [R][8192], block input [R][2048], partials
     DeviceBuffer<uint16_t> q4_xn;                               // normalised hc residual [R][8192] (v2 HC API)
     DeviceBuffer<float> q4_inj;                                 // [R][4]
@@ -604,12 +607,12 @@ struct QwenStage {
     DeviceBuffer<uint8_t> ple_fp8;
     DeviceBuffer<float> ple_keyf, ple_valf;
     std::unique_ptr<q4::NgramHost> ple_host;
-    q4::PleSeqState ple_st;
+    std::vector<q4::PleSeqState> ple_sts;                       // per slot
+    DeviceBuffer<uint16_t> ple_hslots, ple_gvn;                 // per-slot conv history [slots][9][8192]; decode gvn rows
     uint8_t *ple_pin = nullptr;
     hipEvent_t ple_ev{};
     bool ple_on = false;
-    void q4_ple_reset();
-    void q4_ple_apply(const int *tokens_h, int rows);
+    void q4_ple_reset(int slot);
     DeviceBuffer<uint16_t> q4_fg, q4_fd, q4_fu;                 // final mixer weights
     // multi-sequence prefill: rows [row0, row0 + n) belong to (slot, positions pos0..). Empty: one
     // segment (slot, pos0) of all rows. Linears / all-reduce run over all rows at once.
@@ -617,6 +620,7 @@ struct QwenStage {
         int slot, pos0, row0, n;
     };
     std::vector<Seg> segs;
+    void q4_ple_apply(const int *tokens_h, int rows, const std::vector<Seg> &sv);
     // split prefill pass (prefill_big, TP2): the rows run as parts, software-pipelined so that the all-reduce of one
     // part (bf16 round kernel, D2H DMA, flag, peer H2D DMA on ar_cs) overlaps the compute of the other parts
     struct ArRnd {
@@ -691,6 +695,7 @@ struct QwenStage {
     }
     // slots: ring / page-table rows; entries: DeltaNet state entries (slots + speculative snapshots)
     void alloc_pools(int slots, int entries, int pages, int mp) {
+        if (cfg.q4) q4_alloc_slots(slots);
         n_slots = slots;
         n_pages = pages;
         maxpages = mp;
@@ -722,7 +727,7 @@ struct QwenStage {
         HIP_CHECK(hipMemset(ptab_d.data(), 0, ptab_d.bytes()));
     }
     void reset_slot(int slot) {
-        if (cfg.q4 && slot == 0) q4_ple_reset();
+        if (cfg.q4) q4_ple_reset(slot);
         for (int L = l_begin; L < l_end; ++L) {
             LayerW &w = layers[size_t(L)];
             if (w.full) continue;
@@ -808,7 +813,7 @@ struct QwenStage {
             HIP_CHECK(hipMemcpyAsync(eX.data() + i * H, state.data() + size_t(rows[i]) * H, size_t(H) * 2,
                                      hipMemcpyDeviceToDevice, stream));
         const int nr = int(rows.size());
-        q_zc_norm(eX.data(), nr, H, final_norm.data(), cfg.eps, stream);
+        if (!cfg.q4) q_zc_norm(eX.data(), nr, H, final_norm.data(), cfg.eps, stream);
         if (lm8.fp8) run_linear(lm8, eX.data(), H, nr, logits_d.data());
         else q_bf16_gemv_any(lm_head_w.size() ? lm_head_w.data() : embed.data(), cfg.vocab, H, eX.data(), H, nr,
                              logits_d.data(), cfg.vocab, stream);
@@ -2450,6 +2455,10 @@ void QwenStage::mtp_input(int rows, const int *tok_d, const uint16_t *h, uint16_
 // One decode pass on rows [0, B) (B <= bmax): fp8 W8A8 decode GEMMs, paged attention, per-slot
 // DeltaNet, fp32 zero-copy all-reduce, fp8 lm_head + top-k candidates -> pinned host.
 void QwenStage::decode_enqueue(int B, int pass, int T) {
+    if (cfg.q4) {
+        decode_enqueue_q4(B, pass, T);
+        return;
+    }
     struct NoBig {  // decode GEMMs: the split-K decode kernel (prefill_big is for prefill passes)
         bool &f, old;
         explicit NoBig(bool &x) : f(x), old(x) { f = false; }
@@ -2503,6 +2512,7 @@ void QwenStage::decode_enqueue(int B, int pass, int T) {
 }
 
 void QwenStage::decode_launch(int B, int pass, int T) {
+    if (cfg.q4) q4_decode_prepare(B);
     static const bool no_graph = std::getenv("QWEN_NO_GRAPH") != nullptr;
     if (no_graph) {
         decode_enqueue(B, pass, T);

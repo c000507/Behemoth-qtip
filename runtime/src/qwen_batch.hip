@@ -1272,6 +1272,27 @@ __global__ void ar_round_kernel(float *part, uint2 *dst, long n4) {
         reinterpret_cast<float4 *>(part)[i] = make_float4(bf2f(a), bf2f(b), bf2f(c), bf2f(d));
     }
 }
+// Qwen4: bf16 partial -> the round's host slot, flag; then the peer's slot -> device buffer (no add: the hyper-connection
+// write adds own + peer). Same slot / flag / counter protocol as push / pull above.
+__global__ void ar_push_b16_kernel(const uint4 *__restrict__ part, long n8, char *hbase, long slot_bytes, unsigned *hflag,
+                                   const unsigned *seq, unsigned *ctr, int nslot) {
+    const unsigned s = *seq;
+    const int slot = int(s % unsigned(nslot));
+    uint4 *dst = reinterpret_cast<uint4 *>(hbase + slot * slot_bytes);
+    for (long i = long(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += long(gridDim.x) * blockDim.x) dst[i] = part[i];
+    last_block<true>(ctr, hflag + slot * 16, s + 1, nullptr, 0);
+}
+__global__ void ar_pull_copy_kernel(uint4 *__restrict__ dst, const char *hbase, long slot_bytes, long n8, const unsigned *peer_flag,
+                                    unsigned *seq, unsigned *ctr, int nslot) {
+    const unsigned s = *seq;
+    const int slot = int(s % unsigned(nslot));
+    if (threadIdx.x == 0)
+        while (ld_flag(peer_flag + slot * 16) < s + 1) __builtin_amdgcn_s_sleep(2);
+    __syncthreads();
+    const uint4 *src = reinterpret_cast<const uint4 *>(hbase + slot * slot_bytes);
+    for (long i = long(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += long(gridDim.x) * blockDim.x) dst[i] = src[i];
+    last_block<false>(ctr, nullptr, 0, seq, s + 1);
+}
 __global__ void ar_flag_kernel(unsigned *hflag, const unsigned *seq, int nslot) {
     const unsigned s = *seq;
     __threadfence_system();
@@ -1384,6 +1405,22 @@ void q_ar_push(float *part, long n, void *hbase, long slot_bytes, bool bf16, uns
     const unsigned blocks = unsigned(std::min<long>(64, (n4 + 255) / 256));
     ar_push_kernel<<<blocks, 256, 0, st>>>(part, n4, static_cast<char *>(hbase), slot_bytes, bf16 ? 1 : 0, hflag, seq,
                                            ctr, nslot, n32_rows, row / 4);
+    HIP_CHECK(hipGetLastError());
+}
+void q_ar_push_b16(const uint16_t *part, long n, void *hbase, long slot_bytes, unsigned *hflag, const unsigned *seq, unsigned *ctr,
+                   int nslot, hipStream_t st) {
+    const long n8 = n / 8;
+    const unsigned blocks = unsigned(std::max<long>(1, std::min<long>(64, (n8 + 255) / 256)));
+    ar_push_b16_kernel<<<blocks, 256, 0, st>>>(reinterpret_cast<const uint4 *>(part), n8, static_cast<char *>(hbase), slot_bytes, hflag,
+                                               seq, ctr, nslot);
+    HIP_CHECK(hipGetLastError());
+}
+void q_ar_pull_copy(uint16_t *dst, const void *peer_hbase, long slot_bytes, long n, const unsigned *peer_flag, unsigned *seq,
+                    unsigned *ctr, int nslot, hipStream_t st) {
+    const long n8 = n / 8;
+    const unsigned blocks = unsigned(std::max<long>(1, std::min<long>(64, (n8 + 255) / 256)));
+    ar_pull_copy_kernel<<<blocks, 256, 0, st>>>(reinterpret_cast<uint4 *>(dst), static_cast<const char *>(peer_hbase), slot_bytes, n8,
+                                                peer_flag, seq, ctr, nslot);
     HIP_CHECK(hipGetLastError());
 }
 void q_ar_pull_add(uint16_t *state, const float *own, const void *peer_hbase, long slot_bytes, bool bf16, long n,

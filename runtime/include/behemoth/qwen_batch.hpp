@@ -108,6 +108,12 @@ void q_ar_flag(unsigned *hflag, const unsigned *seq, int nslot, hipStream_t st);
 // piece flag `piece` (slot word 4 + piece; the peer waits with q_ar_wait(peer_flags + 4 + piece, ...))
 void q_ar_push_piece(const float *part, long off, long n, void *hbase, long slot_bytes, unsigned *hflag,
                      const unsigned *seq, unsigned *ctr, int nslot, int piece, hipStream_t st);
+// Qwen4 exchange: bf16 partial [n] -> this rank's host slot (+flag); peer's slot -> dst (waits for the flag, advances the round).
+// n % 8 == 0. ctr: the push counter (ar_ctr + 1) / pull counter (ar_ctr + 2).
+void q_ar_push_b16(const uint16_t *part, long n, void *hbase, long slot_bytes, unsigned *hflag, const unsigned *seq, unsigned *ctr,
+                   int nslot, hipStream_t st);
+void q_ar_pull_copy(uint16_t *dst, const void *peer_hbase, long slot_bytes, long n, const unsigned *peer_flag, unsigned *seq,
+                    unsigned *ctr, int nslot, hipStream_t st);
 void q_ar_wait(const unsigned *peer_flag, const unsigned *seq, int nslot, hipStream_t st);
 // same with an explicit round number s (slot s % nslot, flag value s + 1): rounds overlapped with compute
 void q_ar_flag_s(unsigned *hflag, unsigned s, int nslot, hipStream_t st);
