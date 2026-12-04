@@ -53,3 +53,14 @@
   per token x 128, fp8 shared expert), which is the expected cost of the W8A8 MoE path.
 - Throughput of this first (unoptimised, host-staged exchange, no graphs) path: 197 tok/s prefill on 179 tokens.
 - Tooling: /mnt/nvme/q4/win.sh (flock gpu_window2.lock; fixed: prod server must not inherit the lock fd), cmp_layers.py, ref_prose0_nople*.pt.
+
+## Stage 3: PLE (n-gram) injection (done)
+- New: runtime/src/qwen4_ple.hip + include/behemoth/qwen4_ple.hpp (fp8 row dequant, key/value gate + normed rows, dilated k4 causal conv with a 9-row
+  history, residual add), host staging through the host agent's `NgramHost::stage` on the calling thread into a pinned buffer (one 20 GB table
+  shared by both ranks, PLE computed redundantly on both ranks), key/value projections as bf16 GEMMs, `q4_hc_norm` after the injection.
+  Per-sequence state today: `PleSeqState` (2 token ids) + `ple_hist` (9 rows x 8192 bf16, copied to the front after every chunk), reset with the slot.
+  QWEN4_NO_PLE=1 disables it (stage-2 comparisons).
+- Window w3 (TP2, same 179-token passage, `qwen_eval --ppl`): **ppl 10.10** vs CPU fp32 reference 9.955 (+1.4%, the same offset as stage 2 without PLE: 63.57 vs
+  62.62), 204 tok/s (unoptimised path). Without PLE the model is at ppl 63.6, so the n-gram path is carrying the quality as expected.
+- Open for serving: per-slot PLE state (hash ids + 9-row history per slot / snapshot entry / MTP verify row), chunk-boundary correctness of the history (chunked prefill
+  copies the last 9 rows; to be gated by a split-vs-single-chunk test in stage 5).

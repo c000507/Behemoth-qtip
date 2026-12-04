@@ -32,6 +32,8 @@
 #include "behemoth/qwen4_kernels.hpp"
 #include "qwen4_spec.hpp"
 #include "qwen4_pack.hpp"
+#include "qwen4_ngram.hpp"
+#include "behemoth/qwen4_ple.hpp"
 
 static bool env_zero(const char *name) {  // opt-out switch: QWEN_X=0 disables, unset / anything else enables
     const char *e = std::getenv(name);
@@ -596,6 +598,18 @@ struct QwenStage {
     DeviceBuffer<uint8_t> q4_hc_ws, q4_moe_ws;
     uint8_t *q4_hbuf = nullptr;                                 // pinned host staging of the partial exchange
     Q4Hc q4_hc_final;
+    // PLE (layer cfg.ple_layer): replicated projections, host n-gram table (shared by the ranks), per-sequence hash state + conv history
+    Linear ple_key, ple_val;
+    DeviceBuffer<uint16_t> ple_nk, ple_nq, ple_nc, ple_cw, ple_emb, ple_gv, ple_hist, ple_hnext;
+    DeviceBuffer<uint8_t> ple_fp8;
+    DeviceBuffer<float> ple_keyf, ple_valf;
+    std::unique_ptr<q4::NgramHost> ple_host;
+    q4::PleSeqState ple_st;
+    uint8_t *ple_pin = nullptr;
+    hipEvent_t ple_ev{};
+    bool ple_on = false;
+    void q4_ple_reset();
+    void q4_ple_apply(const int *tokens_h, int rows);
     DeviceBuffer<uint16_t> q4_fg, q4_fd, q4_fu;                 // final mixer weights
     // multi-sequence prefill: rows [row0, row0 + n) belong to (slot, positions pos0..). Empty: one
     // segment (slot, pos0) of all rows. Linears / all-reduce run over all rows at once.
@@ -708,6 +722,7 @@ struct QwenStage {
         HIP_CHECK(hipMemset(ptab_d.data(), 0, ptab_d.bytes()));
     }
     void reset_slot(int slot) {
+        if (cfg.q4 && slot == 0) q4_ple_reset();
         for (int L = l_begin; L < l_end; ++L) {
             LayerW &w = layers[size_t(L)];
             if (w.full) continue;

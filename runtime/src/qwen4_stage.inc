@@ -136,6 +136,26 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
     up16(q4_fd, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight");
     up16(q4_fu, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight");
     q4_hc_final = Q4Hc{q4_fg.data(), q4_fd.data(), q4_fu.data(), nullptr};
+    ple_on = cfg.ple_layer >= 0 && !std::getenv("QWEN4_NO_PLE");
+    if (ple_on) {
+        const std::string pp = "model.language_model.layers." + std::to_string(cfg.ple_layer) + ".ple.";
+        bf16_linear(ple_key, {pp + "key_proj.weight"}, H);
+        bf16_linear(ple_val, {pp + "value_proj.weight"}, H);
+        up16(ple_nk, pp + "norm_key.weight");
+        up16(ple_nq, pp + "norm_query.weight");
+        up16(ple_nc, pp + "norm_conv.weight");
+        up16(ple_cw, pp + "conv1d.weight");
+        static std::mutex tmu;
+        static std::shared_ptr<q4::NgramTable> table;
+        std::lock_guard<std::mutex> lk(tmu);  // both ranks share one 20 GB host table
+        if (!table) {
+            q4::NgramTable::Options o;
+            table = q4::NgramTable::open(ck, qc, cfg.ple_layer, o);
+        }
+        ple_host = std::make_unique<q4::NgramHost>(q4::NgramHash::from_checkpoint(ck, qc, cfg.ple_layer), table);
+        if (ple_host->token_bytes() != size_t(H)) throw std::runtime_error("qwen4: n-gram row bytes != hidden");
+        ple_st.reset(ple_host->hash());
+    }
     if (std::getenv("QWEN_MEMDBG")) {
         size_t fr = 0, tot = 0;
         (void)hipMemGetInfo(&fr, &tot);
@@ -169,6 +189,19 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         ones_f.upload(ones);
     }
     if (tp_size > 1) HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&q4_hbuf), size_t(R) * H * 2));
+    if (ple_on) {
+        ple_fp8.resize(size_t(R) * H);
+        ple_emb.resize(size_t(R) * H);
+        ple_keyf.resize(size_t(R) * 4 * H);
+        ple_valf.resize(size_t(R) * H);
+        ple_gv.resize(size_t(R) * 4 * H);
+        ple_hist.resize(size_t(9 + R) * 4 * H);
+        ple_hnext.resize(size_t(9) * 4 * H);
+        HIP_CHECK(hipMemset(ple_hist.data(), 0, ple_hist.bytes()));
+        HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&ple_pin), size_t(R) * H));
+        HIP_CHECK(hipEventCreateWithFlags(&ple_ev, hipEventDisableTiming));
+        HIP_CHECK(hipEventRecord(ple_ev, stream));
+    }
     logits_all.resize(size_t(std::min(R, 16)) * cfg.vocab);
     logits_d.resize(size_t(std::min(R, 16)) * cfg.vocab);
     logits_h.resize(size_t(cfg.vocab));
@@ -203,6 +236,7 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
     };
     for (int L = l_begin; L < l_end; ++L) {
         LayerW &w = layers[size_t(L)];
+        if (ple_on && L == c.ple_layer) q4_ple_apply(tokens_h, rows);
         // ---- token mixer
         Q4Hc hca{w.hca_g.data(), w.hca_d.data(), w.hca_u.data(), w.hca_i.data()};
         q4_hc_read(hca, q4_xn.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
@@ -250,4 +284,30 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
     // final mixer: the hidden rows land in `state` (lm_head_enqueue does not norm them for qwen4)
     q4_hc_read(q4_hc_final, q4_xn.data(), rows, q4_hc_ws.data(), state.data(), nullptr, stream);
     HIP_CHECK(hipEventRecord(done_ev, stream));
+}
+
+// fresh sequence: hash context = eos, conv history = 0 (legacy single sequence)
+void QwenStage::q4_ple_reset() {
+    if (!ple_on) return;
+    ple_st.reset(ple_host->hash());
+    HIP_CHECK(hipMemsetAsync(ple_hist.data(), 0, size_t(9) * 4 * cfg.hidden * 2, stream));
+}
+
+// PLE injection into the hc residual (start of layer cfg.ple_layer): gather the 16 n-gram rows of every token (host), then
+// key / value projections, gate, normed conv with the 9-row history, r += gv + silu(conv); finally xn for the layer's HC read.
+void QwenStage::q4_ple_apply(const int *tokens_h, int rows) {
+    const int H = cfg.hidden;
+    HIP_CHECK(hipEventSynchronize(ple_ev));  // the previous chunk's H2D has consumed the pinned rows
+    ple_host->stage(ple_st, tokens_h, size_t(rows), ple_pin, true, 4);
+    HIP_CHECK(hipMemcpyAsync(ple_fp8.data(), ple_pin, size_t(rows) * H, hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipEventRecord(ple_ev, stream));
+    q4_ple_dequant(ple_fp8.data(), ple_host->table().scale(), long(rows) * H, ple_emb.data(), stream);
+    run_linear(ple_key, ple_emb.data(), H, rows, ple_keyf.data());
+    run_linear(ple_val, ple_emb.data(), H, rows, ple_valf.data());
+    q4_ple_gate(ple_keyf.data(), ple_valf.data(), q4_r.data(), ple_nk.data(), ple_nq.data(), ple_nc.data(), rows, ple_gv.data(),
+                ple_hist.data(), stream);
+    q4_ple_conv_add(ple_cw.data(), ple_gv.data(), ple_hist.data(), rows, q4_r.data(), stream);
+    q4_ple_hist_next(ple_hist.data(), rows, ple_hnext.data(), stream);
+    HIP_CHECK(hipMemcpyAsync(ple_hist.data(), ple_hnext.data(), size_t(9) * 4 * H * 2, hipMemcpyDeviceToDevice, stream));
+    q4_hc_norm(q4_r.data(), layers[size_t(cfg.ple_layer)].hca_g.data(), rows, q4_xn.data(), stream);
 }

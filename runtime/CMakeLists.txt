@@ -62,7 +62,7 @@ if(BEHEMOTH_ROCM)
   find_package(hipblaslt REQUIRED CONFIG)
   find_package(rccl REQUIRED CONFIG)
   add_subdirectory(qwen4)
-  add_library(behemoth_gpu src/attention.hip src/projection.hip src/ops.hip src/transport.hip src/kv_transfer.hip src/qtip.hip src/qtip_dense.hip src/fp8_linear.hip src/qwen_kernels.hip src/qwen_batch.hip src/qwen4_moe.hip src/qwen4_hc.hip src/qwen_hess.hip src/model.cpp src/engine.cpp src/qwen_model.cpp)
+  add_library(behemoth_gpu src/attention.hip src/projection.hip src/ops.hip src/transport.hip src/kv_transfer.hip src/qtip.hip src/qtip_dense.hip src/fp8_linear.hip src/qwen_kernels.hip src/qwen_batch.hip src/qwen4_moe.hip src/qwen4_hc.hip src/qwen4_ple.hip src/qwen_hess.hip src/model.cpp src/engine.cpp src/qwen_model.cpp)
   # rocWMMA is header-only. Its packaged target exports unconditional '-x hip'
   # flags, which must not leak into host C++ sources or downstream executables.
   get_target_property(ROCWMMA_HEADERS roc::rocwmma INTERFACE_INCLUDE_DIRECTORIES)
