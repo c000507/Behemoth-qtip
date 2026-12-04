@@ -3,7 +3,9 @@
 // requests are admitted between decode steps, prompts are prefilled in chunks interleaved with the
 // batched decode steps, finished sequences are retired immediately.
 // stdin  (JSON lines): {"id":"r1","tokens":[...],"max_new":N,"temperature":T,"top_p":P,"top_k":K,"seed":S,
-//                       "stop":[ids]}   |   {"cancel":"r1"}   |   {"stats":"q1"}
+//                       "stop":[ids],
+//                       "response_format":{...},"gate":"open|wait","think_close":id}   |   {"cancel":"r1"}
+//                      |   {"check":"c1","response_format":{...}} -> {"id":"c1","check":"ok|error","error":msg}   |   {"stats":"q1"}
 // stdout (JSON lines): {"ready":true,...} once, then {"id":"r1","t":id} per token and
 //                      {"id":"r1","done":"stop|length|cancelled|error","prompt":n,"completion":n,"ttft_s":s,
 //                       "decode_s":s,"cached":n}   |   {"id":"q1","stats":{...}}
@@ -67,6 +69,7 @@
 #include "behemoth/prefix_cache.hpp"
 #include "behemoth/qwen_model.hpp"
 #include "behemoth/qwen_spec.hpp"
+#include "behemoth/qwen_constraint.hpp"
 
 using json = nlohmann::json;
 using behemoth::QwenCand;
@@ -130,7 +133,6 @@ static std::vector<std::pair<int, double>> sampler_dist(const QwenCand *c, int K
     for (int i = 0; i < keep; ++i) d.push_back({c[i].id, p[size_t(i)] / tot});
     return d;
 }
-using behemoth::spec_draw;
 
 struct Req {
     std::string id;
@@ -159,8 +161,33 @@ struct Req {
     std::vector<size_t> points;                 // snapshot positions still ahead (sorted)
     std::vector<std::pair<size_t, int>> taken;  // (position, GPU snapshot entry) not yet inserted
     long save_id = -1;
+    std::unique_ptr<behemoth::QConstraint> con;  // structured output (response_format), null = unconstrained
     bool feeding = false;  // its last prompt rows went through a decode pass (piggyback)
 };
+
+using behemoth::spec_draw;
+
+static const QwenCand *con_filter(const Req &r, const behemoth::QConstraint::State &st, const QwenCand *c, int &K,
+                                  std::vector<QwenCand> &tmp) {
+    if (!r.con || !r.con->constrained(st)) return c;
+    tmp.clear();
+    for (int i = 0; i < K; ++i)
+        if (r.con->accepts(st, c[i].id)) tmp.push_back(c[i]);
+    if (tmp.empty()) {
+        const int t = r.con->forced(st);
+        if (t < 0) return c;  // dead grammar: unconstrained
+        tmp.push_back(QwenCand{c[0].logit, t});
+    }
+    K = int(tmp.size());
+    return tmp.data();
+}
+static std::vector<QwenCand> g_ctmp;
+// sample for r from the row's candidates under its current constraint state
+static int sample_r(const Req &r, const QwenCand *c, int K) {
+    const QwenCand *p = r.con ? con_filter(r, r.con->state(), c, K, g_ctmp) : c;
+    Req &rr = const_cast<Req &>(r);
+    return sample(p, K, r.temperature, r.top_p, r.top_k, rr.rng);
+}
 
 // rolling event counts in one-second buckets (the last 64 s): generated tokens, prefill rows, decode steps
 struct Rolling {
@@ -260,6 +287,7 @@ int main(int argc, char **argv) {
     std::string model, gpus = "0";
     int chunk = 2048, max_context = 32768, max_seqs = 32;
     long prefill_tokens = -1;
+    int vocab_total = 248320;  // structured outputs: ids covered by tiktoken.model + special ids
     long kv_tokens = 0;
     bool use_mtp = false;
     int mtp_seqs = 32, mtp_max = 0, mtp_k = 3;
@@ -285,6 +313,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--mtp")) use_mtp = true;
         else if (!std::strcmp(argv[i], "--mtp-seqs")) mtp_seqs = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-max")) mtp_max = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--vocab-size")) vocab_total = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-k")) mtp_k = std::max(1, std::min(3, std::atoi(next().c_str())));
         else if (!std::strcmp(argv[i], "--prefix-cache")) pc_on = std::atoi(next().c_str()) != 0;
         else if (!std::strcmp(argv[i], "--prefix-cache-gpu")) pc_gpu = std::atoi(next().c_str()) != 0;
@@ -376,6 +405,27 @@ int main(int argc, char **argv) {
                   {"prefix_cache", pc_on}});
         flush_out();
 
+        // structured outputs: compiled grammars by response_format text (reader thread validates, main loop uses)
+        std::mutex gmu;
+        std::map<std::string, std::shared_ptr<behemoth::QGrammar>> gcache;
+        std::deque<std::string> gorder;
+        std::shared_ptr<behemoth::QVocab> qvocab;
+        auto get_grammar = [&](const std::string &rf) -> std::shared_ptr<behemoth::QGrammar> {
+            {
+                std::lock_guard<std::mutex> g(gmu);
+                auto it = gcache.find(rf);
+                if (it != gcache.end() && it->second->m.num_states() < 300000) return it->second;
+            }
+            auto gr = std::make_shared<behemoth::QGrammar>(behemoth::response_format_gbnf(rf));
+            std::lock_guard<std::mutex> g(gmu);
+            if (!gcache.count(rf)) gorder.push_back(rf);
+            gcache[rf] = gr;
+            while (gorder.size() > 16) {
+                gcache.erase(gorder.front());
+                gorder.pop_front();
+            }
+            return gr;
+        };
         Inbox inbox;
         std::thread reader([&]() {
             std::string line;
@@ -386,6 +436,16 @@ int main(int argc, char **argv) {
                     j = json::parse(line);
                 } catch (const std::exception &e) {
                     emit(json{{"id", ""}, {"done", "error"}, {"error", e.what()}});
+                    flush_out();
+                    continue;
+                }
+                if (j.contains("check")) {  // validate a response_format now (HTTP 400 before the request is sent)
+                    try {
+                        get_grammar(j["response_format"].dump());
+                        emit(json{{"id", j["check"]}, {"check", "ok"}});
+                    } catch (const std::exception &e) {
+                        emit(json{{"id", j["check"]}, {"check", "error"}, {"error", e.what()}});
+                    }
                     flush_out();
                     continue;
                 }
@@ -718,6 +778,7 @@ int main(int argc, char **argv) {
             ++r.ngen;
             roll.add(now_s(), 0, 1.0);
             r.last = t;
+            if (r.con) r.con->advance(t);
             emit(json{{"id", r.id}, {"t", t}});
             if (std::find(r.stop.begin(), r.stop.end(), t) != r.stop.end()) return "stop";
             if (r.ngen >= r.max_new) return "length";
@@ -823,6 +884,17 @@ int main(int argc, char **argv) {
                     r->top_k = j.value("top_k", 0);
                     r->stop = j.value("stop", std::vector<int>{});
                     r->rng.seed(j.value("seed", uint64_t(std::random_device{}())));
+                    if (j.contains("response_format") && !j["response_format"].is_null()) {
+                        try {
+                            auto gr = get_grammar(j["response_format"].dump());
+                            if (!qvocab) qvocab = behemoth::QVocab::load_tiktoken(model + "/tiktoken.model", size_t(vocab_total));
+                            r->con = std::make_unique<behemoth::QConstraint>(qvocab, gr, r->stop, j.value("think_close", -1),
+                                                                            j.value("gate", std::string("wait")) == "open");
+                        } catch (const std::exception &e) {
+                            emit(json{{"id", r->id}, {"done", "error"}, {"error", std::string("invalid response_format: ") + e.what()}});
+                            continue;
+                        }
+                    }
                     r->t_arrive = now_s();
                     if (r->toks.empty() || int(r->toks.size()) >= max_context || r->max_new < 1) {
                         emit(json{{"id", r->id}, {"done", "error"},
@@ -991,7 +1063,7 @@ int main(int argc, char **argv) {
                         if (cache && parts[i].want && !r.taken.empty()) do_insert(r, part_slot[i], r.toks.size());
                         if (!parts[i].want) continue;
                         r.decoding = true;
-                        const int t = sample(cand.data() + size_t(ci++) * K, K, r.temperature, r.top_p, r.top_k, r.rng);
+                        const int t = sample_r(r, cand.data() + size_t(ci++) * K, K);
                         const std::string why = accept(r, t);
                         if (!why.empty()) retire(part_slot[i], why);
                     }
@@ -1048,7 +1120,7 @@ int main(int argc, char **argv) {
                     ++sch.feed_prompts;
                     if (cache && !r.taken.empty()) do_insert(r, slot, r.toks.size());
                     r.decoding = true;
-                    const int t = sample(fc + size_t(ci++) * K, K, r.temperature, r.top_p, r.top_k, r.rng);
+                    const int t = sample_r(r, fc + size_t(ci++) * K, K);
                     const std::string why = accept(r, t);
                     if (!why.empty()) retire(slot, why);
                 }
@@ -1132,8 +1204,15 @@ int main(int argc, char **argv) {
                             Req &r = *running[vs[size_t(i)]];
                             const QwenCand *cr = vcand.data() + size_t(T * i) * K;
                             std::vector<behemoth::SpecDist> p(static_cast<size_t>(T));  // target distributions of rows 0..kv
-                            for (int t = 0; t < T; ++t)
-                                p[size_t(t)] = sampler_dist(cr + size_t(t) * K, K, r.temperature, r.top_p, r.top_k);
+                            // constrained: row t is filtered under the grammar state advanced over drafts 0..t-1
+                            behemoth::QConstraint::State cst;
+                            if (r.con) cst = r.con->state();
+                            for (int t = 0; t < T; ++t) {
+                                int Kt = K;
+                                const QwenCand *pt = r.con ? con_filter(r, cst, cr + size_t(t) * K, Kt, g_ctmp) : cr + size_t(t) * K;
+                                p[size_t(t)] = sampler_dist(pt, Kt, r.temperature, r.top_p, r.top_k);
+                                if (r.con && t < kv && !r.con->advance(cst, r.drafts[size_t(t)])) cst.phase = behemoth::QConstraint::Wait;
+                            }
                             const std::vector<int> dk(r.drafts.begin(), r.drafts.begin() + kv);
                             const std::vector<behemoth::SpecDist> qk(r.qds.begin(), r.qds.begin() + kv);
                             std::vector<int> okd;
@@ -1183,7 +1262,15 @@ int main(int argc, char **argv) {
                             }
                             for (size_t i = 0; i < ds.size(); ++i) {
                                 Req &r = *running[ds[i]];
-                                r.qds.push_back(sampler_dist(dcand.data() + i * K, K, r.temperature, r.top_p, r.top_k));
+                                int Kd = K;
+                                const QwenCand *pd = dcand.data() + i * K;
+                                if (r.con) {  // draft proposal under the grammar state after the earlier drafts
+                                    behemoth::QConstraint::State cst = r.con->state();
+                                    for (int d : r.drafts)
+                                        if (!r.con->advance(cst, d)) cst.phase = behemoth::QConstraint::Wait;
+                                    pd = con_filter(r, cst, pd, Kd, g_ctmp);
+                                }
+                                r.qds.push_back(sampler_dist(pd, Kd, r.temperature, r.top_p, r.top_k));
                                 r.drafts.push_back(r.temperature <= 0 ? r.qds.back()[0].first : spec_draw(r.qds.back(), r.rng));
                             }
                         }
@@ -1248,7 +1335,7 @@ int main(int argc, char **argv) {
                     sch.dec_ms += dms;
                     for (size_t i = 0; i < slots.size(); ++i) {
                         Req &r = *running[slots[i]];
-                        const int t = sample(cand.data() + i * K, K, r.temperature, r.top_p, r.top_k, r.rng);
+                        const int t = sample_r(r, cand.data() + i * K, K);
                         const std::string why = accept(r, t);
                         if (!why.empty()) retire(slots[i], why);
                     }
