@@ -123,4 +123,11 @@ void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint
 void q4_hc_write(uint16_t *r, const uint16_t *own, const uint16_t *peer, int rank, const float *inj, const uint16_t *gain_next, int T,
                  uint16_t *xn, hipStream_t st);
 
+// ------------------------------------------------------------------------------------------- decode bf16 GEMM
+// y[row][j] = sum_k w[j][k] x[row][k], rows 1..64 (weights streamed once: bf16 WMMA, tokens as N, 8 K-split waves per 16 features).
+// y: f32 or (out_bf16) bf16 with row stride ldy (elements). Optional second weight matrix w2 [m2][n] (same x, own output) in the same
+// launch. n % 128, m % 16, ldx % 8.
+void q4_gemm_bf16(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
+                  const uint16_t *w2 = nullptr, int m2 = 0, void *y2 = nullptr, int ldy2 = 0);
+
 }  // namespace behemoth

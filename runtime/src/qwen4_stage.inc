@@ -353,8 +353,14 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
     const int H = c.hidden, A = c.nq * c.hd, V = c.value_dim();
     const int *meta = meta_d.data();
     HIP_CHECK(hipMemcpyAsync(meta_d.data(), meta_h, size_t(NMETA) * bmax * 4, hipMemcpyHostToDevice, stream));
+    // decode GEMMs: weights read once (q4_gemm_bf16), f32 or direct bf16 output
     auto gemv = [&](const Linear &Lw, const uint16_t *x, int ldx, float *y, int ldy) {
-        q_bf16_gemv_any(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, stream);
+        if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, false, stream);
+        else q_bf16_gemv_any(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, stream);
+    };
+    auto gemv_bf = [&](const Linear &Lw, const uint16_t *x, int ldx, uint16_t *y, int ldy) {
+        if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream);
+        else throw std::runtime_error("qwen4 decode: B > 64");
     };
     q_embed_gather(embed.data(), meta, state.data(), B, H, stream);
     q4_hc_expand(state.data(), layers[size_t(l_begin)].hca_g.data(), B, q4_r.data(), q4_xn.data(), stream);
@@ -382,16 +388,18 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
                      w.q_norm.data(), w.k_norm.data(), c.eps, stream);
             q_attn_bt(bq.data(), kvc(w), bG.data(), battn.data(), meta, bmax, B, 1, ptab_d.data(), maxpages, c.nq, c.nkv, c.max_context,
                       1.0f / std::sqrt(float(c.hd)), battn_scr.data(), stream, nullptr, nullptr, B);
-            gemv(w.lo, battn.data(), A, zr, w.lo.m);
+            gemv_bf(w.lo, battn.data(), A, q4_own.data(), w.lo.m);
         } else {
             const int Wq = c.conv_dim(), nv = c.lin_nv, Wz = Wq + V + 2 * nv;
-            gemv(w.f_qkvz, q4_mixed.data(), H, z.data(), Wz);
-            q_bf16_gemv_any(w.w_ba.data(), 2 * nv, H, q4_mixed.data(), H, B, z.data() + Wq + V, Wz, stream);
+            if (B <= 64) q4_gemm_bf16(w.f_qkvz.w.data(), w.f_qkvz.m, w.f_qkvz.n, q4_mixed.data(), H, B, z.data(), Wz, false, stream, w.w_ba.data(), 2 * nv, z.data() + Wq + V, Wz);
+            else {
+                gemv(w.f_qkvz, q4_mixed.data(), H, z.data(), Wz);
+                q_bf16_gemv_any(w.w_ba.data(), 2 * nv, H, q4_mixed.data(), H, B, z.data() + Wq + V, Wz, stream);
+            }
             q_delta_b(z.data(), w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(), w.ring.data(), w.dstate.data(), o_in.data(), meta, bmax, B, Wq, V,
                       c.lin_nk, nv, c.conv_k, c.eps, stream);
-            gemv(w.l_out, o_in.data(), V, zr, w.l_out.m);
+            gemv_bf(w.l_out, o_in.data(), V, q4_own.data(), w.l_out.m);
         }
-        q_f32_to_bf16(zr, q4_own.data(), long(B) * H, stream);
         exch_write(q4_inj.data(), w.hcm_g.data());
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
         q4_hc_read(hcm, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
@@ -399,6 +407,7 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         exch_write(q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain);
     }
     q4_hc_read(q4_hc_final, q4_xn.data(), B, q4_hc_ws.data(), state.data(), nullptr, stream);
-    q_bf16_gemv_any(lm_head_w.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, stream);
+    if (B <= 64 && c.vocab % 16 == 0) q4_gemm_bf16(lm_head_w.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, false, stream);
+    else q_bf16_gemv_any(lm_head_w.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, stream);
     topk_rows(B);
 }

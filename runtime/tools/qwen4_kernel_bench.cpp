@@ -319,10 +319,57 @@ static void bench_hc(const std::vector<int> &Ts) {
     }
 }
 
+static void bench_gemm() {
+    std::printf("== decode bf16 GEMM (K=2048, weights cycled beyond the 64 MB MALL): old bf16_gemv_any (f32 out) vs q4_gemm_bf16 (f32 / bf16 out)\n");
+    struct Sh {
+        const char *name;
+        int m;
+    } shapes[] = {{"dn qkvz", 6144}, {"dn out", 2048}, {"qsa qkv", 4608}, {"indexer", 640}, {"ple key", 8192}, {"lm_head", 124160}};
+    std::mt19937 rng(9);
+    for (auto &sh : shapes) {
+        const size_t bytes = size_t(sh.m) * 2048 * 2;
+        const int nc = int(std::min<size_t>(8, std::max<size_t>(1, (size_t(160) << 20) / bytes + 1)));
+        std::vector<DeviceBuffer<uint16_t>> w(size_t(nc) + 0);
+        for (auto &b : w) {
+            b.resize(size_t(sh.m) * 2048);
+            HIP_CHECK(hipMemset(b.data(), 0x3c, b.bytes()));
+        }
+        std::vector<uint16_t> xh(size_t(64) * 2048);
+        for (auto &v : xh) v = f2bf(float(rng() % 100) / 50.f - 1.f);
+        DeviceBuffer<uint16_t> x, yb{size_t(64) * sh.m};
+        x.upload(xh);
+        DeviceBuffer<float> y{size_t(64) * sh.m};
+        for (int B : {1, 4, 8, 16, 32, 64}) {
+            double t[3] = {0, 0, 0};
+            hipEvent_t a, b2;
+            HIP_CHECK(hipEventCreate(&a));
+            HIP_CHECK(hipEventCreate(&b2));
+            for (int v = 0; v < 3; ++v) {
+                const int iters = sh.m > 50000 ? 10 : 40;
+                for (int it = 0; it < iters + 4; ++it) {
+                    const uint16_t *wp = w[size_t(it % nc)].data();
+                    if (it == 4) HIP_CHECK(hipDeviceSynchronize());
+                    if (it == 4) HIP_CHECK(hipEventRecord(a, nullptr));
+                    if (v == 0) q_bf16_gemv_any(wp, sh.m, 2048, x.data(), 2048, B, y.data(), sh.m, nullptr);
+                    else q4_gemm_bf16(wp, sh.m, 2048, x.data(), 2048, B, v == 1 ? static_cast<void *>(y.data()) : static_cast<void *>(yb.data()), sh.m, v == 2, nullptr);
+                }
+                HIP_CHECK(hipEventRecord(b2, nullptr));
+                HIP_CHECK(hipEventSynchronize(b2));
+                float ms;
+                HIP_CHECK(hipEventElapsedTime(&ms, a, b2));
+                t[v] = ms / iters * 1e3;
+            }
+            std::printf("%-8s m %6d B %2d: old %7.1f us (%3.0f GB/s) | new f32 %7.1f us (%3.0f GB/s) | new bf16 %7.1f us (%3.0f GB/s)\n", sh.name, sh.m, B, t[0],
+                        double(bytes) / (t[0] * 1e-6) / 1e9, t[1], double(bytes) / (t[1] * 1e-6) / 1e9, t[2], double(bytes) / (t[2] * 1e-6) / 1e9);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     const std::string what = argc > 1 ? argv[1] : "all";
     const int nl = argc > 2 ? std::atoi(argv[2]) : 4;
     const std::vector<int> Ts = parse_list(std::getenv("BENCH_T"), {1, 2, 4, 8, 16, 32, 64, 128, 512, 2048, 4096});
+    if (what == "gemm") bench_gemm();
     if (what == "moe" || what == "all") bench_moe(256, 256, 256, nl, Ts, false);
     if (what == "ep" || what == "all") bench_moe(128, 512, 256, nl, Ts, true);
     if (what == "hc" || what == "all") bench_hc(parse_list(std::getenv("BENCH_T"), {1, 4, 16, 64, 2048}));
