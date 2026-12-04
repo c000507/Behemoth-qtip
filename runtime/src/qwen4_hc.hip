@@ -22,6 +22,11 @@ typedef __bf16 bf16x8 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ v8f wmma_bf(u4v a, u4v b, v8f c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(__builtin_bit_cast(bf16x8, a), __builtin_bit_cast(bf16x8, b), c);
 }
+__device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float d) {
+    int r = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
+    r = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, r, true);
+    return uint32_t(r);
+}
 __device__ __forceinline__ v8f zero8() { return v8f{0, 0, 0, 0, 0, 0, 0, 0}; }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + __expf(-x)); }
@@ -105,19 +110,45 @@ __global__ __launch_bounds__(1024) void q4_hc_write_kernel(uint16_t *__restrict_
                                                            const uint16_t *__restrict__ peer, int rank, const float *__restrict__ inj,
                                                            const uint16_t *__restrict__ gain, uint16_t *__restrict__ xn, const char *peer_hbase,
                                                            long slot_bytes, const unsigned *peer_flag, unsigned *my_flag, unsigned *seq,
-                                                           unsigned *ctr, int nslot) {
+                                                           unsigned *ctr, int nslot, const uint16_t *__restrict__ cy, const float *__restrict__ cw,
+                                                           int cslots, char *mir_hbase, unsigned *push_ctr) {
     const int t = int(blockIdx.x), s = threadIdx.x >> 8, d = (threadIdx.x & 255) * 8;
     float rv[8], ov[8], pv[8];
     const size_t ri = size_t(t) * W + s * D + d;
     unpack8(*reinterpret_cast<const uint4 *>(r + ri), rv);
-    unpack8(*reinterpret_cast<const uint4 *>(own + size_t(t) * D + d), ov);
     const float ij = inj[size_t(t) * HC + s];
     unsigned rnd = 0;
+    if (cy) {
+        // fused MoE combine: own = bf16(sum_k wgt[k] * y[k]) (the arithmetic of q4_combine_kernel), mirrored into this rank's exchange slot;
+        // the last block to finish the mirror publishes the round flag
+        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int k = 0; k < cslots; ++k) {
+            const float wk = cw[size_t(t) * cslots + k];
+            if (wk == 0.f) continue;
+            float yv[8];
+            unpack8(*reinterpret_cast<const uint4 *>(cy + (size_t(t) * cslots + k) * D + d), yv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = fmaf(wk, yv[i], acc[i]);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ov[i] = bf2f(f2bf(acc[i]));
+        rnd = *seq;
+        const int slot0 = int(rnd % unsigned(nslot));
+        if (s == 0) st_sys16(reinterpret_cast<uint16_t *>(mir_hbase + size_t(slot0) * slot_bytes) + size_t(t) * D + d, pack8(ov));
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0 && atomicAdd(push_ctr, 1u) == gridDim.x - 1) {
+            *push_ctr = 0;
+            __threadfence();
+            __hip_atomic_store(my_flag + slot0 * 16, rnd + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    } else
+        unpack8(*reinterpret_cast<const uint4 *>(own + size_t(t) * D + d), ov);
     if (peer_hbase) {
         rnd = *seq;
         const int slot = int(rnd % unsigned(nslot));
         if (threadIdx.x == 0) {
-            if (blockIdx.x == 0) {
+            if (blockIdx.x == 0 && !cy) {
                 // the producer kernel (previous launch in the stream) wrote the host slot with uncached stores: complete at its end;
                 // a system-scope fence here would write back the whole dirty L2 (10+ us)
                 __threadfence();
@@ -186,6 +217,88 @@ __global__ __launch_bounds__(128) void q4_hc_down_kernel(const uint16_t *__restr
         }
     }
 }
+// ---- fp8 hyper-connection weights (QWEN4_HC_FP8): down / up as e4m3 with 128x128 block scales (made at load from the bf16 weights), bf16
+// activations quantised in registers per token x 128 columns (amax / 448, the q_act_quant arithmetic). Decode only (T <= 64).
+typedef int v2i __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ v8f wmma8(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1, v8f c) {
+    const v2i a = {int(a0), int(a1)}, b = {int(b0), int(b1)};
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+// lane (c, h) of a 128-column chunk: its 64 contiguous bf16 columns -> 16 fp8 dwords, scale from the 128-column amax (partner lane ^ 16)
+__device__ __forceinline__ float quant_chunk(const uint16_t *p, uint32_t *qd) {
+    u4v xv[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) xv[i] = *reinterpret_cast<const u4v *>(p + 8 * i);
+    float am = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            am = fmaxf(am, fabsf(__uint_as_float(xv[i][q] << 16)));
+            am = fmaxf(am, fabsf(__uint_as_float(xv[i][q] & 0xffff0000u)));
+        }
+    am = fmaxf(am, __shfl_xor(am, 16, 32));
+    const float sc = am > 0.f ? am / 448.0f : 1.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float f[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            f[2 * q] = fminf(448.f, fmaxf(-448.f, __uint_as_float(xv[i][q] << 16) / sc));
+            f[2 * q + 1] = fminf(448.f, fmaxf(-448.f, __uint_as_float(xv[i][q] & 0xffff0000u) / sc));
+        }
+        qd[2 * i] = pack_fp8x4(f[0], f[1], f[2], f[3]);
+        qd[2 * i + 1] = pack_fp8x4(f[4], f[5], f[6], f[7]);
+    }
+    return sc;
+}
+// as q4_hc_down_kernel<1>: tiles 0..15 = down rows from fp8, tile 16 = the 4 inject rows (bf16, as before)
+__global__ __launch_bounds__(128) void q4_hc_down8_kernel(const uint16_t *__restrict__ xn, const uint8_t *__restrict__ down8, const float *__restrict__ dsc,
+                                                          const uint16_t *__restrict__ inject, int T, float *__restrict__ part) {
+    __shared__ float red[4][32][8];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+    const int tile = int(blockIdx.x), ks = int(blockIdx.y), t0 = int(blockIdx.z) * 16;
+    const int kbase = ks * 1024 + wave * 256;
+    const int tok = min(t0 + c, T - 1);
+    v8f acc = zero8();
+    if (tile < 16) {
+        const uint8_t *wr = down8 + size_t(tile * 16 + c) * W + 64 * h;
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc) {
+            const int ch = kbase / 128 + cc;
+            u4v a[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) a[j] = *reinterpret_cast<const u4v *>(wr + size_t(ch) * 128 + 16 * j);
+            uint32_t qd[16];
+            const float sc = quant_chunk(xn + size_t(tok) * W + ch * 128 + 64 * h, qd);
+            v8f tmp = zero8();
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                tmp = wmma8(a[j][0], a[j][1], qd[4 * j], qd[4 * j + 1], tmp);
+                tmp = wmma8(a[j][2], a[j][3], qd[4 * j + 2], qd[4 * j + 3], tmp);
+            }
+            const float k = dsc[(tile / 8) * (W / 128) + ch] * sc;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = fmaf(tmp[i], k, acc[i]);
+        }
+    } else {
+        const uint16_t *wr = inject + size_t(min(c, HC - 1)) * W + kbase + 8 * h;
+        const uint16_t *xr = xn + size_t(tok) * W + kbase + 8 * h;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) acc = wmma_bf(*reinterpret_cast<const u4v *>(wr + 16 * i), *reinterpret_cast<const u4v *>(xr + 16 * i), acc);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) red[wave][lane][i] = acc[i];
+    __syncthreads();
+    if (wave == 0 && t0 + c < T) {
+        float v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = (red[0][lane][i] + red[1][lane][i]) + (red[2][lane][i] + red[3][lane][i]);
+        float4 *o = reinterpret_cast<float4 *>(part + (size_t(ks) * T + t0 + c) * 272 + tile * 16 + 8 * h);
+        o[0] = make_float4(v[0], v[1], v[2], v[3]);
+        o[1] = make_float4(v[4], v[5], v[6], v[7]);
+    }
+}
 // lo = bf16(silu(pre / 4)), inj = 2 sigmoid(pre_inject / 4). grid T, block 256
 __global__ __launch_bounds__(256) void q4_hc_act_kernel(const float *__restrict__ part, int T, uint16_t *__restrict__ lo,
                                                         float *__restrict__ inj) {
@@ -201,11 +314,6 @@ __global__ __launch_bounds__(256) void q4_hc_act_kernel(const float *__restrict_
 // gate = sigmoid(lo . up^T), mixed = bf16(mean_s gate * xn). grid (2048 / 64, token tile groups), block 8 waves = 4 groups of 16
 // features x 2 K halves (128 each); the 4 streams of a feature group are 4 WMMA row tiles whose fragments stay in registers
 // over the MTT token tiles of the block.
-__device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float d) {
-    int r = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
-    r = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, r, true);
-    return uint32_t(r);
-}
 // FA (T <= 4, MTT 1): the split-K partials of [lo | inject] are reduced here (silu / sigmoid) instead of by q4_hc_act_kernel: lo goes to LDS
 // (no global round trip, one launch less), block column 0 writes inj.
 // QO: the block covers 128 output features (16 waves, grid.x = 16) = one activation-quantisation block, and also emits the fp8 activations
@@ -306,6 +414,111 @@ __global__ __launch_bounds__(QO ? 512 : 256) void q4_hc_mix_kernel(const uint16_
         }
     }
 }
+// fp8 `up` weights (q4_hc_mix_kernel with QO; MTT 1): K = 256 = 2 chunks, one per K-half wave
+template <bool FA>
+__global__ __launch_bounds__(512) void q4_hc_mix8_kernel(const uint16_t *__restrict__ xn, const uint8_t *__restrict__ up8, const float *__restrict__ usc,
+                                                        const uint16_t *__restrict__ lo, int T, uint16_t *__restrict__ mixed,
+                                                        const float *__restrict__ part, float *__restrict__ inj, uint8_t *__restrict__ x8,
+                                                        float *__restrict__ xs) {
+    constexpr int NDG = 8, MTT = 1;
+    constexpr bool QO = true;
+    __shared__ float red[NDG][HC][32][8];
+    __shared__ __align__(16) uint16_t lo_s[FA ? 16 : 1][FA ? LR + 8 : 1];
+    __shared__ float mxs[QO ? 8 : 1][QO ? 16 : 1];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+    const int dg = wave & (NDG - 1), kh = wave / NDG;
+    const int d0 = int(blockIdx.x) * (NDG * 16) + dg * 16;
+    u4v a[HC][4];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        const uint8_t *ur = up8 + size_t(s * D + d0 + c) * LR + kh * 128 + 64 * h;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) a[s][j] = *reinterpret_cast<const u4v *>(ur + 16 * j);
+    }
+    if constexpr (FA) {
+        if (threadIdx.x < LR)
+            for (int i = 0; i < T; ++i) {
+                float v = 0.f, b = 0.f;
+                for (int ks = 0; ks < Q4_HC_SPLITK; ++ks) {
+                    v += part[(size_t(ks) * T + i) * 272 + threadIdx.x];
+                    if (inj && blockIdx.x == 0 && threadIdx.x < HC) b += part[(size_t(ks) * T + i) * 272 + LR + threadIdx.x];
+                }
+                lo_s[i][threadIdx.x] = f2bf(silu_f(v * 0.25f));
+                if (inj && blockIdx.x == 0 && threadIdx.x < HC) inj[size_t(i) * HC + threadIdx.x] = 2.0f * sigm(b * 0.25f);
+            }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int q = 0; q < MTT; ++q) {
+        const int t0 = (int(blockIdx.y) * MTT + q) * 16;
+        if (t0 >= T) break;
+        const int tok = min(t0 + c, T - 1);
+        const uint16_t *lr = FA ? &lo_s[min(c, T - 1)][kh * 128 + 64 * h] : lo + size_t(tok) * LR + kh * 128 + 64 * h;
+        v8f acc[HC];
+        uint32_t qd[16];
+        const float scq = quant_chunk(lr, qd);
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            v8f tmp = zero8();
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                tmp = wmma8(a[s][j][0], a[s][j][1], qd[4 * j], qd[4 * j + 1], tmp);
+                tmp = wmma8(a[s][j][2], a[s][j][3], qd[4 * j + 2], qd[4 * j + 3], tmp);
+            }
+            const float k = usc[((s * D + d0) / 128) * 2 + kh] * scq;
+            acc[s] = zero8();
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[s][i] = tmp[i] * k;
+        }
+        __syncthreads();
+        if (kh == 1) {
+#pragma unroll
+            for (int s = 0; s < HC; ++s)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) red[dg][s][lane][i] = acc[s][i];
+        }
+        __syncthreads();
+        float mix[8];
+        if (kh == 0) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) mix[i] = 0.f;
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                float xv[8];
+                unpack8(*reinterpret_cast<const uint4 *>(xn + size_t(tok) * W + s * D + d0 + 8 * h), xv);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) mix[i] += sigm(acc[s][i] + red[dg][s][lane][i]) * xv[i];
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) mix[i] = bf2f(f2bf(mix[i] * 0.25f));
+            if (t0 + c < T) *reinterpret_cast<uint4 *>(mixed + size_t(tok) * D + d0 + 8 * h) = pack8(mix);
+        }
+        if constexpr (QO) {
+            float am = 0.f;
+            if (kh == 0) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(mix[i]));
+            }
+            am = fmaxf(am, __shfl_xor(am, 16, 32));
+            if (kh == 0 && h == 0) mxs[dg][c] = am;
+            __syncthreads();
+            if (kh == 0) {
+                float m = 0.f;
+#pragma unroll
+                for (int g = 0; g < 8; ++g) m = fmaxf(m, mxs[g][c]);
+                const float sc = m > 0.f ? m / 448.0f : 1.0f;
+                float o[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[i] = fminf(448.f, fmaxf(-448.f, mix[i] / sc));
+                if (t0 + c < T) {
+                    *reinterpret_cast<uint2 *>(x8 + size_t(tok) * D + d0 + 8 * h) = make_uint2(pack_fp8x4(o[0], o[1], o[2], o[3]), pack_fp8x4(o[4], o[5], o[6], o[7]));
+                    if (dg == 0 && h == 0) xs[size_t(tok) * 16 + blockIdx.x] = sc;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
 inline size_t al(size_t b) { return (b + 255) & ~size_t(255); }
 }  // namespace
 
@@ -324,13 +537,28 @@ void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint
     uint16_t *lo = reinterpret_cast<uint16_t *>(ws + al(size_t(Q4_HC_SPLITK) * T * 272 * 4));
     const int tt = (T + 15) / 16;
     const bool has_inj = hc.inject != nullptr;
-    if (T <= 64) {
-        q4_hc_down_kernel<1><<<dim3(has_inj ? 17u : 16u, Q4_HC_SPLITK, unsigned(tt)), 128, 0, st>>>(xn, hc.down, hc.inject, T, part);
-    } else {
-        q4_hc_down_kernel<4><<<dim3(has_inj ? 17u : 16u, Q4_HC_SPLITK, unsigned((tt + 3) / 4)), 128, 0, st>>>(xn, hc.down, hc.inject, T, part);
-    }
     static const bool fuse = std::getenv("QWEN4_HC_FUSE") != nullptr;  // item 3: act fused into the mix kernel (T <= 4)
     const bool fa = fuse && T <= 4;
+    static const bool hc8_ = std::getenv("QWEN4_HC_FP8") != nullptr;
+    const bool use8 = hc8_ && hc.down8 && hc.up8 && x8 && T <= 64;
+    if (!use8) {
+        if (T <= 64) {
+            q4_hc_down_kernel<1><<<dim3(has_inj ? 17u : 16u, Q4_HC_SPLITK, unsigned(tt)), 128, 0, st>>>(xn, hc.down, hc.inject, T, part);
+        } else {
+            q4_hc_down_kernel<4><<<dim3(has_inj ? 17u : 16u, Q4_HC_SPLITK, unsigned((tt + 3) / 4)), 128, 0, st>>>(xn, hc.down, hc.inject, T, part);
+        }
+    }
+    static const bool hc8 = std::getenv("QWEN4_HC_FP8") != nullptr;  // fp8 down / up weights (decode, T <= 64, needs x8 / xs and hc.down8 / hc.up8)
+    if (hc8 && hc.down8 && hc.up8 && x8 && T <= 64) {
+        q4_hc_down8_kernel<<<dim3(has_inj ? 17u : 16u, Q4_HC_SPLITK, unsigned(tt)), 128, 0, st>>>(xn, hc.down8, hc.down_s, hc.inject, T, part);
+        if (fa) q4_hc_mix8_kernel<true><<<dim3(D / 128, 1u), 512, 0, st>>>(xn, hc.up8, hc.up_s, lo, T, mixed, part, has_inj ? inj : nullptr, x8, xs);
+        else {
+            q4_hc_act_kernel<<<unsigned(T), 256, 0, st>>>(part, T, lo, has_inj ? inj : nullptr);
+            q4_hc_mix8_kernel<false><<<dim3(D / 128, unsigned(tt)), 512, 0, st>>>(xn, hc.up8, hc.up_s, lo, T, mixed, nullptr, nullptr, x8, xs);
+        }
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
     if (x8 && T <= 64) {  // 128-feature blocks + fused activation quantisation (bf16 mixed rows are still written)
         if (fa) q4_hc_mix_kernel<1, true, true><<<dim3(D / 128, 1u), 512, 0, st>>>(xn, hc.up, lo, T, mixed, part, has_inj ? inj : nullptr, x8, xs);
         else {
@@ -355,14 +583,16 @@ void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint
 }
 void q4_hc_write(uint16_t *r, const uint16_t *own, const uint16_t *peer, int rank, const float *inj, const uint16_t *gain_next, int T,
                  uint16_t *xn, hipStream_t st) {
-    q4_hc_write_kernel<<<unsigned(T), 1024, 0, st>>>(r, own, peer, rank, inj, gain_next, xn, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0);
+    q4_hc_write_kernel<<<unsigned(T), 1024, 0, st>>>(r, own, peer, rank, inj, gain_next, xn, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr);
     HIP_CHECK(hipGetLastError());
 }
 void q4_hc_write_ar(uint16_t *r, const uint16_t *own, const void *peer_hbase, long slot_bytes, const unsigned *peer_flag, unsigned *my_flag,
                     unsigned *seq, unsigned *ctr, int nslot, int rank, const float *inj, const uint16_t *gain_next, int T, uint16_t *xn,
-                    hipStream_t st) {
+                    hipStream_t st, const Q4MoeRaw *raw, const Q4ArMirror *mirror, unsigned *push_ctr) {
+    if (raw && (!mirror || !push_ctr || T > 32)) throw std::runtime_error("q4_hc_write_ar: raw needs the mirror and the push counter, T <= 32");
     q4_hc_write_kernel<<<unsigned(T), 1024, 0, st>>>(r, own, nullptr, rank, inj, gain_next, xn, static_cast<const char *>(peer_hbase), slot_bytes,
-                                                     peer_flag, my_flag, seq, ctr, nslot);
+                                                     peer_flag, my_flag, seq, ctr, nslot, raw ? raw->y : nullptr, raw ? raw->wgt : nullptr,
+                                                     raw ? raw->slots : 0, mirror ? mirror->hbase : nullptr, push_ctr);
     HIP_CHECK(hipGetLastError());
 }
 }  // namespace behemoth

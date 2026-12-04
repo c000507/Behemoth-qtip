@@ -98,6 +98,14 @@ void q4_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, con
 // out[t] = sum_k wgt[t * slots + k] * y[t * slots + k]   (fixed k order, fp32 sums, one bf16 rounding)
 void q4_moe_combine(const uint16_t *y, const float *wgt, int slots, int T, uint16_t *out, hipStream_t st, const Q4ArMirror *mirror = nullptr);
 
+// Un-combined MoE outputs (per pair rows y [T * slots][2048] bf16 and weights wgt [T * slots]): q4_moe_forward(..., raw) skips the combine
+// launch and fills this; q4_hc_write_ar(..., raw) then does combine + mirror + exchange + residual write in one kernel (T <= 32).
+struct Q4MoeRaw {
+    const uint16_t *y = nullptr;
+    const float *wgt = nullptr;
+    int slots = 0;
+};
+
 // Whole layer (single GPU's share of a TP rank; out is the partial to be all-reduced).
 struct Q4MoeWeights {
     const uint16_t *router = nullptr;  // [router_rows][2048] bf16 (rows 0..E_global-1 router, row E_global shared gate, zero pad)
@@ -111,7 +119,7 @@ struct Q4MoeWeights {
 size_t q4_moe_workspace_bytes(int T, int E_local, int Il, bool with_shared);
 // path: 0 auto (small kernels up to Q4_MOE_BIG_MIN tokens, big above), 1 small, 2 big
 void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st,
-                    const Q4ArMirror *mirror = nullptr, const uint8_t *x8 = nullptr, const float *xs = nullptr);  // x8 / xs: x already quantised (q4_hc_read)
+                    const Q4ArMirror *mirror = nullptr, const uint8_t *x8 = nullptr, const float *xs = nullptr, Q4MoeRaw *raw = nullptr);  // x8 / xs: x already quantised (q4_hc_read)
 
 // ---------------------------------------------------------------------------------------- hyper-connection (HC)
 // 4 streams x 2048 = 8192-wide bf16 residual r[T][8192] (stream s = columns s*2048 ..). One HC module (attn / mlp of a layer,
@@ -125,6 +133,9 @@ void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *works
 // q4_hc_write, with the gain of the HC that reads next) and consumed by q4_hc_read: no norm recomputation in the GEMMs.
 struct Q4Hc {
     const uint16_t *gain = nullptr, *down = nullptr, *up = nullptr, *inject = nullptr;
+    // optional fp8 copies of down [256][8192] / up [8192][256] with 128x128 block scales (QWEN4_HC_FP8, decode with x8 / xs only)
+    const uint8_t *down8 = nullptr, *up8 = nullptr;
+    const float *down_s = nullptr, *up_s = nullptr;
 };
 constexpr int Q4_HC_SPLITK = 8;
 size_t q4_hc_workspace_bytes(int T);  // partials + lo
@@ -145,7 +156,7 @@ void q4_hc_write(uint16_t *r, const uint16_t *own, const uint16_t *peer, int ran
 // own / peer order as q4_hc_write; the last block advances seq.
 void q4_hc_write_ar(uint16_t *r, const uint16_t *own, const void *peer_hbase, long slot_bytes, const unsigned *peer_flag, unsigned *my_flag,
                     unsigned *seq, unsigned *ctr, int nslot, int rank, const float *inj, const uint16_t *gain_next, int T, uint16_t *xn,
-                    hipStream_t st);
+                    hipStream_t st, const Q4MoeRaw *raw = nullptr, const Q4ArMirror *mirror = nullptr, unsigned *push_ctr = nullptr);
 
 // ------------------------------------------------------------------------------------------- decode bf16 GEMM
 // y[row][j] = sum_k w[j][k] x[row][k], rows 1..64 (weights streamed once: bf16 WMMA, tokens as N, 8 K-split waves per 16 features).

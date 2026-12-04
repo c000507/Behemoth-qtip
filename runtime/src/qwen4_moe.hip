@@ -880,7 +880,7 @@ MoeWs ws_layout(int T, int El, int Il, int m, bool shared) {
 size_t q4_moe_workspace_bytes(int T, int E_local, int Il, bool with_shared) { return ws_layout(T, E_local, Il, 272, with_shared).total; }
 
 void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st,
-                    const Q4ArMirror *mirror, const uint8_t *x8_in, const float *xs_in) {
+                    const Q4ArMirror *mirror, const uint8_t *x8_in, const float *xs_in, Q4MoeRaw *raw) {
     static const int big_min = std::getenv("Q4_MOE_BIG_MIN") ? std::atoi(std::getenv("Q4_MOE_BIG_MIN")) : 1024;
     const int El = w.routed.E, Il = w.routed.Il, slots = w.with_shared ? 9 : 8, P = T * slots;
     const MoeWs L = ws_layout(T, El, Il, w.router_rows, w.with_shared);
@@ -919,6 +919,12 @@ void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *works
             q_act_quant(h, Il, P, Il, h8, hs, st);  // 64-row tiles: the per-block redundant quantisation costs more than the launch
             q4_down_small(w.routed, w.shared, h8, hs, pl, mt, y, st);
         }
+    }
+    if (raw) {  // the consumer (q4_hc_write_ar) combines
+        raw->y = y;
+        raw->wgt = wgt;
+        raw->slots = slots;
+        return;
     }
     q4_moe_combine(y, wgt, slots, T, out, st, mirror);
 }

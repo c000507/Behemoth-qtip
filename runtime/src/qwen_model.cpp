@@ -254,6 +254,8 @@ struct QwenStage {
         DeviceBuffer<float> ksc, vsc;
         // ---- Qwen4 (cfg.q4): hyper-connections (attn / mlp), router (+ shared gate row), packed FP8 experts (TP shard), indexer
         DeviceBuffer<uint16_t> hca_g, hca_d, hca_u, hca_i, hcm_g, hcm_d, hcm_u, hcm_i;
+        DeviceBuffer<uint8_t> hca_d8, hca_u8, hcm_d8, hcm_u8;  // QWEN4_HC_FP8: fp8 copies (128x128 block scales below)
+        DeviceBuffer<float> hca_ds, hca_us, hcm_ds, hcm_us;
         DeviceBuffer<uint16_t> q4_router;                       // [272][2048]: router rows, shared_expert_gate row, zero pad
         DeviceBuffer<uint8_t> q4_ex;                            // one blob: w13 | s13 | w2 | s2 (ExpertPack layout)
         DeviceBuffer<uint8_t> q4_sh_w;                          // shared expert fp8: wgu [2Il][2048] | wd [2048][Il]
@@ -634,6 +636,8 @@ struct QwenStage {
     bool ple_on = false;
     void q4_ple_reset(int slot);
     DeviceBuffer<uint16_t> q4_fg, q4_fd, q4_fu;                 // final mixer weights
+    DeviceBuffer<uint8_t> q4_fd8, q4_fu8;                       // fp8 copies (QWEN4_HC_FP8)
+    DeviceBuffer<float> q4_fds, q4_fus;
     // multi-sequence prefill: rows [row0, row0 + n) belong to (slot, positions pos0..). Empty: one
     // segment (slot, pos0) of all rows. Linears / all-reduce run over all rows at once.
     struct Seg {

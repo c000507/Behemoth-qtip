@@ -70,6 +70,13 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         } else
             L.w.upload(all);
     };
+    const bool hc_fp8 = std::getenv("QWEN4_HC_FP8") != nullptr;  // fp8 copies of the hyper-connection down / up weights (decode T <= 64)
+    auto hc_quant = [&](const DeviceBuffer<uint16_t> &w, DeviceBuffer<uint8_t> &w8, DeviceBuffer<float> &ws, int m, int n) {
+        w8.resize(size_t(m) * size_t(n));
+        ws.resize(size_t(m / 128) * size_t(n / 128));
+        q_quant_weight_bf16(w.data(), m, n, w8.data(), ws.data(), stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+    };
     const int Il = cfg.inter;  // local expert intermediate (512 / tp)
     const int V = cfg.value_dim();
     layers.resize(size_t(cfg.layers));
@@ -84,6 +91,12 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         up16(w.hcm_d, p + "mlp_hyper_connection.input_mix_weight_down.weight");
         up16(w.hcm_u, p + "mlp_hyper_connection.input_mix_weight_up.weight");
         up16(w.hcm_i, p + "mlp_hyper_connection.block_inject_weight.weight");
+        if (hc_fp8) {
+            hc_quant(w.hca_d, w.hca_d8, w.hca_ds, 256, 4 * H);
+            hc_quant(w.hca_u, w.hca_u8, w.hca_us, 4 * H, 256);
+            hc_quant(w.hcm_d, w.hcm_d8, w.hcm_ds, 256, 4 * H);
+            hc_quant(w.hcm_u, w.hcm_u8, w.hcm_us, 4 * H, 256);
+        }
         if (w.full) {
             bf16_linear(w.f_qkv, {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}, H, "qsa_qkv");
             bf16_linear(w.lo, {p + "self_attn.o_proj.weight"}, cfg.nq * cfg.hd, "qsa_o");
@@ -159,6 +172,14 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
     up16(q4_fd, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight");
     up16(q4_fu, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight");
     q4_hc_final = Q4Hc{q4_fg.data(), q4_fd.data(), q4_fu.data(), nullptr};
+    if (hc_fp8) {
+        hc_quant(q4_fd, q4_fd8, q4_fds, 256, 4 * H);
+        hc_quant(q4_fu, q4_fu8, q4_fus, 4 * H, 256);
+        q4_hc_final.down8 = q4_fd8.data();
+        q4_hc_final.down_s = q4_fds.data();
+        q4_hc_final.up8 = q4_fu8.data();
+        q4_hc_final.up_s = q4_fus.data();
+    }
     has_mtp = want_mtp && ex.count("mtp.fc_embedding.weight");
     if (has_mtp) {
         load_block(mtpw, "mtp.layers.0.", 0, true, true);
@@ -592,9 +613,10 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
     const Q4ArMirror mir{ar_host, ar_slot_bytes, ar_ctr.data(), AR_SLOTS};
     static const bool ar_fused = std::getenv("QWEN4_AR_FUSED") != nullptr;  // item 2: exchange inside q4_hc_write_ar (default off until validated)
     const Q4ArMirror *pmir = tp_size > 1 && ar_fused ? &mir : nullptr;
-    auto gemv_bf = [&](const Linear &Lw, const uint16_t *x, int ldx, uint16_t *y, int ldy) {
-        if (B <= 64 && Lw.fp8) q4_gemm_fp8(Lw.w8.data(), Lw.ws.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream, pmir);
-        else if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream, nullptr, 0, nullptr, 0, pmir);
+    auto gemv_bf = [&](const Linear &Lw, const uint16_t *x, int ldx, uint16_t *y, int ldy, const Q4ArMirror *mm) {
+        if (B <= 64 && Lw.fp8 && hq && x == q4_mixed.data()) q4_gemm_fp8q(Lw.w8.data(), Lw.ws.data(), Lw.m, Lw.n, q4_x8.data(), q4_xs.data(), H, B, y, ldy, true, stream, mm);
+        else if (B <= 64 && Lw.fp8) q4_gemm_fp8(Lw.w8.data(), Lw.ws.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream, mm);
+        else if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream, nullptr, 0, nullptr, 0, mm);
         else throw std::runtime_error("qwen4 decode: B > 64");
     };
     q_embed_gather(embed.data(), meta, state.data(), B, H, stream);
@@ -614,13 +636,13 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
             q4_hc_norm(q4_r.data(), w.hca_g.data(), B, q4_xn.data(), stream);
         }
         Q4Hc hca{w.hca_g.data(), w.hca_d.data(), w.hca_u.data(), w.hca_i.data()};
+        if (w.hca_d8.size()) hca.down8 = w.hca_d8.data(), hca.down_s = w.hca_ds.data(), hca.up8 = w.hca_u8.data(), hca.up_s = w.hca_us.data();
         q4_hc_read(hca, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream, hx8, hxs);
         float *zr = z2.data();
         if (w.full) {
             const int Wf = c.nq * 2 * c.hd + 2 * c.nkv * c.hd;
             gemv(w.f_qkv, q4_mixed.data(), H, z.data(), Wf);
-            gemv(w.idx_lin, q4_mixed.data(), H, q4_zidx.data(), 640);
-            q_f32_to_bf16(q4_zidx.data(), q4_qkb.data(), long(B) * 640, stream);
+            gemv_bf(w.idx_lin, q4_mixed.data(), H, q4_qkb.data(), 640, nullptr);  // bf16 straight out (same rounding as the f32 -> bf16 launch it replaces)
             q4s_index_append(q4_qkb.data(), 640, meta + bmax, meta + 2 * bmax, B, w.idx_qln.data(), w.idx_kln.data(), c.eps, c.theta, ptab_d.data(),
                              maxpages, w.kidx.data(), w.idx_ring.data(), q4_qidx.data(), stream);
             q_rope_b(z.data(), Wf, bq.data(), bG.data(), kvc(w), meta, bmax, B, ptab_d.data(), maxpages, c.nq, c.nkv, c.hd, c.rot_dim, c.theta,
@@ -636,7 +658,7 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
             qv.g_head = c.hd;
             q4s_attn(qv, kvc(w), meta + bmax, meta + 2 * bmax, B, q4_sel.data(), ptab_d.data(), maxpages, c.nq, c.nkv, 1.0f / 16.0f, q4_attn_scr.data(),
                      q4_attn_scr_bytes, battn.data(), stream);
-            gemv_bf(w.lo, battn.data(), A, q4_own.data(), w.lo.m);
+            gemv_bf(w.lo, battn.data(), A, q4_own.data(), w.lo.m, pmir);
         } else {
             const int Wq = c.conv_dim(), nv = c.lin_nv, Wz = Wq + V + 2 * nv;
             if (B <= 64 && w.f_qkvz.fp8) {
@@ -655,13 +677,24 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
             else
                 q_delta_bt(z.data(), w.conv_w.data(), w.dn_norm.data(), w.a_dt.data(), w.ring.data(), w.dstate.data(), o_in.data(), dconv.data(), meta, bmax,
                            B / TT, TT, Wq, V, c.lin_nk, nv, c.conv_k, c.eps, stream);
-            gemv_bf(w.l_out, o_in.data(), V, q4_own.data(), w.l_out.m);
+            gemv_bf(w.l_out, o_in.data(), V, q4_own.data(), w.l_out.m, pmir);
         }
         q4_ar_write(q4_r.data(), q4_inj.data(), w.hcm_g.data(), B, pmir != nullptr);
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
+        if (w.hcm_d8.size()) hcm.down8 = w.hcm_d8.data(), hcm.down_s = w.hcm_ds.data(), hcm.up8 = w.hcm_u8.data(), hcm.up_s = w.hcm_us.data();
         q4_hc_read(hcm, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream, hx8, hxs);
-        q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream, pmir, hx8, hxs);
-        q4_ar_write(q4_r.data(), q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain, B, pmir != nullptr);
+        static const bool comb_fuse = std::getenv("QWEN4_COMB_FUSE") != nullptr;  // MoE combine inside the exchange kernel (needs AR_FUSED, B <= 32)
+        const uint16_t *gnext = L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain;
+        if (comb_fuse && pmir && B <= 32) {
+            Q4MoeRaw raw;
+            q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream, pmir, hx8, hxs, &raw);
+            q4_hc_write_ar(q4_r.data(), q4_own.data(), tp_peer->ar_host, ar_slot_bytes, tp_peer->ar_flags, ar_flags, ar_ctr.data(), ar_ctr.data() + 2, AR_SLOTS,
+                           tp_rank, q4_inj.data(), gnext, B, q4_xn.data(), stream, &raw, pmir, ar_ctr.data() + 1);
+            ++ar_hseq;
+        } else {
+            q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream, pmir, hx8, hxs);
+            q4_ar_write(q4_r.data(), q4_inj.data(), gnext, B, pmir != nullptr);
+        }
     }
     if (has_mtp) q_rows_scatter(q4_r.data(), 4 * H, meta + 6 * bmax, hslot.data(), B, stream);  // h rows for the MTP head
     q4_hc_read(q4_hc_final, q4_xn.data(), B, q4_hc_ws.data(), state.data(), nullptr, stream);
