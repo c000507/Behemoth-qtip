@@ -339,7 +339,45 @@ static void bench_gemm() {
         DeviceBuffer<uint16_t> x, yb{size_t(64) * sh.m};
         x.upload(xh);
         DeviceBuffer<float> y{size_t(64) * sh.m};
+        std::vector<DeviceBuffer<uint8_t>> w8(size_t(nc) + 0);
+        DeviceBuffer<uint8_t> x8b{size_t(64) * 2048};
+        DeviceBuffer<float> xsb{size_t(64) * 16};
+        xsb.upload(std::vector<float>(size_t(64) * 16, 0.01f));
+        DeviceBuffer<float> sc8{size_t(sh.m / 128) * 16};
+        sc8.upload(std::vector<float>(size_t(sh.m / 128) * 16, 0.01f));
+        for (auto &b : w8) {
+            b.resize(size_t(sh.m) * 2048);
+            HIP_CHECK(hipMemset(b.data(), 0x30, b.bytes()));
+        }
         for (int B : {1, 4, 8, 16, 32, 64}) {
+            {   // fp8 weights (half the bytes), bf16 out
+                hipEvent_t a, b2;
+                HIP_CHECK(hipEventCreate(&a));
+                HIP_CHECK(hipEventCreate(&b2));
+                const int iters = sh.m > 50000 ? 10 : 40;
+                for (int it = 0; it < iters + 4; ++it) {
+                    if (it == 4) HIP_CHECK(hipDeviceSynchronize());
+                    if (it == 4) HIP_CHECK(hipEventRecord(a, nullptr));
+                    q4_gemm_fp8(w8[size_t(it % nc)].data(), sc8.data(), sh.m, 2048, x.data(), 2048, B, yb.data(), sh.m, true, nullptr);
+                }
+                HIP_CHECK(hipEventRecord(b2, nullptr));
+                HIP_CHECK(hipEventSynchronize(b2));
+                float ms;
+                HIP_CHECK(hipEventElapsedTime(&ms, a, b2));
+                const double us = ms / iters * 1e3;
+                HIP_CHECK(hipMemset(x8b.data(), 0x30, x8b.bytes()));
+                for (int it = 0; it < iters + 4; ++it) {
+                    if (it == 4) HIP_CHECK(hipDeviceSynchronize());
+                    if (it == 4) HIP_CHECK(hipEventRecord(a, nullptr));
+                    q4_gemm_fp8q(w8[size_t(it % nc)].data(), sc8.data(), sh.m, 2048, x8b.data(), xsb.data(), 2048, B, yb.data(), sh.m, true, nullptr);
+                }
+                HIP_CHECK(hipEventRecord(b2, nullptr));
+                HIP_CHECK(hipEventSynchronize(b2));
+                float ms2;
+                HIP_CHECK(hipEventElapsedTime(&ms2, a, b2));
+                const double us2 = ms2 / iters * 1e3;
+                std::printf("%-8s m %6d B %2d: fp8 weights + fused act quant, bf16 out %7.1f us (%3.0f GB/s of %.1f MB) | pre-quantised x %7.1f us (%3.0f GB/s)\n", sh.name, sh.m, B, us, double(bytes) / 2 / (us * 1e-6) / 1e9, double(bytes) / 2e6, us2, double(bytes) / 2 / (us2 * 1e-6) / 1e9);
+            }
             double t[3] = {0, 0, 0};
             hipEvent_t a, b2;
             HIP_CHECK(hipEventCreate(&a));

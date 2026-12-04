@@ -908,6 +908,85 @@ static void test_ar(int T, std::mt19937 &rng) {
     HIP_CHECK(hipSetDevice(0));
 }
 
+// ------------------------------------------------------------------------- fp8-weight decode GEMM (bf16 activations quantised in registers)
+static void test_gemm8(int m, int n, int rows, bool bf, std::mt19937 &rng) {
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint8_t> w;
+    std::vector<float> ws;
+    gen_matrix(w, ws, size_t(m), size_t(n), 0.03f, 4242u + uint32_t(m));
+    const int ldx = n + 8;
+    std::vector<uint16_t> x(size_t(rows) * ldx);
+    for (auto &v : x) v = f2bf(nd(rng) * (1.f + float(rng() % 5)));
+    DeviceBuffer<uint8_t> dw;
+    DeviceBuffer<float> dws;
+    DeviceBuffer<uint16_t> dx;
+    dw.upload(w);
+    dws.upload(ws);
+    dx.upload(x);
+    const int ldy = m + 16;
+    DeviceBuffer<float> yf{size_t(rows) * ldy};
+    DeviceBuffer<uint16_t> yb{size_t(rows) * ldy};
+    q4_gemm_fp8(dw.data(), dws.data(), m, n, dx.data(), ldx, rows, bf ? static_cast<void *>(yb.data()) : static_cast<void *>(yf.data()), ldy, bf, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    {   // pre-quantised activations (q_act_quant): bit-identical to the fused-quant kernel
+        DeviceBuffer<uint8_t> x8{size_t(rows) * n};
+        DeviceBuffer<float> xs{size_t(rows) * (n / 128)};
+        DeviceBuffer<float> yf2{size_t(rows) * ldy};
+        DeviceBuffer<uint16_t> yb2{size_t(rows) * ldy};
+        q_act_quant(dx.data(), ldx, rows, n, x8.data(), xs.data(), nullptr);
+        q4_gemm_fp8q(dw.data(), dws.data(), m, n, x8.data(), xs.data(), n, rows, bf ? static_cast<void *>(yb2.data()) : static_cast<void *>(yf2.data()), ldy, bf, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        bool same = true;
+        if (bf) {
+            auto u = yb.download(), v = yb2.download();
+            for (int r = 0; r < rows; ++r) same = same && std::memcmp(&u[size_t(r) * ldy], &v[size_t(r) * ldy], size_t(m) * 2) == 0;
+        } else {
+            auto u = yf.download(), v = yf2.download();
+            for (int r = 0; r < rows; ++r) same = same && std::memcmp(&u[size_t(r) * ldy], &v[size_t(r) * ldy], size_t(m) * 4) == 0;
+        }
+        CHECK(same, "gemm8 m %d n %d rows %d: pre-quantised variant differs from the fused-quant kernel", m, n, rows);
+    }
+    std::vector<float> a;
+    std::vector<uint16_t> b;
+    if (bf) b = yb.download();
+    else a = yf.download();
+    std::vector<Err> er(size_t(rows) + 0), eq(size_t(rows) + 0);
+    parfor(rows, [&](long r) {
+        std::vector<uint8_t> q(size_t(n) + 0);
+        std::vector<float> sc(size_t(n / 128) + 0);
+        for (int ch = 0; ch < n / 128; ++ch) {
+            float am = 0;
+            for (int k = 0; k < 128; ++k) am = std::max(am, std::fabs(bf2f(x[size_t(r) * ldx + ch * 128 + k])));
+            sc[size_t(ch)] = am > 0 ? am / 448.f : 1.f;
+            for (int k = 0; k < 128; ++k) q[size_t(ch * 128 + k)] = e4m3_enc(std::min(448.f, std::max(-448.f, bf2f(x[size_t(r) * ldx + ch * 128 + k]) / sc[size_t(ch)])));
+        }
+        for (int j = 0; j < m; ++j) {
+            double acc = 0, ex = 0;
+            for (int ch = 0; ch < n / 128; ++ch) {
+                double sd = 0, se = 0;
+                for (int k = 0; k < 128; ++k) {
+                    const double wv = g_e4[w[size_t(j) * n + ch * 128 + k]];
+                    sd += double(g_e4[q[size_t(ch * 128 + k)]]) * wv;
+                    se += double(bf2f(x[size_t(r) * ldx + ch * 128 + k])) * wv;
+                }
+                const double sw = ws[size_t(j / 128) * (n / 128) + ch];
+                acc += sd * sw * sc[size_t(ch)];
+                ex += se * sw;
+            }
+            const double got = bf ? bf2f(b[size_t(r) * ldy + j]) : a[size_t(r) * ldy + j];
+            er[size_t(r)].add(got, bf ? rbf(acc) : acc);
+            eq[size_t(r)].add(acc, ex);  // semantic error of the activation quantisation itself
+        }
+    });
+    Err e, q;
+    for (size_t i = 0; i < er.size(); ++i) {
+        e.maxabs = std::max(e.maxabs, er[i].maxabs), e.maxref = std::max(e.maxref, er[i].maxref);
+        q.num += eq[i].num, q.den += eq[i].den;
+    }
+    CHECK(e.rel_max() < (bf ? 4.1e-3 : 2e-4), "gemm8 m %d n %d rows %d %s: err %.3g", m, n, rows, bf ? "bf16" : "f32", e.rel_max());
+    std::printf("gemm8 m %d n %d rows %d out %s: max err / max|ref| %.2e (act-quant semantic rms %.3f)\n", m, n, rows, bf ? "bf16" : "f32", e.rel_max(), q.rel_rms());
+}
+
 int main(int argc, char **argv) {
     init_tab();
     std::mt19937 rng(1234);
@@ -934,6 +1013,14 @@ int main(int argc, char **argv) {
         test_ar(1, rng);
         test_ar(5, rng);
         test_ar(64, rng);
+    }
+    if (want("gemm8")) {
+        for (int rows : {1, 3, 16, 17, 40, 64}) {
+            test_gemm8(640, 2048, rows, false, rng);
+            test_gemm8(2048, 2048, rows, true, rng);
+            test_gemm8(4608, 2048, rows, false, rng);
+        }
+        test_gemm8(2048, 4096, 5, false, rng);
     }
     if (want("hc")) {
         test_hc(1, false, rng);

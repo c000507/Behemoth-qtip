@@ -42,7 +42,17 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         return v;
     };
     auto up16 = [&](DeviceBuffer<uint16_t> &d, const std::string &name) { d.upload(get16(name)); };
-    auto bf16_linear = [&](Linear &L, std::initializer_list<std::string> names, int n) {  // rows concatenated
+    auto quant_fp8 = [&](uint8_t *w8, float *ws, const std::vector<uint16_t> &w, int m, int n) {
+        DeviceBuffer<uint16_t> tmp;
+        tmp.upload(w);
+        q_quant_weight_bf16(tmp.data(), m, n, w8, ws, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+    };
+    // QWEN4_FP8_LIN=cls,cls|all: non-expert linears of these classes are quantised to fp8 (128x128 block scales) at load from the bf16 weights
+    // (dn_qkvz dn_out qsa_qkv qsa_o idx ple_key ple_val lm); decode uses q4_gemm_fp8, prefill the existing W8A8 path
+    const std::string fp8_cls = std::getenv("QWEN4_FP8_LIN") ? std::string(",") + std::getenv("QWEN4_FP8_LIN") + "," : std::string();
+    auto fp8_on = [&](const char *cls) { return !fp8_cls.empty() && (fp8_cls.find(",all,") != std::string::npos || fp8_cls.find(std::string(",") + cls + ",") != std::string::npos); };
+    auto bf16_linear = [&](Linear &L, std::initializer_list<std::string> names, int n, const char *cls = "") {  // rows concatenated
         std::vector<uint16_t> all;
         for (const auto &nm : names) {
             auto v = get16(nm);
@@ -52,13 +62,13 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         L.bf16 = true;
         L.n = n;
         L.m = int(all.size() / size_t(n));
-        L.w.upload(all);
-    };
-    auto quant_fp8 = [&](uint8_t *w8, float *ws, const std::vector<uint16_t> &w, int m, int n) {
-        DeviceBuffer<uint16_t> tmp;
-        tmp.upload(w);
-        q_quant_weight_bf16(tmp.data(), m, n, w8, ws, stream);
-        HIP_CHECK(hipStreamSynchronize(stream));
+        if (fp8_on(cls) && L.m % 128 == 0 && n % 128 == 0) {
+            L.fp8 = true;
+            L.w8.resize(size_t(L.m) * size_t(n));
+            L.ws.resize(size_t(L.m / 128) * size_t(n / 128));
+            quant_fp8(L.w8.data(), L.ws.data(), all, L.m, n);
+        } else
+            L.w.upload(all);
     };
     const int Il = cfg.inter;  // local expert intermediate (512 / tp)
     const int V = cfg.value_dim();
@@ -75,16 +85,16 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         up16(w.hcm_u, p + "mlp_hyper_connection.input_mix_weight_up.weight");
         up16(w.hcm_i, p + "mlp_hyper_connection.block_inject_weight.weight");
         if (w.full) {
-            bf16_linear(w.f_qkv, {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}, H);
-            bf16_linear(w.lo, {p + "self_attn.o_proj.weight"}, cfg.nq * cfg.hd);
+            bf16_linear(w.f_qkv, {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}, H, "qsa_qkv");
+            bf16_linear(w.lo, {p + "self_attn.o_proj.weight"}, cfg.nq * cfg.hd, "qsa_o");
             up16(w.q_norm, p + "self_attn.q_norm.weight");
             up16(w.k_norm, p + "self_attn.k_norm.weight");
-            bf16_linear(w.idx_lin, {p + "self_attn.indexer.index_qk_proj.weight"}, H);
+            bf16_linear(w.idx_lin, {p + "self_attn.indexer.index_qk_proj.weight"}, H, "idx");
             up16(w.idx_qln, p + "self_attn.indexer.q_layernorm.weight");
             up16(w.idx_kln, p + "self_attn.indexer.k_layernorm.weight");
         } else {
-            bf16_linear(w.f_qkvz, {p + "linear_attn.in_proj_qkv.weight", p + "linear_attn.in_proj_z.weight"}, H);
-            bf16_linear(w.l_out, {p + "linear_attn.out_proj.weight"}, V);
+            bf16_linear(w.f_qkvz, {p + "linear_attn.in_proj_qkv.weight", p + "linear_attn.in_proj_z.weight"}, H, "dn_qkvz");
+            bf16_linear(w.l_out, {p + "linear_attn.out_proj.weight"}, V, "dn_out");
             {
                 std::vector<uint16_t> ba = get16(p + "linear_attn.in_proj_b.weight");
                 auto a = get16(p + "linear_attn.in_proj_a.weight");
@@ -136,6 +146,15 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
     // global tensors
     embed.upload(get16("model.language_model.embed_tokens.weight"));
     lm_head_w.upload(get16("lm_head.weight"));  // vocab shard
+    if (fp8_on("lm") && cfg.vocab % 128 == 0) {  // decode lm_head in fp8 (the bf16 copy stays for the other users)
+        lm8.bf16 = lm8.fp8 = true;
+        lm8.m = cfg.vocab;
+        lm8.n = H;
+        lm8.w8.resize(size_t(cfg.vocab) * size_t(H));
+        lm8.ws.resize(size_t(cfg.vocab / 128) * size_t(H / 128));
+        q_quant_weight_bf16(lm_head_w.data(), cfg.vocab, H, lm8.w8.data(), lm8.ws.data(), stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+    }
     up16(q4_fg, "model.language_model.hyper_connection_mixer.hc_norm.weight");
     up16(q4_fd, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight");
     up16(q4_fu, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight");
@@ -155,8 +174,8 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
     ple_on = cfg.ple_layer >= 0 && !std::getenv("QWEN4_NO_PLE");
     if (ple_on) {
         const std::string pp = "model.language_model.layers." + std::to_string(cfg.ple_layer) + ".ple.";
-        bf16_linear(ple_key, {pp + "key_proj.weight"}, H);
-        bf16_linear(ple_val, {pp + "value_proj.weight"}, H);
+        bf16_linear(ple_key, {pp + "key_proj.weight"}, H, "ple_key");
+        bf16_linear(ple_val, {pp + "value_proj.weight"}, H, "ple_val");
         up16(ple_nk, pp + "norm_key.weight");
         up16(ple_nq, pp + "norm_query.weight");
         up16(ple_nc, pp + "norm_conv.weight");
@@ -201,6 +220,22 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         q4_attn_scr_bytes = q4s_attn_scratch_bytes(R, cfg.nq);
         q4_sel_scr.resize(q4_sel_scr_bytes / 4 + 1);
         q4_attn_scr.resize(q4_attn_scr_bytes / 4 + 1);
+    }
+    {   // scratch of the W8A8 paths (run_linear) for fp8-quantised non-expert linears (QWEN4_FP8_LIN)
+        size_t nmax = 0, pmax = 0;
+        auto visit = [&](const Linear *g) {
+            if (!g->fp8) return;
+            nmax = std::max<size_t>(nmax, size_t(g->n));
+            pmax = std::max(pmax, q_w8a8_small_scratch(g->m, g->n, 64));
+        };
+        for (auto &lw : layers)
+            for (const Linear *g : {&lw.f_qkv, &lw.lo, &lw.idx_lin, &lw.f_qkvz, &lw.l_out}) visit(g);
+        for (const Linear *g : {&mtpw.f_qkv, &mtpw.lo, &mtpw.idx_lin, &mtpw.f_qkvz, &mtpw.l_out, &ple_key, &ple_val, &lm8}) visit(g);
+        if (nmax) {
+            xq8.resize(size_t(std::max(R, 64)) * nmax);
+            xqs.resize(size_t(std::max(R, 64)) * (nmax / 128));
+            gpart.resize(std::max<size_t>(pmax, 1));
+        }
     }
     k.resize(size_t(R) * cfg.nkv * cfg.hd);
     v.resize(size_t(R) * cfg.nkv * cfg.hd);
@@ -543,7 +578,8 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
     }
     // decode GEMMs: weights read once (q4_gemm_bf16, kernel agent), f32 or direct bf16 output; > 64 rows fall back to the GEMV
     auto gemv = [&](const Linear &Lw, const uint16_t *x, int ldx, float *y, int ldy) {
-        if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, false, stream);
+        if (B <= 64 && Lw.fp8) q4_gemm_fp8(Lw.w8.data(), Lw.ws.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, false, stream);
+        else if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, false, stream);
         else q_bf16_gemv_any(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, stream);
     };
     // TP2: the producers of a rank's partial mirror it into the exchange host slot, q4_hc_write_ar publishes / waits / reads the peer's
@@ -551,7 +587,8 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
     static const bool ar_fused = std::getenv("QWEN4_AR_FUSED") != nullptr;  // item 2: exchange inside q4_hc_write_ar (default off until validated)
     const Q4ArMirror *pmir = tp_size > 1 && ar_fused ? &mir : nullptr;
     auto gemv_bf = [&](const Linear &Lw, const uint16_t *x, int ldx, uint16_t *y, int ldy) {
-        if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream, nullptr, 0, nullptr, 0, pmir);
+        if (B <= 64 && Lw.fp8) q4_gemm_fp8(Lw.w8.data(), Lw.ws.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream, pmir);
+        else if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, true, stream, nullptr, 0, nullptr, 0, pmir);
         else throw std::runtime_error("qwen4 decode: B > 64");
     };
     q_embed_gather(embed.data(), meta, state.data(), B, H, stream);
@@ -596,7 +633,10 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
             gemv_bf(w.lo, battn.data(), A, q4_own.data(), w.lo.m);
         } else {
             const int Wq = c.conv_dim(), nv = c.lin_nv, Wz = Wq + V + 2 * nv;
-            if (B <= 64)
+            if (B <= 64 && w.f_qkvz.fp8) {
+                q4_gemm_fp8(w.f_qkvz.w8.data(), w.f_qkvz.ws.data(), w.f_qkvz.m, w.f_qkvz.n, q4_mixed.data(), H, B, z.data(), Wz, false, stream);
+                q4_gemm_bf16(w.w_ba.data(), 2 * nv, H, q4_mixed.data(), H, B, z.data() + Wq + V, Wz, false, stream);
+            } else if (B <= 64)
                 q4_gemm_bf16(w.f_qkvz.w.data(), w.f_qkvz.m, w.f_qkvz.n, q4_mixed.data(), H, B, z.data(), Wz, false, stream, w.w_ba.data(), 2 * nv, z.data() + Wq + V, Wz);
             else {
                 gemv(w.f_qkvz, q4_mixed.data(), H, z.data(), Wz);
@@ -618,7 +658,8 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
     }
     if (has_mtp) q_rows_scatter(q4_r.data(), 4 * H, meta + 6 * bmax, hslot.data(), B, stream);  // h rows for the MTP head
     q4_hc_read(q4_hc_final, q4_xn.data(), B, q4_hc_ws.data(), state.data(), nullptr, stream);
-    if (B <= 64 && c.vocab % 16 == 0) q4_gemm_bf16(lm_head_w.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, false, stream);
+    if (B <= 64 && lm8.fp8) q4_gemm_fp8(lm8.w8.data(), lm8.ws.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, false, stream);
+    else if (B <= 64 && c.vocab % 16 == 0) q4_gemm_bf16(lm_head_w.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, false, stream);
     else q_bf16_gemv_any(lm_head_w.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, stream);
     topk_rows(B);
 }

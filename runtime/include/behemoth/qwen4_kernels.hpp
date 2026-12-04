@@ -152,4 +152,13 @@ void q4_hc_write_ar(uint16_t *r, const uint16_t *own, const void *peer_hbase, lo
 void q4_gemm_bf16(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
                   const uint16_t *w2 = nullptr, int m2 = 0, void *y2 = nullptr, int ldy2 = 0, const Q4ArMirror *mirror = nullptr);
 
+// fp8 weights w8 [m][n] e4m3 with 128x128 block scales ws [m/128][n/128] (as q_quant_weight_bf16 makes them from bf16 at load) x bf16
+// activations quantised in registers per token x 128 columns (the arithmetic of q_act_quant); weights read once, rows 1..64. m % 128, n % 128.
+void q4_gemm_fp8(const uint8_t *w8, const float *ws, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
+                 const Q4ArMirror *mirror = nullptr);
+
+// same with activations already quantised (q_act_quant layout: x8 [rows][ldx] e4m3, xs [rows][n/128] f32): no per-block quantisation work
+void q4_gemm_fp8q(const uint8_t *w8, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int ldx, int rows, void *y, int ldy, bool out_bf16,
+                  hipStream_t st, const Q4ArMirror *mirror = nullptr);
+
 }  // namespace behemoth
