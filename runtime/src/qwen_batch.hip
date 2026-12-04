@@ -1408,6 +1408,8 @@ void q_ar_pull_add(uint16_t *state, const float *own, const void *peer_hbase, lo
 namespace behemoth {
 namespace {
 __device__ __forceinline__ float silu_d(float x) { return x / (1.0f + __expf(-x)); }
+// DeltaNet output gate: silu (Qwen3.5 / 3.8) or sigmoid (Qwen4 output_gate_type)
+__device__ __forceinline__ float gate_d(float z, int sig) { return sig ? 1.0f / (1.0f + __expf(-z)) : silu_d(z); }
 __device__ __forceinline__ float softplus_d(float x) { return x > 20.0f ? x : __logf(1.0f + __expf(x)); }
 __global__ void dconv_kernel(const float *qkvz, long W, const uint16_t *conv_w, const float *ring, int T, int pos0,
                              int conv_dim, int K, float *conv) {
@@ -1912,7 +1914,7 @@ __global__ __launch_bounds__(256) void dchB_kernel(float *__restrict__ conv, con
 }
 // grid (T, nv), block 128: out = bf16(o * rsqrt(mean(o^2)+eps) * w * silu(z))
 __global__ __launch_bounds__(128) void dnorm_kernel(const float *conv, const float *qkvz, long W, const uint16_t *dn_norm,
-                                                    uint16_t *out, int conv_dim, int value_dim, int nk, float eps) {
+                                                    uint16_t *out, int conv_dim, int value_dim, int nk, float eps, int sig) {
     const int t = blockIdx.x, hv = blockIdx.y, d = threadIdx.x;
     const float o = conv[long(t) * conv_dim + 2 * nk * 128 + hv * 128 + d];
     float ss = o * o;
@@ -1922,10 +1924,12 @@ __global__ __launch_bounds__(128) void dnorm_kernel(const float *conv, const flo
     __syncthreads();
     ss = red[0] + red[1] + red[2] + red[3];
     const float z = qkvz[long(t) * W + conv_dim + hv * 128 + d];
-    out[long(t) * value_dim + hv * 128 + d] = f2bf(o * rsqrtf(ss / 128.f + eps) * bf2f(dn_norm[d]) * silu_d(z));
+    out[long(t) * value_dim + hv * 128 + d] = f2bf(o * rsqrtf(ss / 128.f + eps) * bf2f(dn_norm[d]) * gate_d(z, sig));
 }
 }  // namespace
 
+static int g_delta_sig = 0;  // DeltaNet output gate: 0 silu (default, 27B), 1 sigmoid (Qwen4)
+void q_delta_gate_sigmoid(bool on) { g_delta_sig = on ? 1 : 0; }
 static int g_dseq_nq = std::getenv("QWEN_DSEQ_NQ") ? std::atoi(std::getenv("QWEN_DSEQ_NQ")) : 99;  // 99: chunked WY scan (default); 2 / 12 / 4 / 8: sequential scan with NQ threads per column; 1: the original shuffle kernel
 void q_dseq_nq(int nq) { g_dseq_nq = nq; }
 namespace {
@@ -1994,7 +1998,7 @@ void q_delta_chunk2(float *qkvz, const uint16_t *conv_w, const uint16_t *dn_norm
     (bf ? dseq_kernel<true> : dseq_kernel<false>)<<<dim3(unsigned(nv), 4), 64, 0, st>>>(conv, qkvz, W, S, T, conv_dim, value_dim, nk, nv);
     HIP_CHECK(hipGetLastError());
     dnorm_kernel<<<dim3(unsigned(T), unsigned(nv)), 128, 0, st>>>(conv, qkvz, W, dn_norm, out, conv_dim, value_dim, nk,
-                                                                  eps);
+                                                                  eps, g_delta_sig);
     HIP_CHECK(hipGetLastError());
 }
 }  // namespace behemoth
@@ -2212,7 +2216,7 @@ __global__ __launch_bounds__(256) void delta_b_kernel(const float *__restrict__ 
                                                       const float *__restrict__ a_dt, float *__restrict__ ring,
                                                       float *__restrict__ S, uint16_t *__restrict__ out,
                                                       const int *__restrict__ meta, int bmax, int conv_dim,
-                                                      int value_dim, int nk, int nv, int K, float eps) {
+                                                      int value_dim, int nk, int nv, int K, float eps, int sig) {
     const int hv = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     const int pos = meta[2 * bmax + b], sidx = meta[3 * bmax + b];
     const int kh = hv / (nv / nk), key_dim = nk * 128;
@@ -2298,7 +2302,7 @@ __global__ __launch_bounds__(256) void delta_b_kernel(const float *__restrict__ 
     const float os = bsum256(half ? 0.f : o * o, red);
     if (!half) {
         const float zz = row[conv_dim + hv * 128 + col];
-        out[long(b) * value_dim + hv * 128 + col] = f2bf(o * rsqrtf(os / 128.f + eps) * bf2f(dn_norm[col]) * silu_d(zz));
+        out[long(b) * value_dim + hv * 128 + col] = f2bf(o * rsqrtf(os / 128.f + eps) * bf2f(dn_norm[col]) * gate_d(zz, sig));
     }
 }
 
@@ -2348,7 +2352,7 @@ __global__ __launch_bounds__(256) void delta_rec_t_kernel(const float *__restric
                                                           const float *__restrict__ a_dt, float *__restrict__ S,
                                                           uint16_t *__restrict__ out, const int *__restrict__ meta,
                                                           int bmax, int T, const int *__restrict__ grp, int conv_dim,
-                                                          int value_dim, int nk, int nv, float eps) {
+                                                          int value_dim, int nk, int nv, float eps, int sig) {
     const int hv = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
     int b0 = g * T;
     if (grp) {
@@ -2429,7 +2433,7 @@ __global__ __launch_bounds__(256) void delta_rec_t_kernel(const float *__restric
         const float os = bsum256(half ? 0.f : o * o, red);
         if (!half) {
             const float zz = row[conv_dim + hv * 128 + col];
-            out[long(b) * value_dim + hv * 128 + col] = f2bf(o * rsqrtf(os / 128.f + eps) * bf2f(dn_norm[col]) * silu_d(zz));
+            out[long(b) * value_dim + hv * 128 + col] = f2bf(o * rsqrtf(os / 128.f + eps) * bf2f(dn_norm[col]) * gate_d(zz, sig));
         }
         __syncthreads();
     }
@@ -2592,7 +2596,7 @@ void q_delta_b(const float *qkvz, const uint16_t *conv_w, const uint16_t *dn_nor
     const long W = long(conv_dim) + value_dim + 2 * nv;
     static const bool bf = std::getenv("QWEN_DSTATE_BF16") != nullptr;
     (bf ? delta_b_kernel<true> : delta_b_kernel<false>)<<<dim3(unsigned(nv), unsigned(B)), 256, 0, st>>>(qkvz, W, conv_w, dn_norm, a_dt, ring, S, out, meta, bmax,
-                                                                   conv_dim, value_dim, nk, nv, K, eps);
+                                                                   conv_dim, value_dim, nk, nv, K, eps, g_delta_sig);
     HIP_CHECK(hipGetLastError());
 }
 void q_delta_bt(const float *qkvz, const uint16_t *conv_w, const uint16_t *dn_norm, const float *a_dt, float *ring, float *S,
@@ -2604,7 +2608,7 @@ void q_delta_bt(const float *qkvz, const uint16_t *conv_w, const uint16_t *dn_no
                                                                                                meta, bmax, T, grp, conv_dim, K);
     HIP_CHECK(hipGetLastError());
     delta_rec_t_kernel<<<dim3(unsigned(nv), unsigned(nseq)), 256, 0, st>>>(qkvz, W, cv, dn_norm, a_dt, S, out, meta, bmax, T,
-                                                                          grp, conv_dim, value_dim, nk, nv, eps);
+                                                                          grp, conv_dim, value_dim, nk, nv, eps, g_delta_sig);
     HIP_CHECK(hipGetLastError());
 }
 void q_rows_scatter(const uint16_t *src, int n, const int *idx, uint16_t *dst, int rows, hipStream_t st) {

@@ -117,6 +117,9 @@ void q_ar_add_local(uint16_t *state, const float *own, const void *peer_dev, boo
 
 // Whole-chunk Gated DeltaNet v2 (kd == vd == 128), same math / contract as q_delta_chunk; modifies
 // the qkvz b|a columns in place (beta / decay). conv scratch f32 [T][conv_dim].
+// DeltaNet output gate activation of the whole-chunk (q_delta_chunk2) and batched decode / verify (q_delta_b, q_delta_bt)
+// kernels: silu (default; Qwen3.5 / 3.8) or sigmoid (Qwen4). Process-wide; set before launching / capturing.
+void q_delta_gate_sigmoid(bool on);
 void q_dseq_nq(int nq);  // threads per state column of the prefill DeltaNet scan (2 | 4 | 8); default env QWEN_DSEQ_NQ
 void q_delta_chunk2(float *qkvz, const uint16_t *conv_w, const uint16_t *dn_norm, const float *a_dt, float *ring,
                     float *S, uint16_t *out, float *conv, int T, int pos0, int conv_dim, int value_dim, int nk, int nv,
