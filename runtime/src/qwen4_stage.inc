@@ -228,6 +228,8 @@ void QwenStage::q4_ple_reset(int slot) {
 
 // Sum of the two ranks' bf16 partials: own -> host slot, peer's slot -> peer (device-flag protocol, graph capturable)
 void QwenStage::q4_ar(const uint16_t *own, uint16_t *peer, int rows) {
+    static const bool no_ar = std::getenv("QWEN4_ABL_NOAR") != nullptr;  // timing ablation only (wrong output)
+    if (no_ar) { ++ar_hseq; return; }
     const long n = long(rows) * cfg.hidden;
     q_ar_push_b16(own, n, ar_host, ar_slot_bytes, ar_flags, ar_ctr.data(), ar_ctr.data() + 1, AR_SLOTS, stream);
     q_ar_pull_copy(peer, tp_peer->ar_host, ar_slot_bytes, n, tp_peer->ar_flags, ar_ctr.data(), ar_ctr.data() + 2, AR_SLOTS, stream);
@@ -275,6 +277,8 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
         if (tp_size > 1) q4_ar(q4_own.data(), q4_peer.data(), rows);
         q4_hc_write(q4_r.data(), q4_own.data(), tp_size > 1 ? q4_peer.data() : nullptr, tp_rank, inj, gain_next, rows, q4_xn.data(), stream);
     };
+    if (const int sp = q4_split_parts(rows)) forward_layers_q4_split(tokens_h, rows, sv, sp);
+    else
     for (int L = l_begin; L < l_end; ++L) {
         LayerW &w = layers[size_t(L)];
         if (ple_on && L == c.ple_layer) q4_ple_apply(tokens_h, rows, sv);
