@@ -526,6 +526,21 @@ static void test_hc(int T, bool final_mixer, std::mt19937 &rng) {
     q4_hc_norm(dr.data(), dg.data(), T, dxn.data(), nullptr);
     q4_hc_read(hc, dxn.data(), T, ws.data(), dmixed.data(), dinj.data(), nullptr);
     HIP_CHECK(hipDeviceSynchronize());
+    if (T <= 64) {  // fused activation quantisation of the mixed rows (128-feature blocks): same bytes as q_act_quant of the bf16 mixed rows
+        DeviceBuffer<uint16_t> m2{size_t(T) * 2048};
+        DeviceBuffer<uint8_t> x8{size_t(T) * 2048}, x8r{size_t(T) * 2048};
+        DeviceBuffer<float> xs{size_t(T) * 16}, xsr{size_t(T) * 16}, inj2{size_t(T) * 4};
+        q4_hc_read(hc, dxn.data(), T, ws.data(), m2.data(), inj2.data(), nullptr, x8.data(), xs.data());
+        q_act_quant(m2.data(), 2048, T, 2048, x8r.data(), xsr.data(), nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto A = m2.download(), B0 = dmixed.download();
+        auto P = x8.download(), Q = x8r.download();
+        auto S1 = xs.download(), S2 = xsr.download();
+        auto I1 = inj2.download(), I0 = dinj.download();
+        CHECK(std::memcmp(A.data(), B0.data(), A.size() * 2) == 0, "hc T %d: mixed rows differ between the plain and the quantising mix kernel", T);
+        CHECK(std::memcmp(P.data(), Q.data(), P.size()) == 0 && std::memcmp(S1.data(), S2.data(), S1.size() * 4) == 0, "hc T %d: fused fp8 activations differ from q_act_quant", T);
+        CHECK(final_mixer || std::memcmp(I1.data(), I0.data(), I1.size() * 4) == 0, "hc T %d: inj differs", T);
+    }
     auto xnh = dxn.download();
     auto mixed = dmixed.download();
     auto inj = dinj.download();

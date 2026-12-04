@@ -237,6 +237,8 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
             gpart.resize(std::max<size_t>(pmax, 1));
         }
     }
+    q4_x8.resize(size_t(std::max(R, 64)) * H);
+    q4_xs.resize(size_t(std::max(R, 64)) * 16);
     k.resize(size_t(R) * cfg.nkv * cfg.hd);
     v.resize(size_t(R) * cfg.nkv * cfg.hd);
     gate.resize(size_t(R) * A);
@@ -576,9 +578,13 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         q4_mtp_build(B, meta2_d.data(), q4_hg.data(), true);
         q4_mtp_layer_decode(B, true);
     }
+    static const bool hq = std::getenv("QWEN4_HC_QUANT") != nullptr;  // fp8 activations produced by the HC mix kernel (feeds fp8 GEMMs + the MoE)
+    uint8_t *hx8 = hq ? q4_x8.data() : nullptr;
+    float *hxs = hq ? q4_xs.data() : nullptr;
     // decode GEMMs: weights read once (q4_gemm_bf16, kernel agent), f32 or direct bf16 output; > 64 rows fall back to the GEMV
     auto gemv = [&](const Linear &Lw, const uint16_t *x, int ldx, float *y, int ldy) {
-        if (B <= 64 && Lw.fp8) q4_gemm_fp8(Lw.w8.data(), Lw.ws.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, false, stream);
+        if (B <= 64 && Lw.fp8 && hq && x == q4_mixed.data()) q4_gemm_fp8q(Lw.w8.data(), Lw.ws.data(), Lw.m, Lw.n, q4_x8.data(), q4_xs.data(), H, B, y, ldy, false, stream);
+        else if (B <= 64 && Lw.fp8) q4_gemm_fp8(Lw.w8.data(), Lw.ws.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, false, stream);
         else if (B <= 64) q4_gemm_bf16(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, false, stream);
         else q_bf16_gemv_any(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, stream);
     };
@@ -608,7 +614,7 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
             q4_hc_norm(q4_r.data(), w.hca_g.data(), B, q4_xn.data(), stream);
         }
         Q4Hc hca{w.hca_g.data(), w.hca_d.data(), w.hca_u.data(), w.hca_i.data()};
-        q4_hc_read(hca, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
+        q4_hc_read(hca, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream, hx8, hxs);
         float *zr = z2.data();
         if (w.full) {
             const int Wf = c.nq * 2 * c.hd + 2 * c.nkv * c.hd;
@@ -634,7 +640,8 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         } else {
             const int Wq = c.conv_dim(), nv = c.lin_nv, Wz = Wq + V + 2 * nv;
             if (B <= 64 && w.f_qkvz.fp8) {
-                q4_gemm_fp8(w.f_qkvz.w8.data(), w.f_qkvz.ws.data(), w.f_qkvz.m, w.f_qkvz.n, q4_mixed.data(), H, B, z.data(), Wz, false, stream);
+                if (hq) q4_gemm_fp8q(w.f_qkvz.w8.data(), w.f_qkvz.ws.data(), w.f_qkvz.m, w.f_qkvz.n, q4_x8.data(), q4_xs.data(), H, B, z.data(), Wz, false, stream);
+                else q4_gemm_fp8(w.f_qkvz.w8.data(), w.f_qkvz.ws.data(), w.f_qkvz.m, w.f_qkvz.n, q4_mixed.data(), H, B, z.data(), Wz, false, stream);
                 q4_gemm_bf16(w.w_ba.data(), 2 * nv, H, q4_mixed.data(), H, B, z.data() + Wq + V, Wz, false, stream);
             } else if (B <= 64)
                 q4_gemm_bf16(w.f_qkvz.w.data(), w.f_qkvz.m, w.f_qkvz.n, q4_mixed.data(), H, B, z.data(), Wz, false, stream, w.w_ba.data(), 2 * nv, z.data() + Wq + V, Wz);
@@ -652,8 +659,8 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         }
         q4_ar_write(q4_r.data(), q4_inj.data(), w.hcm_g.data(), B, pmir != nullptr);
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
-        q4_hc_read(hcm, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
-        q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream, pmir);
+        q4_hc_read(hcm, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream, hx8, hxs);
+        q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream, pmir, hx8, hxs);
         q4_ar_write(q4_r.data(), q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain, B, pmir != nullptr);
     }
     if (has_mtp) q_rows_scatter(q4_r.data(), 4 * H, meta + 6 * bmax, hslot.data(), B, stream);  // h rows for the MTP head

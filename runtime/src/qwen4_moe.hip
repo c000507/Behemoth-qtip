@@ -838,15 +838,16 @@ MoeWs ws_layout(int T, int El, int Il, int m, bool shared) {
 size_t q4_moe_workspace_bytes(int T, int E_local, int Il, bool with_shared) { return ws_layout(T, E_local, Il, 272, with_shared).total; }
 
 void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st,
-                    const Q4ArMirror *mirror) {
+                    const Q4ArMirror *mirror, const uint8_t *x8_in, const float *xs_in) {
     static const int big_min = std::getenv("Q4_MOE_BIG_MIN") ? std::atoi(std::getenv("Q4_MOE_BIG_MIN")) : 1024;
     const int El = w.routed.E, Il = w.routed.Il, slots = w.with_shared ? 9 : 8, P = T * slots;
     const MoeWs L = ws_layout(T, El, Il, w.router_rows, w.with_shared);
     char *ws = static_cast<char *>(workspace);
     const bool big = path == 2 || (path == 0 && T >= big_min);
     const int mt = T <= 16 ? 1 : (T <= 32 ? 2 : 4), tm = big ? 128 : 16 * mt;
-    uint8_t *x8 = reinterpret_cast<uint8_t *>(ws + L.x8);
-    float *xs = reinterpret_cast<float *>(ws + L.xs), *logits = reinterpret_cast<float *>(ws + L.logits);
+    const uint8_t *x8 = x8_in ? x8_in : reinterpret_cast<uint8_t *>(ws + L.x8);
+    const float *xs = xs_in ? xs_in : reinterpret_cast<float *>(ws + L.xs);
+    float *logits = reinterpret_cast<float *>(ws + L.logits);
     int *idx = reinterpret_cast<int *>(ws + L.idx);
     float *wgt = reinterpret_cast<float *>(ws + L.wgt);
     Q4MoePlan pl;
@@ -856,7 +857,7 @@ void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *works
     float *hs = reinterpret_cast<float *>(ws + L.hs);
 
     static const bool fuse_router = std::getenv("QWEN4_MOE_FUSE") != nullptr;  // item 4: router GEMM + route + plan in one launch (T <= 16)
-    q_act_quant(x, H, T, H, x8, xs, st);
+    if (!x8_in) q_act_quant(x, H, T, H, reinterpret_cast<uint8_t *>(ws + L.x8), reinterpret_cast<float *>(ws + L.xs), st);
     const int ep_n = w.routed.E == w.E_global ? 0 : w.routed.E;
     if (fuse_router && T <= 16 && P <= 4096) {
         q4_router_fused(x, H, w.router, w.router_rows, logits, w.E_global, slots, w.ep_base, ep_n, idx, wgt, pl, st);

@@ -607,6 +607,8 @@ struct QwenStage {
     void q4_mtp_build(int rows, const int *tok_d, const uint16_t *h_src, bool graph);
     void q4_mtp_layer_decode(int B, bool kv_only);
     void q4_ar_write(uint16_t *r, const float *inj, const uint16_t *gain_next, int rows, bool fused = false);
+    DeviceBuffer<uint8_t> q4_x8;  // fp8 activations of the mixed rows (q4_hc_read QO), QWEN4_HC_QUANT
+    DeviceBuffer<float> q4_xs;
     void q4_spec_commit(int slot, int nacc);
     void decode_enqueue_q4(int B, int pass, int T);
     DeviceBuffer<uint16_t> q4_qkb, q4_qidx;                     // sparse attention scratch: indexer qk bf16 [R][640], queries [R][4][128]
