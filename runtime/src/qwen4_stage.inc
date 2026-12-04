@@ -334,6 +334,29 @@ void QwenStage::q4_ple_apply(const int *tokens_h, int rows, const std::vector<Se
     q4_hc_norm(q4_r.data(), layers[size_t(cfg.ple_layer)].hca_g.data(), rows, q4_xn.data(), stream);
 }
 
+// QWEN4_NANCHK=1: after every stage of a prefill layer sync and scan the stage output for NaN / Inf (prints the first bad stage)
+static bool q4_nanchk_on() {
+    static const bool on = std::getenv("QWEN4_NANCHK") != nullptr;
+    return on;
+}
+static void q4_chk(hipStream_t stream, int rank, int L, const char *what, const void *p, size_t n, bool f32) {
+    if (!q4_nanchk_on()) return;
+    HIP_CHECK(hipStreamSynchronize(stream));
+    size_t bad = 0, first = size_t(-1);
+    if (f32) {
+        std::vector<float> h(n);
+        HIP_CHECK(hipMemcpy(h.data(), p, n * 4, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < n; ++i)
+            if (!std::isfinite(h[i])) { if (!bad) first = i; ++bad; }
+    } else {
+        std::vector<uint16_t> h(n);
+        HIP_CHECK(hipMemcpy(h.data(), p, n * 2, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < n; ++i)
+            if ((h[i] & 0x7f80) == 0x7f80) { if (!bad) first = i; ++bad; }
+    }
+    if (bad) std::fprintf(stderr, "NANCHK rank %d layer %d %s: %zu non-finite of %zu (first at %zu)\n", rank, L, what, bad, n, first);
+}
+
 void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int pos0) {
     const QwenRuntimeConfig &c = cfg;
     const int H = c.hidden, A = c.nq * c.hd, V = c.value_dim();
@@ -342,6 +365,7 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
     HIP_CHECK(hipMemcpyAsync(tokens_d.data(), tokens_h, size_t(rows) * 4, hipMemcpyHostToDevice, stream));
     q_embed_gather(embed.data(), tokens_d.data(), state.data(), rows, H, stream);
     q4_hc_expand(state.data(), layers[size_t(l_begin)].hca_g.data(), rows, q4_r.data(), q4_xn.data(), stream);
+    q4_chk(stream, tp_rank, -1, "expand r", q4_r.data(), size_t(rows) * 4 * H, false);
     const char *dump = std::getenv("QWEN_DUMP_LAYERS");
     auto exch_write = [&](const float *inj, const uint16_t *gain_next) {
         if (tp_size > 1) q4_ar(q4_own.data(), q4_peer.data(), rows);
@@ -355,6 +379,7 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
         // ---- token mixer
         Q4Hc hca{w.hca_g.data(), w.hca_d.data(), w.hca_u.data(), w.hca_i.data()};
         q4_hc_read(hca, q4_xn.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
+        q4_chk(stream, tp_rank, L, "attn-hc mixed", q4_mixed.data(), size_t(rows) * H, false);
         if (w.full) {
             const int Wq = c.nq * 2 * c.hd, Wk = c.nkv * c.hd, Wf = Wq + 2 * Wk;
             run_linear(w.f_qkv, q4_mixed.data(), H, rows, z.data());
@@ -397,14 +422,19 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
                                z2.data(), sg.n, sg.pos0, Wq, V, c.lin_nk, nv, c.conv_k, c.eps, stream);
             run_linear(w.l_out, o_in.data(), V, rows, z.data());
         }
+        q4_chk(stream, tp_rank, L, w.full ? "qsa out-proj" : "delta out-proj", z.data(), size_t(rows) * H, true);
         q_f32_to_bf16(z.data(), q4_own.data(), long(rows) * H, stream);
         exch_write(q4_inj.data(), w.hcm_g.data());
+        q4_chk(stream, tp_rank, L, "peer after attn exchange", q4_peer.data(), size_t(rows) * H, false);
+        q4_chk(stream, tp_rank, L, "r after attn write", q4_r.data(), size_t(rows) * 4 * H, false);
         // ---- MoE (routed + shared); the rank's partial is exchanged and summed in the HC write
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
         q4_hc_read(hcm, q4_xn.data(), rows, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream);
         q4_moe_forward(w.q4_moe, q4_mixed.data(), rows, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream);
+        q4_chk(stream, tp_rank, L, "moe out", q4_own.data(), size_t(rows) * H, false);
         exch_write(q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain);
-        if (dump && tp_rank == 0 && sv.size() == 1 && pos0 == 0) {
+        q4_chk(stream, tp_rank, L, "r after mlp write", q4_r.data(), size_t(rows) * 4 * H, false);
+        if (dump && tp_rank == 0 && (std::getenv("QWEN_DUMP_PACKED") ? sv.size() > 1 : (sv.size() == 1 && pos0 == 0))) {
             HIP_CHECK(hipStreamSynchronize(stream));
             std::vector<uint16_t> h(size_t(rows) * 4 * H);
             HIP_CHECK(hipMemcpy(h.data(), q4_r.data(), h.size() * 2, hipMemcpyDeviceToHost));
