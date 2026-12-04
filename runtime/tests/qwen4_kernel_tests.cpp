@@ -737,6 +737,47 @@ static void test_delta_qwen4(int nk, int nv, bool sig, int T, std::mt19937 &rng)
                 sig ? "sigmoid" : "silu", T, eo.rel_max(), es.rel_max(), eb.rel_max(), esb.rel_max());
 }
 
+// ------------------------------------------------------------------------------------------------ decode bf16 GEMM
+static void test_gemm(int m, int m2, int n, int rows, bool bf, std::mt19937 &rng) {
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int ldx = n + 8;  // strided input rows
+    std::vector<uint16_t> w(size_t(m) * n), w2(size_t(std::max(m2, 16)) * n), x(size_t(rows) * ldx);
+    for (auto &v : w) v = f2bf(nd(rng) * 0.03f);
+    for (auto &v : w2) v = f2bf(nd(rng) * 0.03f);
+    for (auto &v : x) v = f2bf(nd(rng));
+    DeviceBuffer<uint16_t> dw, dw2, dx;
+    dw.upload(w);
+    dw2.upload(w2);
+    dx.upload(x);
+    const int ldy = m + 16, ldy2 = std::max(m2, 16) + 8;
+    DeviceBuffer<float> yf{size_t(rows) * ldy}, yf2{size_t(rows) * ldy2};
+    DeviceBuffer<uint16_t> yb{size_t(rows) * ldy}, yb2{size_t(rows) * ldy2};
+    if (bf) q4_gemm_bf16(dw.data(), m, n, dx.data(), ldx, rows, yb.data(), ldy, true, nullptr, m2 ? dw2.data() : nullptr, m2, yb2.data(), ldy2);
+    else q4_gemm_bf16(dw.data(), m, n, dx.data(), ldx, rows, yf.data(), ldy, false, nullptr, m2 ? dw2.data() : nullptr, m2, yf2.data(), ldy2);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> a, a2;
+    std::vector<uint16_t> b, b2;
+    if (bf) b = yb.download(), b2 = yb2.download();
+    else a = yf.download(), a2 = yf2.download();
+    Err e;
+    for (int seg = 0; seg < (m2 ? 2 : 1); ++seg) {
+        const int mm = seg ? m2 : m, lly = seg ? ldy2 : ldy;
+        const std::vector<uint16_t> &ww = seg ? w2 : w;
+        std::vector<Err> er(size_t(rows) + 0);
+        parfor(rows, [&](long r) {
+            for (int j = 0; j < mm; ++j) {
+                double acc = 0;
+                for (int k = 0; k < n; ++k) acc += double(bf2f(ww[size_t(j) * n + k])) * double(bf2f(x[size_t(r) * ldx + k]));
+                const double got = bf ? bf2f((seg ? b2 : b)[size_t(r) * lly + j]) : (seg ? a2 : a)[size_t(r) * lly + j];
+                er[size_t(r)].add(got, bf ? rbf(acc) : acc);
+            }
+        });
+        for (auto &q : er) e.maxabs = std::max(e.maxabs, q.maxabs), e.maxref = std::max(e.maxref, q.maxref);
+    }
+    CHECK(e.rel_max() < (bf ? 4.1e-3 : 1e-5), "gemm m %d+%d n %d rows %d %s: err %.3g", m, m2, n, rows, bf ? "bf16" : "f32", e.rel_max());
+    std::printf("gemm m %d + %d n %d rows %d out %s: max err / max|ref| %.2e\n", m, m2, n, rows, bf ? "bf16" : "f32", e.rel_max());
+}
+
 int main(int argc, char **argv) {
     init_tab();
     std::mt19937 rng(1234);
@@ -748,6 +789,16 @@ int main(int argc, char **argv) {
         test_delta_qwen4(16, 32, true, 200, rng);
         test_delta_qwen4(16, 32, false, 70, rng);  // silu path still the old behaviour
         test_delta_qwen4(8, 24, false, 70, rng);   // 27B TP shard shape
+    }
+    if (want("gemm")) {
+        for (int rows : {1, 3, 16, 17, 40, 64}) {
+            test_gemm(640, 0, 2048, rows, false, rng);
+            test_gemm(2048, 0, 2048, rows, true, rng);
+            test_gemm(6144, 64, 2048, rows, false, rng);
+        }
+        test_gemm(4608, 0, 2048, 8, true, rng);
+        test_gemm(2048, 0, 4096, 5, false, rng);
+        test_gemm(8192, 0, 2048, 33, false, rng);
     }
     if (want("hc")) {
         test_hc(1, false, rng);

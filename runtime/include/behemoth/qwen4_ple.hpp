@@ -17,6 +17,14 @@ void q4_ple_gate(const float *key, const float *val, const uint16_t *r, const ui
 // hslots[slots[b]] ([9][8192], row 8 = previous token) and tap t = gvn[b]; then the ring shifts and takes gvn[b].
 void q4_ple_decode(const uint16_t *conv_w, const uint16_t *gv, const uint16_t *gvn, uint16_t *hslots, const int *slots, int B, uint16_t *r,
                    hipStream_t st);
+// Speculative verify: `groups` groups of T consecutive rows of one slot (slots[g * T]); like q4_ple_decode but the ring is left alone and the new
+// gvn rows are stored in pend[slot][T][8192] (T <= 4); q4_ple_commit(slot, n) then makes the first n rows part of the ring.
+void q4_ple_verify(const uint16_t *conv_w, const uint16_t *gv, const uint16_t *gvn, const uint16_t *hslots, uint16_t *pend, const int *slots, int groups,
+                   int T, uint16_t *r, hipStream_t st);
+void q4_ple_commit(uint16_t *hslots, const uint16_t *pend, int slot, int n, hipStream_t st);
+// MTP input: out[row] = RMSNorm(x[row]; 1 + w) (row of 2048); r[row][s*2048 + d] = bf16(bf16(ee[row][d]) + bf16(hh[row * 4 + s][d]))
+void q4_mtp_enorm(const uint16_t *x, const uint16_t *w, int rows, uint16_t *out, hipStream_t st);
+void q4_mtp_combine(const float *ee, const float *hh, int rows, uint16_t *r, hipStream_t st);
 // r[t][c] = bf16(r + gv + silu(sum_k w[c][k] * hist[9 + t - 3 * (3 - k)][c]))  (conv1d weight [8192][4], dilation 3)
 void q4_ple_conv_add(const uint16_t *conv_w, const uint16_t *gv, const uint16_t *hist, int T, uint16_t *r, hipStream_t st);
 // next history = rows T .. T + 8 of hist (the last 9 rows of [history; new rows]) -> hnext [9][8192]

@@ -80,3 +80,23 @@
   | 1 | 9.95 / 10.06 ms | 100 | 100 | 99.6 |
   | 4 | 13.5 / 13.6 ms | 74 | 297 / 294 | 245.8 |
   | 16 | 16.4 / 16.5 ms | 61 | 975 / 967 | 670.2 (TTFT p50 0.22 s) |
+
+## Sparse attention + MTP (merged qwen4-sparse 590177b; MTP head implemented)
+- Sparse (stage 4) integrated in prefill (per segment) and decode (index_append -> select -> gathered e4m3 attention; compressed-key pool 4 KB / KV page, 2 KB raw-key ring / slot / layer). 2050 guard removed.
+  Gates: serve ppl 4007-token prefill + 254 teacher-forced decode steps 2.0918 vs CPU reference 2.0739 (positions 4006..4259, top-64 truncated); short 8.488 (ref 8.84).
+  Long context on 8031 (`needle.py`, README filler, chat API, temperature 0): needle 9/9 at 16k / 32k / 53k tokens, depths 0.1 / 0.5 / 0.9; prompt processing ~6.3k tok/s;
+  `qwen_tool_test` 13/13.
+- MTP head (hybrid layer on the 4-stream residual): pre-mixer hc rows kept per slot (`hslot`, 4 rows x 8192), MTP K/V + indexer keys written for every prompt row and
+  every plain decode step, draft passes (MTP / chained MTPC), verify passes with T = k+1 rows per sequence (DeltaNet `q_delta_bt` with snapshot entries, PLE verify kernel with
+  uncommitted pending rows + `q4_ple_commit` on accept, hash state advanced by the accepted count).
+  Greedy MTP == plain greedy for a single sequence (4/4 identical, k = 1 and k = 3); acceptance (alone) k=1 0.845, k=3 d1/d2/d3 0.756 / 0.382 / 0.308.
+  Step times, ctx 1024, TP2, fp8 KV (`--bench-ks`): 
+
+  | B | k=0 | k=1 | k=2 | k=3 |
+  |---|---|---|---|---|
+  | 1 | 10.35 ms, 96.6 tok/s | 14.31 ms, 131.1 | 17.62 ms, 149.6 | 19.60 ms, 164.4 |
+  | 4 (agg) | 13.88 ms, 288 | 17.29 ms, 434 | 19.01 ms, 555 | 23.25 ms, 554 |
+  | 16 (agg) | 17.17 ms, 932 | 29.28 ms, 1025 | 49.5 ms, 852 | 83.4 ms, 618 |
+
+  At B=16 the verify rows (B x (k+1) up to 64) are GEMV-pass bound (8 rows per pass re-read the bf16 weights), so only k<=1 pays; the bf16 skinny GEMM of the kernel brief fixes this.
+- Open: batched MTP greedy diverges from plain-alone for 3 of 4 prompts (see below).
