@@ -185,7 +185,7 @@ int main(int argc, char **argv) {
         return r;
     };
     std::string btest_file;
-    int rowcheck_b = 0, rowcheck_p = 0;
+    int rowcheck_b = 0, rowcheck_p = 0, packcheck_n = 0;
     std::string rowcheck_file;
     int decode_ppl = 0;  // --window scoring through decode steps after a decode_ppl-token prefill
     int greedy = 0, chunk = 256, device = 0, max_context = 8192, window = 0, stride = 0;
@@ -242,6 +242,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--feed-rows")) feed_rows = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--bench-feed")) { bfeed_ctxs = int_list(next()); bfeed_rows = int_list(next()); }
         else if (!std::strcmp(argv[i], "--batch-test")) { btest_n = std::atoi(next().c_str()); btest_file = next(); }
+        else if (!std::strcmp(argv[i], "--packcheck")) { packcheck_n = std::atoi(next().c_str()); rowcheck_p = std::atoi(next().c_str()); rowcheck_file = next(); }
         else if (!std::strcmp(argv[i], "--rowcheck")) { rowcheck_b = std::atoi(next().c_str()); rowcheck_p = std::atoi(next().c_str()); rowcheck_file = next(); }
         else if (!std::strcmp(argv[i], "--batch-test-gen")) btest_gen = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--window")) window = std::atoi(next().c_str());
@@ -893,6 +894,79 @@ int main(int argc, char **argv) {
                 }
                 m.seq_free(src);
             }
+            if (packcheck_n > 0) {  // N identical prompts packed into ONE prefill pass: segments must be bit-identical to each other (and the decode after it too)
+                auto src = load_tokens(rowcheck_file);
+                src.resize(size_t(rowcheck_p));
+                const int N = packcheck_n;
+                std::vector<behemoth::QwenCand> pc(size_t(N) * K), ca(static_cast<size_t>(K)), cb(size_t(N) * K);
+                std::vector<behemoth::QwenModel::PrefillPart> parts;
+                std::vector<int> slots(static_cast<size_t>(N), 0);
+                for (int p = 0; p < N; ++p) {
+                    m.seq_start(p);
+                    slots[size_t(p)] = p;
+                    parts.push_back({p, src.data(), src.size(), true});
+                }
+                m.prefill_multi(parts, pc.data());
+                m.seq_start(N);
+                m.seq_prefill(N, src.data(), src.size(), ca.data());
+                int seg_diff = 0;
+                for (int p = 1; p < N; ++p)
+                    for (int k = 0; k < K; ++k)
+                        if (pc[size_t(p) * K + k].id != pc[size_t(k)].id || pc[size_t(p) * K + k].logit != pc[size_t(k)].logit) { ++seg_diff; break; }
+                double dalone = 0;
+                for (int k = 0; k < K; ++k) dalone = std::max(dalone, double(std::fabs(pc[size_t(k)].logit - ca[size_t(k)].logit)));
+                std::printf("packcheck: %d identical prompts of %zu tokens in one pass: segments differing from segment 0: %d; segment 0 vs prefilled alone: top1 %d vs %d, max cand logit diff %.4g\n",
+                            N, src.size(), seg_diff, pc[0].id, ca[0].id, dalone);
+                int tok = pc[0].id, bad = 0;
+                for (int step = 0; step < 12; ++step) {
+                    std::vector<int> toks(static_cast<size_t>(N), tok);
+                    m.decode_batch(slots.data(), toks.data(), N, cb.data());
+                    for (int p = 1; p < N; ++p)
+                        for (int k = 0; k < K; ++k)
+                            if (cb[size_t(p) * K + k].id != cb[size_t(k)].id || cb[size_t(p) * K + k].logit != cb[size_t(k)].logit) { ++bad; break; }
+                    tok = cb[0].id;
+                }
+                std::printf("packcheck: decode after the packed pass: %d row-steps differing from row 0 (of %d)\n", bad, 12 * (N - 1));
+                return 0;
+            }
+            if (rowcheck_b > 0 && std::getenv("ROWCHECK_DISTINCT")) {  // distinct content: row b starts from candidate b and follows its own greedy path; every row is compared with its own B = 1 run
+                auto src = load_tokens(rowcheck_file);
+                src.resize(size_t(rowcheck_p));
+                const int sslot = m.max_seqs() - 1, Bn = rowcheck_b;
+                std::vector<behemoth::QwenCand> c0(static_cast<size_t>(K)), cb(size_t(Bn) * K), c1(static_cast<size_t>(K));
+                m.seq_start(sslot);
+                m.seq_prefill(sslot, src.data(), src.size(), c0.data());
+                std::vector<int> slots(static_cast<size_t>(Bn), 0), toks(static_cast<size_t>(Bn), 0);
+                for (int b = 0; b < Bn; ++b) {
+                    slots[size_t(b)] = b;
+                    toks[size_t(b)] = c0[size_t(b % K)].id;
+                    m.seq_fork(sslot, b);
+                    m.seq_fork(sslot, Bn + b);  // reference slot of row b
+                }
+                const int rc_steps = std::getenv("ROWCHECK_STEPS") ? std::atoi(std::getenv("ROWCHECK_STEPS")) : 6;
+                std::vector<int> bad(static_cast<size_t>(Bn), 0);
+                for (int step = 0; step < rc_steps; ++step) {
+                    m.decode_batch(slots.data(), toks.data(), Bn, cb.data());
+                    for (int b = 0; b < Bn; ++b) {
+                        int rs = Bn + b;
+                        m.decode_batch(&rs, &toks[size_t(b)], 1, c1.data());
+                        bool same = true;
+                        for (int k = 0; k < K; ++k)
+                            if (cb[size_t(b) * K + k].id != c1[size_t(k)].id || cb[size_t(b) * K + k].logit != c1[size_t(k)].logit) same = false;
+                        if (!same) {
+                            if (bad[size_t(b)] < 3)
+                                std::printf("distinct step %d row %d: batched top1 %d (%.4f) vs alone %d (%.4f)\n", step, b, cb[size_t(b) * K].id,
+                                            cb[size_t(b) * K].logit, c1[0].id, c1[0].logit);
+                            ++bad[size_t(b)];
+                        }
+                        toks[size_t(b)] = c1[0].id;
+                    }
+                }
+                std::printf("distinct summary B=%d, steps %d, rows with mismatching steps:", Bn, rc_steps);
+                for (int b = 0; b < Bn; ++b) std::printf(" %d", bad[size_t(b)]);
+                std::printf("\n");
+                return 0;
+            }
             if (rowcheck_b > 0) {  // one prefilled sequence forked into B slots, the same token decoded in every row: rows must be bit-identical to each other and to B = 1
                 auto src = load_tokens(rowcheck_file);
                 src.resize(size_t(rowcheck_p));
@@ -905,7 +979,9 @@ int main(int argc, char **argv) {
                 for (int b = 0; b < Bn; ++b) slots[size_t(b)] = b;
                 for (int b = 0; b < Bn; ++b) m.seq_fork(sslot, b);
                 m.seq_fork(sslot, Bn);  // the B = 1 reference lives in slot Bn
-                for (int step = 0; step < 6; ++step) {
+                const int rc_steps = std::getenv("ROWCHECK_STEPS") ? std::atoi(std::getenv("ROWCHECK_STEPS")) : 6;
+                int bad_steps = 0;
+                for (int step = 0; step < rc_steps; ++step) {
                     std::vector<int> toks(static_cast<size_t>(Bn), tok);
                     m.decode_batch(slots.data(), toks.data(), Bn, cb.data());
                     int s1 = Bn;
@@ -922,10 +998,14 @@ int main(int argc, char **argv) {
                         d0 = std::max(d0, double(std::fabs(cb[size_t(b) * K].logit - cb[0].logit)));
                     }
                     for (int k = 0; k < K; ++k) dref = std::max(dref, double(std::fabs(cb[size_t(k)].logit - c1[size_t(k)].logit)));
+                    const bool bad_step = nans || rows_diff || cb[0].id != c1[0].id || dref != 0;
+                    bad_steps += bad_step;
+                    if (bad_step || rc_steps <= 6)
                     std::printf("rowcheck step %d: NaN cands %d; B=%d token %d -> rows differing from row 0: %d (max top1 logit diff %.4g); row 0 vs B=1: ids %s, max cand logit diff %.4g; top1 %d vs %d\n",
                                 step, nans, Bn, tok, rows_diff, d0, (cb[0].id == c1[0].id ? "same top1" : "DIFFERENT top1"), dref, cb[0].id, c1[0].id);
                     tok = c1[0].id;
                 }
+                std::printf("rowcheck summary: B=%d, %d of %d steps not bit-identical / NaN\n", Bn, bad_steps, rc_steps);
                 return 0;
             }
             if (btest_n > 0) {  // batch invariance: greedy alone vs together
@@ -955,6 +1035,13 @@ int main(int argc, char **argv) {
                 }
                 double t0 = behemoth_now();
                 std::vector<int> slots, toks(prompts.size());
+                if (std::getenv("BATCHTEST_SEQ_PREFILL")) {  // each prompt prefilled alone into its own slot (isolates decode batching from packed-prefill numerics)
+                    for (size_t p = 0; p < prompts.size(); ++p) {
+                        m.seq_start(int(p));
+                        slots.push_back(int(p));
+                        m.seq_prefill(int(p), prompts[p].data(), prompts[p].size(), cand.data() + p * K);
+                    }
+                } else
                 {  // prefill packed several prompts per pass (prefill_multi), as the worker does
                     size_t i = 0;
                     std::vector<size_t> done(prompts.size(), 0);
