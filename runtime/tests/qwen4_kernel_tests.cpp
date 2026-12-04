@@ -1028,6 +1028,36 @@ static void test_gemm8(int m, int n, int rows, bool bf, std::mt19937 &rng) {
     std::printf("gemm8 m %d n %d rows %d out %s: max err / max|ref| %.2e (act-quant semantic rms %.3f)\n", m, n, rows, bf ? "bf16" : "f32", e.rel_max(), q.rel_rms());
 }
 
+// repeat determinism: the same input through q4_moe_forward many times must give the same bits (plan order is atomic-arbitrary, rows must not care)
+static void test_moe_repeat(const DevExperts &dre, const DevExperts &dse, int E, int Il, int T, int path, int reps, std::mt19937 &rng) {
+    const int m = 272;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> x(size_t(T) * 2048), rw(size_t(m) * 2048, 0);
+    for (auto &v : x) v = f2bf(nd(rng) * 1.5f);
+    for (size_t i = 0; i < size_t(E + 1) * 2048; ++i) rw[i] = f2bf(nd(rng) * 0.05f);
+    DeviceBuffer<uint16_t> dx, drw, o{size_t(T) * 2048};
+    dx.upload(x);
+    drw.upload(rw);
+    Q4MoeWeights mw;
+    mw.router = drw.data();
+    mw.router_rows = m;
+    mw.E_global = E;
+    mw.routed = dre.view(E, Il);
+    mw.shared = dse.view(1, Il);
+    DeviceBuffer<char> ws{q4_moe_workspace_bytes(T, E, Il, true)};
+    std::vector<uint16_t> ref;
+    int diff = 0;
+    for (int r = 0; r < reps; ++r) {
+        q4_moe_forward(mw, dx.data(), T, ws.data(), o.data(), path, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto h = o.download();
+        if (r == 0) ref = h;
+        else if (std::memcmp(ref.data(), h.data(), h.size() * 2) != 0) ++diff;
+    }
+    CHECK(diff == 0, "moe repeat T %d path %d: %d of %d repeats differ from the first", T, path, diff, reps - 1);
+    std::printf("moe repeat T %d path %d: %d repeats, %d differ\n", T, path, reps - 1, diff);
+}
+
 int main(int argc, char **argv) {
     init_tab();
     std::mt19937 rng(1234);
@@ -1062,6 +1092,15 @@ int main(int argc, char **argv) {
             test_gemm8(4608, 2048, rows, false, rng);
         }
         test_gemm8(2048, 4096, 5, false, rng);
+    }
+    if (want("repeat")) {
+        const HostExperts re = gen_experts(256, 256, 11), se = gen_experts(1, 256, 5000);
+        DevExperts dre, dse;
+        upload(dre, re);
+        upload(dse, se);
+        for (int T : {1, 16, 64, 179, 700}) test_moe_repeat(dre, dse, 256, 256, T, 0, 200, rng);
+        test_moe_repeat(dre, dse, 256, 256, 179, 2, 200, rng);
+        test_moe_repeat(dre, dse, 256, 256, 1500, 0, 100, rng);
     }
     if (want("hc")) {
         test_hc(1, false, rng);

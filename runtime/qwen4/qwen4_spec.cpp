@@ -1,3 +1,4 @@
+#include <mutex>
 #include "qwen4_spec.hpp"
 
 #include <fcntl.h>
@@ -214,6 +215,10 @@ const TensorInfo *Checkpoint::find(const std::string &name) const {
 }
 
 Checkpoint::Map &Checkpoint::map_file(int file) {
+    // thread safe: pack_experts (8 threads) x two ranks call data() concurrently; the unlocked version published m.p before m.data_off was
+    // set, so another thread could get a pointer into the shard HEADER instead of the tensor bytes (random corrupt expert weights per process)
+    static std::mutex map_mu;
+    std::lock_guard<std::mutex> lock(map_mu);
     if (maps_.size() < files.size()) maps_.resize(files.size());
     Map &m = maps_.at(size_t(file));
     if (m.p) return m;
@@ -225,11 +230,11 @@ Checkpoint::Map &Checkpoint::map_file(int file) {
     void *p = ::mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
     ::close(fd);
     if (p == MAP_FAILED) throw std::runtime_error("mmap " + path);
-    m.p = static_cast<const uint8_t *>(p);
-    m.n = size_t(st.st_size);
     uint64_t hn;
-    std::memcpy(&hn, m.p, 8);
+    std::memcpy(&hn, p, 8);
+    m.n = size_t(st.st_size);
     m.data_off = 8 + hn;
+    m.p = static_cast<const uint8_t *>(p);  // published last
     return m;
 }
 const uint8_t *Checkpoint::shard_base(int file) { return map_file(file).p; }

@@ -133,6 +133,12 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
             q4::ExpertPack pk = q4::pack_experts(ck, qc, L, is_mtp, r, tp, 8);
             if (pk.w13_stride != size_t(2 * Il) * H || pk.w2_stride != size_t(H) * Il)
                 throw std::runtime_error("qwen4: expert pack strides do not match the kernel layout");
+            if (std::getenv("QWEN4_WHASH")) {  // debug: per layer / rank checksum of the packed expert blob (compare across processes: loader nondeterminism)
+                uint64_t hsh = 1469598103934665603ull;
+                const uint8_t *bp = pk.blob.data();
+                for (size_t i = 0; i < pk.blob.size(); ++i) hsh = (hsh ^ bp[i]) * 1099511628211ull;
+                std::fprintf(stderr, "WHASH rank %d layer %d blob %016llx size %zu\n", tp_rank, L, (unsigned long long)hsh, pk.blob.size());
+            }
             w.q4_ex.upload(pk.blob);
             uint8_t *b = w.q4_ex.data();
             w.q4_moe.routed = Q4Experts{b + pk.w13_off, b + pk.w2_off, reinterpret_cast<const float *>(b + pk.s13_off),
