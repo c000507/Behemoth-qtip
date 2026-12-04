@@ -1397,6 +1397,11 @@ void QwenStage::run_linear(const Linear &L, const uint16_t *x, int ldx, int rows
             dense.gemm(L.m, L.n, reinterpret_cast<const BFloat16 *>(x), ldx, rows, y, ldy,
                        reinterpret_cast<const BFloat16 *>(wtmp.data()), stream);
         }
+    } else if (L.bf16 && cfg.q4 && L.m % 16 == 0 && L.n % 128 == 0 && ldx % 8 == 0) {
+        // Qwen4: row-invariant bf16 projections for every row count (hipBLASLt / the GEMV give results that depend on the row's position and the pass's
+        // row count; the same kernel as decode makes batched == alone and prefill row == decode row). 64-row blocks, weights re-read per block.
+        for (int r0 = 0; r0 < rows; r0 += 64)
+            q4_gemm_bf16(L.w.data(), L.m, L.n, x + size_t(r0) * ldx, ldx, std::min(64, rows - r0), y + size_t(r0) * ldy, ldy, false, stream);
     } else if (L.bf16) {
         if (rows <= 8)
             q_bf16_gemv(L.w.data(), L.m, L.n, x, ldx, rows, y, ldy, stream);
