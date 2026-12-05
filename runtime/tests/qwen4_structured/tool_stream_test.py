@@ -49,9 +49,9 @@ def ok(cond, msg):
     print(("PASS " if cond else "FAIL ") + msg, flush=True); fails += (not cond)
 
 if "long" in only:
-    body = {"messages": [{"role": "user", "content": "Write a complete, long single-file HTML5 snake game with CSS and JavaScript (at least 700 lines, with comments, "
+    body = {"messages": [{"role": "user", "content": "Write a complete, long single-file HTML5 snake game with CSS and JavaScript (about 550 lines, "
             "a scoreboard, levels, sound toggle and a settings panel). Save it with write_file as /app/index.html. Output only the tool call."}],
-            "tools": [WRITE], "tool_choice": "required", "temperature": 0, "max_tokens": 9000, "chat_template_kwargs": {"enable_thinking": False}}
+            "tools": [WRITE], "tool_choice": "required", "temperature": 0, "max_tokens": 14000, "chat_template_kwargs": {"enable_thinking": False}}
     ev, gap, first, ka, tot = stream_raw(body)
     calls, content, fin = accum(ev)
     n = ev[-1].get("usage") or {}

@@ -167,3 +167,21 @@ text, 16 grammars): schema errors answer HTTP 400 `invalid_request_error` before
 
 Tests (`runtime/tools/qwen_constraint_fuzz.cpp` CPU fuzz: 7 schemas x 300 random-candidate walks, all completed answers valid
 under jsonschema; `so_test.py` against 8031, scratchpad copy in /mnt/nvme/q4/so): see the run results in the report.
+
+## Streaming tool calls and SSE keep-alive (2026-12-05)
+
+Cause of the client's "idle timeout 10s": the stream parser emitted one tool_calls delta per COMPLETED `<tool_call>` block, so a
+big file-write call was silent for its whole generation. Fix (python only, `qwen4_chat.py`, `qwen_openai_server.py`):
+- `ToolStreamer`: first delta `{index,id,type,function:{name,arguments:""}}` as soon as `<function=NAME>` is parsed, then argument
+  fragments. String parameters stream live as JSON-escaped fragments (an end-marker hold-back keeps `\n</parameter>` out of the
+  value); typed parameters (int/bool/array/object) and parameters without a declared type are buffered until their
+  `</parameter>` and emitted converted. The fragments concatenate to exactly `json.dumps(args, ensure_ascii=False)` of the
+  non-stream parse (unit-checked against `parse_call_text` with random chunking); call ids are the ones sent first. Non-stream
+  results are unchanged. A call cut by max_tokens leaves its streamed arguments unterminated with finish_reason "length".
+- Keep-alive: a thread writes `: keep-alive\n\n` (SSE comment, ignored by openai-python / AI-SDK parsers; `--keepalive-mode delta`
+  sends an empty content delta instead) whenever nothing was written for 3 s (`--keepalive-s`), from the moment the headers go
+  out, so queueing and long prefill are covered. A failed keep-alive write cancels the request.
+- Tests (`runtime/tests/qwen4_structured/tool_stream_test.py`, on 8031): 4891-token write_file call streamed in 26 s, max SSE
+  gap 0.09 s, arguments string-equal to non-stream; cold 144k-token prompt (20.4 s prefill): max gap 3.00 s with 6 keep-alives;
+  openai-python stream parallel calls == non-stream; 3 parallel calls with unique ids; tool call after thinking; structured
+  output stream unaffected; qwen_tool_test --openai 16/16. The generic (non-qwen4) server path is unchanged.
