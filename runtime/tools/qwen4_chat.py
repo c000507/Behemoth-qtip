@@ -17,6 +17,8 @@ boolean, array, object, null; string stays raw), else json.loads when it parses,
 encoding_qwen4.parse_assistant_response_ids does).  Text between/after calls is dropped (as in the reference).
 """
 import ast
+import threading
+import time
 import importlib.util
 import json
 import os
@@ -151,8 +153,9 @@ def tool_call_obj(name, args):
 class _TextStream:
     """Incremental detokenizer for one text segment: yields stable deltas with outer whitespace trimmed."""
 
-    def __init__(self, tok):
+    def __init__(self, tok, trim=True):
         self.tok = tok
+        self.trim = trim
         self.ids = []
         self.prefix = 0  # ids[prefix:read] decoded = context for the next delta
         self.read = 0
@@ -178,6 +181,8 @@ class _TextStream:
         return out
 
     def _trim(self, delta):
+        if not self.trim:
+            return delta
         if not self.started:
             delta = delta.lstrip()
             if not delta:
@@ -188,6 +193,101 @@ class _TextStream:
         if body:
             self.started = True
         return body
+
+
+_STRING_TYPES = ("string", "str", "text", "varchar", "char", "enum")
+_END_MARKS = ("\r\n</parameter>", "\n</parameter>")
+
+
+class ToolStreamer:
+    """Incremental OpenAI tool-call arguments from the text between <tool_call> and </tool_call>.
+    feed(text) / finish() -> list of ("start", name) | ("args", fragment). The fragments concatenate to exactly
+    json.dumps(args, ensure_ascii=False) of the call parse_call_text() returns: string parameters stream live as
+    JSON-escaped fragments, typed parameters (and parameters without a declared type) are buffered until their
+    </parameter> and emitted converted."""
+
+    def __init__(self, tools):
+        self.tools = tools
+        self.buf = ""
+        self.phase = "head"  # head -> between <-> value -> done
+        self.name = None
+        self.nparams = 0
+        self.key = None
+        self.live = False
+
+    def _hold(self, text):
+        """Length of the tail of `text` that may still become an end marker."""
+        for n in range(min(len(text), len(_END_MARKS[0]) - 1), 0, -1):
+            tail = text[-n:]
+            if any(m.startswith(tail) for m in _END_MARKS):
+                return n
+        return 0
+
+    def feed(self, text):
+        out = []
+        self.buf += text
+        while True:
+            if self.phase == "head":
+                m = re.search(r"<function=([^>\n]*)>\r?\n", self.buf)
+                if not m:
+                    break
+                self.name = m.group(1)
+                self.buf = self.buf[m.end():]
+                self.phase = "between"
+                out += [("start", self.name), ("args", "{")]
+            elif self.phase == "between":
+                m = re.search(r"(?:^|\r?\n)<parameter=([^>\n]*)>\r?\n", self.buf)
+                if not m:
+                    break
+                self.key = m.group(1)
+                self.buf = self.buf[m.end():]
+                ty = _param_type(self.tools, self.name, self.key)
+                self.live = ty in _STRING_TYPES
+                frag = (", " if self.nparams else "") + json.dumps(self.key, ensure_ascii=False) + ": "
+                self.nparams += 1
+                if self.live:
+                    frag += '"'
+                out.append(("args", frag))
+                self.phase = "value"
+            elif self.phase == "value":
+                idx = -1
+                for mk in _END_MARKS:
+                    i = self.buf.find(mk)
+                    if i >= 0 and (idx < 0 or i < idx or (i == idx and len(mk) > len(endmk))):
+                        idx, endmk = i, mk
+                if idx >= 0:
+                    val, self.buf = self.buf[:idx], self.buf[idx + len(endmk):]
+                    if self.live:
+                        out.append(("args", json.dumps(val, ensure_ascii=False)[1:-1] + '"'))
+                    else:
+                        out.append(("args", json.dumps(convert_param(val, _param_type(self.tools, self.name, self.key)),
+                                                       ensure_ascii=False)))
+                    self.phase = "between"
+                    continue
+                if self.live:
+                    k = len(self.buf) - self._hold(self.buf)
+                    if k > 0:
+                        out.append(("args", json.dumps(self.buf[:k], ensure_ascii=False)[1:-1]))
+                        self.buf = self.buf[k:]
+                break
+            else:
+                break
+        return out
+
+    def finish(self):
+        """</tool_call> reached: close an unterminated parameter leniently, then the object."""
+        out = []
+        if self.phase == "value":
+            val = self.buf.rstrip("\n")
+            if self.live:
+                out.append(("args", json.dumps(val, ensure_ascii=False)[1:-1] + '"'))
+            else:
+                out.append(("args", json.dumps(convert_param(val, _param_type(self.tools, self.name, self.key)),
+                                               ensure_ascii=False)))
+        if self.phase != "head":
+            out.append(("args", "}"))
+        self.phase = "done"
+        return out
 
 
 class Qwen4Parser:
@@ -206,6 +306,29 @@ class Qwen4Parser:
         self.tool_ids = []
         self.dropped_text = False
         self.errors = 0
+        self.stream_tools = False  # True: tool calls come as incremental events (tool_start / tool_args / tool_end)
+        self.ts = None  # ToolStreamer of the open call
+        self.tseg = None  # raw incremental detokenizer of the open call
+        self.call_id = None
+        self.pending = []
+
+    def _open_tool(self, ids=()):
+        """A <tool_call> block starts (ids: already generated tokens, e.g. a forced-function prefill)."""
+        self.state, self.tool_ids = "tool", list(ids)
+        if self.stream_tools:
+            self.call_id = "call_" + uuid.uuid4().hex[:24]
+            self.ts, self.tseg = ToolStreamer(self.tools), _TextStream(self.tok, trim=False)
+            if ids:
+                self.pending += self._tool_events(self.ts.feed(self.tok.decode(list(ids))))
+
+    def _tool_events(self, items):
+        evs = []
+        for kind, v in items:
+            if kind == "start":
+                evs.append({"tool_start": {"id": self.call_id, "name": v}})
+            else:
+                evs.append({"tool_args": v})
+        return evs
 
     def _emit_text(self, t, evs):
         if not t:
@@ -218,7 +341,8 @@ class Qwen4Parser:
             evs.append({"content": t})
 
     def feed(self, tid):
-        evs = []
+        evs = self.pending
+        self.pending = []
         st = self.state
         if tid == self.id_im_end:
             return evs
@@ -228,7 +352,7 @@ class Qwen4Parser:
                 self.state, self.seg = "content", _TextStream(self.tok)
             elif tid == self.id_tool_o:
                 self._emit_text(self.seg.flush(), evs)
-                self.state, self.tool_ids = "tool", []
+                self._open_tool()
             elif tid in (self.id_think_o, self.id_think_c, self.id_tool_c):
                 pass  # stray control token: ignore
             else:
@@ -239,12 +363,14 @@ class Qwen4Parser:
                 self.tool_ids, self.state = [], "after"
             elif tid == self.id_tool_o:  # new call opened without closing the previous one
                 self._finish_call(self.tool_ids, evs, False)
-                self.tool_ids = []
+                self._open_tool()
             else:
                 self.tool_ids.append(tid)
+                if self.ts is not None:
+                    evs += self._tool_events(self.ts.feed(self.tseg.feed(tid)))
         else:  # after a call: only further <tool_call> blocks count
             if tid == self.id_tool_o:
-                self.state, self.tool_ids = "tool", []
+                self._open_tool()
             else:
                 self.dropped_text = True
         return evs
@@ -253,8 +379,17 @@ class Qwen4Parser:
         c = parse_call_text(self.tok.decode(ids), self.tools)
         if c is None:
             self.errors += 1
+            self.ts = None
             return
         tc = tool_call_obj(*c)
+        if self.ts is not None:  # incremental: the call's id is the one already sent; close its arguments
+            tc["id"] = self.call_id
+            evs += self._tool_events(self.ts.feed(self.tseg.flush()))
+            evs += self._tool_events(self.ts.finish())
+            evs.append({"tool_end": True})
+            self.ts = None
+            self.calls.append(tc)
+            return
         self.calls.append(tc)
         evs.append({"tool_call": tc})
 
@@ -435,25 +570,60 @@ def handle_chat(h, ctx, body):
     rid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(__import__("time").time())
     parser = chat.parser(tools if parse_tools else None, thinking)
+    parser.stream_tools = stream
     if prefill:  # tokens continue inside an open <tool_call>
-        parser.state = "tool"
         pre_ids = chat.tok.tokenize_segment("\n" + prefill.split("\n", 1)[1], allow_special=False)
-        parser.tool_ids = list(pre_ids)
+        parser._open_tool(pre_ids)
     if not parse_tools and not prefill:
         parser.id_tool_o = -1  # tool_choice none: a stray <tool_call> token is plain (ignored) control
     gen = worker.generate(rid, req)
     n_sent = 0
 
+    wlock = threading.Lock()
+    last_write = [time.time()]
+    gone = threading.Event()  # the client went away (seen by a write)
+    done_ev = threading.Event()
+
+    def write(b):
+        with wlock:
+            h.wfile.write(b)
+            h.wfile.flush()
+            last_write[0] = time.time()
+
     def chunk(delta, finish=None):
         obj = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": name,
                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-        h.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
-        h.wfile.flush()
+        write(b"data: " + json.dumps(obj).encode() + b"\n\n")
+
+    def keepalive():
+        """No data for KEEPALIVE_S seconds (queueing, prefill, a long silent stretch): send a comment line
+        (default; SSE parsers ignore it) or an empty content delta (keepalive_mode 'delta')."""
+        every = float(ctx.get("keepalive_s", 3.0))
+        mode = ctx.get("keepalive_mode", "comment")
+        while not done_ev.wait(0.5):
+            if time.time() - last_write[0] < every:
+                continue
+            try:
+                if mode == "delta":
+                    chunk({"content": ""})
+                else:
+                    write(b": keep-alive\n\n")
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                gone.set()
+                worker.cancel(rid)
+                return
 
     def emit(evs):
         nonlocal n_sent
         for ev in evs:
-            if "tool_call" in ev:
+            if "tool_start" in ev:
+                chunk({"tool_calls": [{"index": n_sent, "id": ev["tool_start"]["id"], "type": "function",
+                                       "function": {"name": ev["tool_start"]["name"], "arguments": ""}}]})
+            elif "tool_args" in ev:
+                chunk({"tool_calls": [{"index": n_sent, "function": {"arguments": ev["tool_args"]}}]})
+            elif "tool_end" in ev:
+                n_sent += 1
+            elif "tool_call" in ev:
                 tc = ev["tool_call"]
                 chunk({"tool_calls": [{"index": n_sent, "id": tc["id"], "type": "function",
                                        "function": {"name": tc["function"]["name"], "arguments": ""}}]})
@@ -469,6 +639,7 @@ def handle_chat(h, ctx, body):
         h.send_header("Connection", "close")
         h.end_headers()
         h.close_connection = True
+        threading.Thread(target=keepalive, daemon=True).start()
     info = {}
     try:
         if stream:
@@ -487,7 +658,13 @@ def handle_chat(h, ctx, body):
         if stream:
             emit(evs)
     except (BrokenPipeError, ConnectionResetError):
+        done_ev.set()
         worker.cancel(rid)
+        for _ in gen:
+            pass
+        return
+    done_ev.set()
+    if gone.is_set():
         for _ in gen:
             pass
         return
@@ -506,9 +683,8 @@ def handle_chat(h, ctx, body):
         if (body.get("stream_options") or {}).get("include_usage"):
             obj = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": name, "choices": [],
                    "usage": usage}
-            h.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
-        h.wfile.write(b"data: [DONE]\n\n")
-        h.wfile.flush()
+            write(b"data: " + json.dumps(obj).encode() + b"\n\n")
+        write(b"data: [DONE]\n\n")
         return
     msg = {"role": "assistant", "content": res["content"]}
     if res["tool_calls"]:

@@ -377,6 +377,9 @@ def main():
     ap.add_argument("--feed-row-ms", default="0.95,0.0064",
                     help="fed row cost A,B (A + B ms per 1k context): feed only while cheaper than a prefill pass (A 0: off)")
     ap.add_argument("--feed-min", type=int, default=8, help="fed rows per pass at least")
+    ap.add_argument("--keepalive-s", type=float, default=3.0, help="qwen4 SSE: idle seconds before a keep-alive")
+    ap.add_argument("--keepalive-mode", default="comment", choices=["comment", "delta"],
+                    help="keep-alive form: SSE comment line, or an empty content delta chunk")
     ap.add_argument("--name", default="qwen3.8-27b-fp8")
     ap.add_argument("--chat-format", default="auto", choices=["auto", "hf", "qwen4"],
                     help="qwen4: prompt building / output parsing of qwen4_chat.py (encoding_qwen4.py from the model dir); "
@@ -386,7 +389,8 @@ def main():
     if args.chat_format == "qwen4" or (args.chat_format == "auto" and __import__("qwen4_chat").is_qwen4_dir(args.model)):
         import qwen4_chat
         tok = qwen4_chat.load_tokenizer(args.model)
-        q4 = {"chat": qwen4_chat.Qwen4Chat(tok, args.model), "name": args.name}
+        q4 = {"chat": qwen4_chat.Qwen4Chat(tok, args.model), "name": args.name,
+              "keepalive_s": args.keepalive_s, "keepalive_mode": args.keepalive_mode}
     else:
         tok = AutoTokenizer.from_pretrained(args.model)
     stop_ids = sorted({i for i in [tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>"),
