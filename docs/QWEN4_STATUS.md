@@ -185,3 +185,49 @@ big file-write call was silent for its whole generation. Fix (python only, `qwen
   gap 0.09 s, arguments string-equal to non-stream; cold 144k-token prompt (20.4 s prefill): max gap 3.00 s with 6 keep-alives;
   openai-python stream parallel calls == non-stream; 3 parallel calls with unique ids; tool call after thinking; structured
   output stream unaffected; qwen_tool_test --openai 16/16. The generic (non-qwen4) server path is unchanged.
+
+## Vision (images) on the Qwen4 server: CPU-only tower (2026-12-05)
+
+Scope: OpenAI chat `image_url` parts (data: base64 URLs; http(s) fetch, `--vision-http 0` disables). Video / audio parts: HTTP 400.
+Enabled with `--vision-threads N` (0 = off, default); the worker then runs with `--mm` (QWEN4_MM).
+
+Tower (`runtime/tools/qwen4_vision.py`, torch CPU fp32 in the server process, no VRAM / GPU kernels / graph changes): preprocessing
+= transformers' Qwen2VL math (smart_resize factor 32, min 65536 px, bicubic, mean = std = 0.5, merge-block patch order), 27-layer
+ViT (Conv3d patch embed as a matmul, learned 48x48 position table bilinear-interpolated align_corners, axial 2D rope theta 1e4,
+full attention per image, gelu-tanh MLP, 2x2 merger -> 2048-d tokens; no deepstack in this checkpoint). Weights are the
+checkpoint's bf16 `model.visual.*` upcast to fp32 (1.6 GB host RAM). Runs on one dedicated thread: capped OpenMP team, nice 10,
+optional `--vision-cpus` pin list. Encodes are serialised; embeddings are cached by image hash (bf16, LRU `--vision-cache-mb`).
+Limits: `--max-images` (8), `--max-image-pixels` (2,359,296; larger images are downscaled like the HF processor does), 32 MiB
+per image, aspect < 200, prompt incl. image tokens < max_context; all violations are HTTP 400 `invalid_request_error`.
+
+Reference check (`tests/qwen4_structured/vision_ref_test.py`, transformers Qwen4MoeVisionModel + Qwen2VLImageProcessorPil, fp32,
+same weights): pixel values max err 1.2e-7, merged tokens max abs err 7e-6 .. 3.6e-5 (values up to 1.4), min cosine 1.000000 on
+300x200, 512x512, 1000x700; M-RoPE position indices and delta equal get_rope_index on 3 layouts (text/image/text/image/text...).
+
+Text path. The image tokens are `<|vision_start|> <|image_pad|> x N <|vision_end|>` (N = merged grid tokens). The worker's
+request carries per image {start, n, gh, gw, hash, file}: the bf16 embeddings in a /dev/shm file (read and deleted by the worker)
+and the int32 [N][3] M-RoPE positions + delta computed by the server (`mrope_positions`).
+- Embeddings: forward_chunk_q4 overwrites the gathered rows of the image spans (prefill; feeding through decode steps is disabled
+  for such prompts). PLE keeps hashing the placeholder ids (as HF's `ple_input_ids`).
+- Positions: image tokens (t, h, w) = (s, s + row, s + col), text one running index, an image advances it by max(gh, gw); the
+  tokens after the prompt use cache index + delta. The 3 rope axes are interleaved over the 32 rotary frequency pairs (pair j
+  takes axis j % 3, mrope_section [11, 11, 10]). DeltaNet layers have no positions. New `QRopeMap` (per-slot table + delta, passed
+  by value) in the main-attention rope kernels (`q_qk_norm_rope`, `rope_b_kernel`) and the indexer kernels (`idx_q`: query rope;
+  `idx_key`: group-start rope looked up by absolute position, so any chunk / resume boundary is exact). Text-only slots: map
+  empty (len 0, delta 0) = the old identity path; HIP graphs unchanged (the map is read from device memory).
+- Prefix cache: the cache key replaces every image-pad id by an id derived from (image hash, index in image), so identical text
+  with a different image never hits and the same image hits; KV / DeltaNet / indexer snapshots restore normally (the rope table is
+  per request, not cached). MTP: drafts of image prompts use plain pad embeddings for MTP K/V rows of image positions (draft
+  quality only; verification is exact). Constrained decoding is independent of the input path.
+
+Results on 8031 (FULL + MTP k=1 + prefix cache, 24 tower threads niced; `mm_test.py`, `mm_extra.py`): single image colors + text read;
+two images (sum 42, order respected); image in chat history answered with a prefix-cache hit (657 of 758 tokens cached); same text
+with a different image gives a different answer and no cache hit, the same image again is bit-identical with a hit; image +
+json_schema OK; image + forced tool call OK; streamed fresh 1792x1280 image: max SSE gap 3.2 s (keep-alives during the encode);
+qwen_tool_test --openai 16/16; structured-output and text-only requests unchanged.
+CPU encode latency (24 threads, 2 sockets, avx512 fp32, no AMX): 512x512 (256 tokens) 0.56 s, 1024x768 (768) 2.3 s, 1536x1152
+(1728) 6.7 s, 2048x1536 (capped to ~1792x1312 by the default pixel limit) ~12 s; the same 2048x1536 uncapped (3072 tokens): 18 s
+at 24 threads, 38 s at 8 pinned cores. TTFT of a cold image request = encode + prefill (0.63 s / 2.4 s / 7.0 s for the three
+sizes above); a repeated image costs 0.06-0.3 s. Decode while images encode back to back: 185 -> 177 tok/s (-4%) at 24 niced
+threads (baseline 186). Attention is quadratic (a 12k-patch image is 2/3 attention); a GPU tower would be much faster but is out
+of scope by request.

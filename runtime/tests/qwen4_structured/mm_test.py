@@ -29,7 +29,9 @@ def ask(parts, extra=None, history=None):
 def part(url): return {"type": "image_url", "image_url": {"url": url}}
 def txt(t): return {"type": "text", "text": t}
 S1 = img(512, 512, [("circle", (40, 60, 240, 260), "red"), ("square", (290, 60, 490, 260), "blue")], "TIGER 7")
-S2 = img(512, 512, [("circle", (40, 60, 240, 260), "green"), ("square", (290, 60, 490, 260), "orange")], "TIGER 7")
+# the prefix cache only keeps prompts >= 512 tokens: the history / cache tests use 800x800 images (625 tokens)
+L1 = img(800, 800, [("circle", (60, 90, 380, 410), "red"), ("square", (450, 90, 770, 410), "blue")], "TIGER 7", 96)
+L2 = img(800, 800, [("circle", (60, 90, 380, 410), "green"), ("square", (450, 90, 770, 410), "orange")], "TIGER 7", 96)
 if "basic" in only:
     code, o, t = ask([part(S1), txt("Describe the shapes with their colors and say which one is on the left. Also read the text.")])
     print("basic:", t[:300].replace("\n", " "))
@@ -44,18 +46,18 @@ if "multi" in only:
     code, o, t = ask([txt("First image:"), part(A), txt("Second image:"), part(B), txt("Which image shows the larger number, the first or the second?")])
     print("order:", t[:200].replace("\n", " ")); ok("second" in t.lower(), "image order respected (second is larger)")
 if "history" in only:
-    code, o1, t1 = ask([part(S1), txt("What colors are the two shapes?")])
-    hist = [{"role": "user", "content": [part(S1), txt("What colors are the two shapes?")]}, {"role": "assistant", "content": t1}]
+    code, o1, t1 = ask([part(L1), txt("What colors are the two shapes?")])
+    hist = [{"role": "user", "content": [part(L1), txt("What colors are the two shapes?")]}, {"role": "assistant", "content": t1}]
     code, o2, t2 = ask([txt("Now answer: what was the text at the bottom?")], history=hist)
     print("history turn 2:", t2[:150].replace("\n", " "), "| cached", o2["usage"]["prompt_tokens_details"]["cached_tokens"], "of", o2["usage"]["prompt_tokens"])
     ok("tiger" in t2.lower(), "follow-up turn with the image in history")
     ok(o2["usage"]["prompt_tokens_details"]["cached_tokens"] > 200, "prefix cache hit across turns with an image (no re-prefill of the image)")
 if "cache" in only:
     q = [txt("Describe the colors of the two shapes in one short sentence.")]
-    c1, o1, t1 = ask([part(S1)] + q); c2, o2, t2 = ask([part(S2)] + q); c3, o3, t3 = ask([part(S1)] + q)
+    c1, o1, t1 = ask([part(L1)] + q); c2, o2, t2 = ask([part(L2)] + q); c3, o3, t3 = ask([part(L1)] + q)
     print("S1:", t1[:120]); print("S2:", t2[:120]); print("S1 again:", t3[:120], "| cached", o3["usage"]["prompt_tokens_details"]["cached_tokens"])
     ok("red" in t1.lower() and "green" in t2.lower() and "red" not in t2.lower(), "same text, different image: different answer (no stale cache hit)")
-    ok(o2["usage"]["prompt_tokens_details"]["cached_tokens"] < o1["usage"]["prompt_tokens"] - 200 or True, "(info) cached tokens for the different image: %d" % o2["usage"]["prompt_tokens_details"]["cached_tokens"])
+    ok(o2["usage"]["prompt_tokens_details"]["cached_tokens"] < 400, "different image: no cache hit into the image tokens (cached %d of %d)" % (o2["usage"]["prompt_tokens_details"]["cached_tokens"], o2["usage"]["prompt_tokens"]))
     ok(t3 == t1 and o3["usage"]["prompt_tokens_details"]["cached_tokens"] > 200, "same image again: identical answer and a cache hit")
 if "errors" in only:
     cases = {"bad base64": [part("data:image/png;base64,@@@@")], "not an image": [part("data:image/png;base64," + base64.b64encode(b"hello").decode())],
