@@ -4,6 +4,7 @@
 // step, device-flag tensor-parallel all-reduce through pinned host memory, top-k candidates.
 #include "gpu.hpp"
 #include "qwen_kernels.hpp"
+#include "qwen_rope_map.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -138,10 +139,10 @@ namespace behemoth {
 // Gated attention input z f32 [B][Wf]: per q head [q hd | gate hd], then k (nkv*hd), v (nkv*hd).
 void q_rope_b(const float *z, int Wf, uint16_t *qout, uint16_t *G, uint16_t *kc, uint16_t *vc, const int *meta, int bmax,
               int B, const int *ptab, int maxpages, int nq, int nkv, int hd, int rot, float theta, const uint16_t *q_norm,
-              const uint16_t *k_norm, float eps, hipStream_t st);
+              const uint16_t *k_norm, float eps, hipStream_t st, QRopeMap rm = {});
 void q_rope_b(const float *z, int Wf, uint16_t *qout, uint16_t *G, const QKvCache &kv, const int *meta, int bmax, int B,
               const int *ptab, int maxpages, int nq, int nkv, int hd, int rot, float theta, const uint16_t *q_norm,
-              const uint16_t *k_norm, float eps, hipStream_t st);
+              const uint16_t *k_norm, float eps, hipStream_t st, QRopeMap rm = {});
 size_t q_attn_b_scratch(int bmax, int nq, int max_context);
 void q_attn_b(const uint16_t *q, const uint16_t *kc, const uint16_t *vc, const uint16_t *G, uint16_t *out,
               const int *meta, int bmax, int B, const int *ptab, int maxpages, int nq, int nkv, int max_context,

@@ -92,6 +92,12 @@ class QwenModel {
     int topk() const;  // candidates per row
     int seq_len(int slot) const;
     void seq_start(int slot);  // fresh sequence in slot (state reset, pages released)
+    // Multimodal prompt of a freshly started slot (QWEN4_MM=1): the rows [start, start + n) of each span take their embeddings
+    // from emb (bf16 [rows][hidden], row offset off) instead of the token embedding; pos3 = [n_prompt][3] M-RoPE positions of
+    // the prompt tokens, delta = rope position offset of the tokens after the prompt. Call after seq_start, before any prefill.
+    struct MmSpan { int start, n, off; };
+    void mm_set(int slot, std::shared_ptr<const std::vector<uint16_t>> emb, const std::vector<MmSpan> &spans,
+                const std::vector<int> &pos3, int delta);
     void seq_free(int slot);
     // Appends n tokens (chunked prefill). cand: topk() candidates of the last token (sorted). false:
     // not enough KV pages (nothing done).

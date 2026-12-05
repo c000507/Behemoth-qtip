@@ -46,6 +46,8 @@ class Worker:
                "--chunk", str(args.chunk), "--max-seqs", str(args.max_seqs), "--kv", args.kv] + (["--tp"] if args.tp else [])
         if args.mtp:
             cmd += ["--mtp", "--mtp-seqs", str(args.mtp_seqs), "--mtp-max", str(args.mtp_max), "--mtp-k", str(args.mtp_k)]
+        if getattr(args, "worker_mm", False):
+            cmd += ["--mm"]
         cmd += ["--prefix-cache", str(args.prefix_cache), "--prefix-cache-host-gb", str(args.prefix_cache_host_gb),
                 "--prefix-cache-slots", str(args.prefix_cache_slots), "--prefix-cache-min-tokens", str(args.prefix_cache_min_tokens),
                 "--decode-prefill-cost", str(args.decode_prefill_cost),
@@ -377,6 +379,12 @@ def main():
     ap.add_argument("--feed-row-ms", default="0.95,0.0064",
                     help="fed row cost A,B (A + B ms per 1k context): feed only while cheaper than a prefill pass (A 0: off)")
     ap.add_argument("--feed-min", type=int, default=8, help="fed rows per pass at least")
+    ap.add_argument("--vision-threads", type=int, default=0, help="qwen4 images: CPU tower threads (0: no vision support)")
+    ap.add_argument("--vision-cpus", default="", help="pin this process (tower threads) to a CPU list, e.g. 32-39,96-103")
+    ap.add_argument("--max-images", type=int, default=8, help="images per request")
+    ap.add_argument("--max-image-pixels", type=int, default=2359296, help="larger images are downscaled to this many pixels")
+    ap.add_argument("--vision-http", type=int, default=1, help="fetch http(s) image URLs (1/0)")
+    ap.add_argument("--vision-cache-mb", type=int, default=1024, help="encoded image embedding cache")
     ap.add_argument("--keepalive-s", type=float, default=3.0, help="qwen4 SSE: idle seconds before a keep-alive")
     ap.add_argument("--keepalive-mode", default="comment", choices=["comment", "delta"],
                     help="keep-alive form: SSE comment line, or an empty content delta chunk")
@@ -398,6 +406,17 @@ def main():
     if q4:
         stop_ids = q4["chat"].stop_ids
     think_end = tok.convert_tokens_to_ids("</think>")
+    if q4 and args.vision_threads > 0:
+        import qwen4_vision
+        cpus = None
+        if args.vision_cpus:
+            cpus = set()
+            for part in args.vision_cpus.split(","):
+                a, _, b = part.partition("-")
+                cpus |= set(range(int(a), int(b or a) + 1))
+        q4["vision"] = qwen4_vision.VisionManager(args.model, args.vision_threads, cpus, args.max_images, args.max_image_pixels,
+                                                  bool(args.vision_http), args.vision_cache_mb)
+        args.worker_mm = True
     worker = Worker(args)
     if q4:
         q4["worker"] = worker
@@ -428,8 +447,10 @@ def main():
             if self.path in ("/stats", "/metrics"):
                 st = worker.stats()
                 # live scheduler state + rolling throughput at the top level (also kept inside prefix_cache)
-                return self._json(200, {"active": st.get("active", {}), "throughput": st.get("throughput", {}),
-                                        "prefix_cache": st})
+                out = {"active": st.get("active", {}), "throughput": st.get("throughput", {}), "prefix_cache": st}
+                if q4 and q4.get("vision"):
+                    out["vision"] = dict(q4["vision"].stats, cache_images=len(q4["vision"].cache), threads=q4["vision"].tower.threads)
+                return self._json(200, out)
             self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):

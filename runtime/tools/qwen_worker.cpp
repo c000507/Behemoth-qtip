@@ -4,6 +4,8 @@
 // batched decode steps, finished sequences are retired immediately.
 // stdin  (JSON lines): {"id":"r1","tokens":[...],"max_new":N,"temperature":T,"top_p":P,"top_k":K,"seed":S,
 //                       "stop":[ids],
+//                       "mm":[{"start":i,"n":n,"gh":h,"gw":w,"hash":"..","file":"path of bf16 [n][hidden]"}],"mm_pos":"int32 [N][3] file",
+//                       "mm_delta":d (--mm),
 //                       "response_format":{...},"gate":"open|wait","think_close":id}   |   {"cancel":"r1"}
 //                      |   {"check":"c1","response_format":{...}} -> {"id":"c1","check":"ok|error","error":msg}   |   {"stats":"q1"}
 // stdout (JSON lines): {"ready":true,...} once, then {"id":"r1","t":id} per token and
@@ -52,6 +54,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <unistd.h>
 #include <cstdlib>
 #include <deque>
 #include <iostream>
@@ -161,6 +164,15 @@ struct Req {
     std::vector<size_t> points;                 // snapshot positions still ahead (sorted)
     std::vector<std::pair<size_t, int>> taken;  // (position, GPU snapshot entry) not yet inserted
     long save_id = -1;
+    // multimodal (images): token ids of the model stay the placeholder id; `key` (cache identity) swaps every image
+    // placeholder for an id derived from the image hash and the position inside the image
+    std::vector<int> key;
+    std::shared_ptr<const std::vector<uint16_t>> mm_emb;
+    std::vector<behemoth::QwenModel::MmSpan> mm_spans;
+    std::vector<int> mm_pos3;
+    int mm_delta = 0;
+    bool mm_applied = false;
+    double mm_load_ms = 0;
     std::unique_ptr<behemoth::QConstraint> con;  // structured output (response_format), null = unconstrained
     bool feeding = false;  // its last prompt rows went through a decode pass (piggyback)
 };
@@ -287,7 +299,9 @@ int main(int argc, char **argv) {
     std::string model, gpus = "0";
     int chunk = 2048, max_context = 32768, max_seqs = 32;
     long prefill_tokens = -1;
-    int vocab_total = 248320;  // structured outputs: ids covered by tiktoken.model + special ids
+    int vocab_total = 248320;
+    int mm_hidden = 2048;  // multimodal: embedding width (hidden size)
+    bool mm_on = false;  // structured outputs: ids covered by tiktoken.model + special ids
     long kv_tokens = 0;
     bool use_mtp = false;
     int mtp_seqs = 32, mtp_max = 0, mtp_k = 3;
@@ -313,6 +327,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--mtp")) use_mtp = true;
         else if (!std::strcmp(argv[i], "--mtp-seqs")) mtp_seqs = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-max")) mtp_max = std::atoi(next().c_str());
+        else if (!std::strcmp(argv[i], "--mm")) mm_on = true;
         else if (!std::strcmp(argv[i], "--vocab-size")) vocab_total = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp-k")) mtp_k = std::max(1, std::min(3, std::atoi(next().c_str())));
         else if (!std::strcmp(argv[i], "--prefix-cache")) pc_on = std::atoi(next().c_str()) != 0;
@@ -359,6 +374,7 @@ int main(int argc, char **argv) {
         so.mtp_seqs = mtp_seqs;
         if (pc_slots <= 0 || pc_snaps <= 0 || pc_host_gb <= 0) pc_on = false;
         if (pc_on) so.snap_entries = pc_gpu_snaps;
+        if (mm_on) ::setenv("QWEN4_MM", "1", 1);
         behemoth::QwenModel m(model, devs, chunk, max_context, tp, so);
         const bool spec_on = use_mtp && m.has_mtp();
         if (use_mtp && !spec_on) std::fprintf(stderr, "qwen_worker: --mtp but the checkpoint has no MTP head\n");
@@ -521,7 +537,7 @@ int main(int argc, char **argv) {
             for (auto &t : r.taken) pos.push_back(t.first);
             std::sort(pos.begin(), pos.end());
             std::vector<int> rel;
-            auto plan = cache->insert_points(std::span<const int>(r.toks.data(), n), r.lease ? &*r.lease : nullptr, pos, rel);
+            auto plan = cache->insert_points(std::span<const int>(r.key.empty() ? r.toks.data() : r.key.data(), n), r.lease ? &*r.lease : nullptr, pos, rel);
             drain(rel);
             Save sv;
             sv.t0 = now_s();
@@ -896,6 +912,55 @@ int main(int argc, char **argv) {
                         }
                     }
                     r->t_arrive = now_s();
+                    if (j.contains("mm") && j["mm"].is_array() && !j["mm"].empty()) {
+                        try {
+                            const double tl = now_s();
+                            auto emb = std::make_shared<std::vector<uint16_t>>();
+                            const size_t H = size_t(mm_hidden);
+                            std::vector<std::array<int, 3>> grids;
+                            r->key = r->toks;
+                            for (auto &im : j["mm"]) {
+                                const int st = im.at("start"), n = im.at("n"), gh = im.at("gh"), gw = im.at("gw");
+                                if (n != gh * gw || st < 0 || size_t(st + n) > r->toks.size()) throw std::runtime_error("bad mm span");
+                                const std::string file = im.at("file");
+                                FILE *f = std::fopen(file.c_str(), "rb");
+                                if (!f) throw std::runtime_error("cannot open " + file);
+                                const size_t off = emb->size() / H;
+                                emb->resize(emb->size() + size_t(n) * H);
+                                const size_t got = std::fread(emb->data() + off * H, 2, size_t(n) * H, f);
+                                std::fclose(f);
+                                ::unlink(file.c_str());
+                                if (got != size_t(n) * H) throw std::runtime_error("short embedding file " + file);
+                                r->mm_spans.push_back({st, n, int(off)});
+                                grids.push_back({gh, gw, st});
+                                uint64_t h = 1469598103934665603ull;
+                                for (char ch : im.at("hash").get<std::string>()) h = (h ^ uint8_t(ch)) * 1099511628211ull;
+                                for (int k = 0; k < n; ++k) {
+                                    uint64_t x = (h ^ uint64_t(k)) * 0x9E3779B97F4A7C15ull;
+                                    x ^= x >> 29;
+                                    r->key[size_t(st + k)] = int(0x40000000u | uint32_t(x & 0x3fffffffu));
+                                }
+                            }
+                            // M-RoPE positions: computed by the server (qwen4_vision.mrope_positions = transformers get_rope_index)
+                            const size_t N = r->toks.size();
+                            {
+                                const std::string pf = j.at("mm_pos").get<std::string>();
+                                FILE *f = std::fopen(pf.c_str(), "rb");
+                                if (!f) throw std::runtime_error("cannot open " + pf);
+                                r->mm_pos3.resize(N * 3);
+                                const size_t got = std::fread(r->mm_pos3.data(), 4, N * 3, f);
+                                std::fclose(f);
+                                ::unlink(pf.c_str());
+                                if (got != N * 3) throw std::runtime_error("short position file");
+                                r->mm_delta = j.at("mm_delta").get<int>();
+                            }
+                            r->mm_emb = emb;
+                            r->mm_load_ms = (now_s() - tl) * 1e3;
+                        } catch (const std::exception &e) {
+                            emit(json{{"id", r->id}, {"done", "error"}, {"error", std::string("invalid mm input: ") + e.what()}});
+                            continue;
+                        }
+                    }
                     if (r->toks.empty() || int(r->toks.size()) >= max_context || r->max_new < 1) {
                         emit(json{{"id", r->id}, {"done", "error"},
                                   {"error", "prompt empty or longer than max_context (" + std::to_string(max_context) + ")"}});
@@ -922,8 +987,8 @@ int main(int argc, char **argv) {
                 m.seq_start(r.slot);
                 if (cache) {
                     pcs.prompt_tokens += long(r.toks.size());
-                    r.lcp = cache->longest_prefix(r.toks);
-                    auto lease = cache->lookup(r.toks);
+                    r.lcp = cache->longest_prefix(r.key.empty() ? r.toks : r.key);
+                    auto lease = cache->lookup(r.key.empty() ? r.toks : r.key);
                     if (lease) {
                         r.lease = std::move(lease);
                         r.rphase = 1;
@@ -967,7 +1032,7 @@ int main(int argc, char **argv) {
             // through the decode step (no separate prefill pass, whose weight reads cost ~25 ms per pass)
             // (cost check: the rest fed in decode passes vs one prefill pass for it, both predicted)
             auto feedable = [&](const Req &r) {
-                if (feed_max <= 0 || !any_decoding || r.decoding || r.rphase != 0) return false;
+                if (feed_max <= 0 || !any_decoding || r.decoding || r.rphase != 0 || !r.mm_spans.empty()) return false;
                 const double rest = double(r.toks.size() - r.prefilled), ctx = double(r.prefilled);
                 if (rest > double(feed_max)) return false;
                 if (feed_a <= 0) return true;
@@ -1004,6 +1069,10 @@ int main(int argc, char **argv) {
             long rows = 0;
             for (int slot : pre) {
                 Req &r = *running[slot];
+                if (!r.mm_spans.empty() && !r.mm_applied) {  // images: rope table + embedding overrides (after any resume)
+                    m.mm_set(slot, r.mm_emb, r.mm_spans, r.mm_pos3, r.mm_delta);
+                    r.mm_applied = true;
+                }
                 size_t n = std::min<size_t>(size_t(chunk), r.toks.size() - r.prefilled);
                 while (!r.points.empty() && r.points.front() <= r.prefilled) r.points.erase(r.points.begin());
                 if (!r.points.empty()) n = std::min(n, r.points.front() - r.prefilled);  // snapshot there

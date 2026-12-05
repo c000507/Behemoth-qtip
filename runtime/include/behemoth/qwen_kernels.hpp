@@ -2,6 +2,7 @@
 // Qwen3.5 runtime host-side kernel launchers (src/qwen_kernels.hip).
 #include "gpu.hpp"
 #include "qtip.hpp"
+#include "qwen_rope_map.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -51,7 +52,7 @@ void q_qk_norm_rope(uint16_t *q, uint16_t *k, uint16_t *v, uint16_t *G, uint16_t
                     const int *pt = nullptr);  // pt: page table of the sequence (64-token pages)
 void q_qk_norm_rope(uint16_t *q, uint16_t *k, uint16_t *v, uint16_t *G, const QKvCache &kv, int rows, int pos0,
                     int nq, int nkv, int hd, int rot, float theta, const uint16_t *q_norm, const uint16_t *k_norm,
-                    float eps, hipStream_t s, const int *pt = nullptr);
+                    float eps, hipStream_t s, const int *pt = nullptr, int slot = 0, QRopeMap rm = {});
 // out[r][h*hd+d] = softmax(q·K/sqrt(hd)) · V, gated by sigmoid(G); one block per (row, head).
 void q_attn(const uint16_t *q, const uint16_t *kc, const uint16_t *vc, const uint16_t *G,
             uint16_t *out, int rows, int pos0, int nq, int nkv, int hd, float scale, hipStream_t s);

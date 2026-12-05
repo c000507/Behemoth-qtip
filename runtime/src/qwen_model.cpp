@@ -636,6 +636,17 @@ struct QwenStage {
     hipEvent_t ple_ev{};
     bool ple_on = false;
     void q4_ple_reset(int slot);
+    // multimodal (QWEN4_MM=1): M-RoPE map + per-slot embedding overrides
+    QRopeMap rmap;
+    DeviceBuffer<int> rope_tab, rope_len, rope_delta;
+    struct MmSlot {
+        std::shared_ptr<const std::vector<uint16_t>> emb;
+        std::vector<std::array<int, 3>> spans;
+    };
+    std::vector<MmSlot> mm_slots;
+    void mm_set(int slot, std::shared_ptr<const std::vector<uint16_t>> emb, const std::vector<std::array<int, 3>> &spans, const int *pos3,
+                int n, int delta);
+    void mm_reset(int slot);
     DeviceBuffer<uint16_t> q4_fg, q4_fd, q4_fu;                 // final mixer weights
     DeviceBuffer<uint8_t> q4_fd8, q4_fu8;                       // fp8 copies (QWEN4_HC_FP8)
     DeviceBuffer<float> q4_fds, q4_fus;
@@ -769,6 +780,7 @@ struct QwenStage {
     void reset_slot(int slot) {
         if (cfg.q4) {
             q4_ple_reset(slot);
+            mm_reset(slot);
             for (int L = l_begin; L < l_end; ++L)
                 if (layers[size_t(L)].full && layers[size_t(L)].idx_ring.size())
                     HIP_CHECK(hipMemsetAsync(layers[size_t(L)].idx_ring.data() + size_t(slot) * 8 * 128, 0, size_t(8) * 128 * 2, stream));
@@ -2984,6 +2996,15 @@ struct QwenModel::Impl {
             s->reset_slot(slot);
         }
     }
+    void mm_set(int slot, std::shared_ptr<const std::vector<uint16_t>> emb, const std::vector<QwenModel::MmSpan> &spans,
+                const std::vector<int> &pos3, int delta) {
+        std::vector<std::array<int, 3>> sp;
+        for (const auto &x : spans) sp.push_back({x.start, x.n, x.off});
+        for (auto &s : st) {
+            HIP_CHECK(hipSetDevice(s->device));
+            s->mm_set(slot, emb, sp, pos3.data(), int(pos3.size() / 3), delta);
+        }
+    }
     void seq_free(int slot) {
         for (int p : seq_pages[size_t(slot)]) free_pages.push_back(p);
         seq_pages[size_t(slot)].clear();
@@ -3691,6 +3712,10 @@ int QwenModel::page_tokens() const { return QwenStage::PAGE; }
 int QwenModel::topk() const { return QwenStage::TOPK; }
 int QwenModel::seq_len(int slot) const { return impl_->seq_len[size_t(slot)]; }
 void QwenModel::seq_start(int slot) { impl_->seq_start(slot); }
+void QwenModel::mm_set(int slot, std::shared_ptr<const std::vector<uint16_t>> emb, const std::vector<MmSpan> &spans,
+                       const std::vector<int> &pos3, int delta) {
+    impl_->mm_set(slot, std::move(emb), spans, pos3, delta);
+}
 void QwenModel::seq_free(int slot) { impl_->seq_free(slot); }
 bool QwenModel::seq_prefill(int slot, const int *tokens, size_t n, QwenCand *cand) {
     return impl_->seq_prefill(slot, tokens, n, cand);

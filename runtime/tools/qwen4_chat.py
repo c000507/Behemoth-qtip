@@ -17,6 +17,10 @@ boolean, array, object, null; string stays raw), else json.loads when it parses,
 encoding_qwen4.parse_assistant_response_ids does).  Text between/after calls is dropped (as in the reference).
 """
 import ast
+import os
+
+import numpy as np
+import qwen4_vision
 import threading
 import time
 import importlib.util
@@ -543,10 +547,39 @@ def handle_chat(h, ctx, body):
     """Serve one /v1/chat/completions request for a Qwen4 checkpoint.
     h: the BaseHTTPRequestHandler (uses h._json, h.wfile, h.send_*); ctx: dict(chat, worker, name, ...)."""
     chat, worker, name = ctx["chat"], ctx["worker"], ctx["name"]
+    vis = ctx.get("vision")
+    preps, urls = [], []
+    try:
+        urls = qwen4_vision.VisionManager.collect(body.get("messages"))
+        if urls and vis is None:
+            raise qwen4_vision.ImageError("this server was started without vision support (--vision-threads)")
+        if len(urls) > (vis.max_images if vis else 0) and urls:
+            raise qwen4_vision.ImageError(f"too many images: {len(urls)} (max {vis.max_images} per request)")
+        preps = [vis.prepare(u) for u in urls]
+    except qwen4_vision.ImageError as e:
+        return h._json(400, {"error": {"message": f"image: {e}", "type": "invalid_request_error", "param": "messages"}})
     try:
         ids, thinking, tools, parse_tools, prefill = build_request(chat, body)
     except Exception as e:  # noqa: BLE001
         return h._json(400, {"error": {"message": f"template/tokenize: {e}", "type": "invalid_request_error"}})
+    mm = []
+    if preps:  # expand every <|image_pad|> to its token count; spans for the worker
+        pad = chat.tok.tokenize_segment(qwen4_vision.IMAGE_PAD, allow_special=True)[0]
+        if sum(1 for t in ids if t == pad) != len(preps):
+            return h._json(400, {"error": {"message": "image placeholders do not match the image parts", "type": "invalid_request_error"}})
+        out, k = [], 0
+        for t in ids:
+            if t == pad:
+                pr = preps[k]
+                mm.append({"start": len(out), "n": pr["n"], "gh": pr["grid"][1] // 2, "gw": pr["grid"][2] // 2, "hash": pr["hash"]})
+                out.extend([pad] * pr["n"])
+                k += 1
+            else:
+                out.append(t)
+        ids = out
+        if len(ids) + 16 >= worker.max_context:
+            return h._json(400, {"error": {"message": f"prompt of {len(ids)} tokens (images included) exceeds the context {worker.max_context}",
+                                           "type": "invalid_request_error"}})
     max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
     req = {"tokens": ids, "max_new": max_new, "temperature": float(body.get("temperature", 0.6)),
            "top_p": float(body.get("top_p", 0.95)), "top_k": int(body.get("top_k", 20)), "stop": chat.stop_ids}
@@ -641,6 +674,28 @@ def handle_chat(h, ctx, body):
         h.close_connection = True
         threading.Thread(target=keepalive, daemon=True).start()
     info = {}
+    if mm:  # CPU vision tower (cached by image hash); the keep-alive thread covers a long encode
+        t_enc = time.time()
+        try:
+            for ent, pr in zip(mm, preps):
+                ent["file"] = vis.write(vis.encode(pr))
+        except Exception as e:  # noqa: BLE001
+            done_ev.set()
+            if stream:
+                chunk({}, "error")
+                write(b"data: [DONE]\n\n")
+                return
+            return h._json(500, {"error": {"message": f"vision encode failed: {e}", "type": "server_error"}})
+        req["mm"] = mm
+        types = np.zeros(len(ids), dtype=np.int8)
+        for ent in mm:
+            types[ent["start"]: ent["start"] + ent["n"]] = 1
+        pos3, delta = qwen4_vision.mrope_positions(types.tolist(), [(1, e["gh"] * 2, e["gw"] * 2) for e in mm])
+        pf = os.path.join(vis.shm, "pos_" + rid + ".i32")
+        with open(pf, "wb") as f:
+            f.write(np.ascontiguousarray(pos3.T).astype(np.int32).tobytes())
+        req["mm_pos"], req["mm_delta"] = pf, int(delta)
+        print(f"{rid}: {len(mm)} image(s), {sum(e['n'] for e in mm)} visual tokens, vision {1e3 * (time.time() - t_enc):.0f} ms", flush=True)
     try:
         if stream:
             chunk({"role": "assistant", "content": ""})

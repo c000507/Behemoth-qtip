@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+import threading
 import time
 import urllib.request
 
@@ -121,13 +122,21 @@ def mrope_positions(types, grids, merge=2):
 
 # ------------------------------------------------------------------------------------------------ the tower
 class VisionTower:
-    def __init__(self, model_dir, threads=8, cpus=None, rope_theta=None, log=print):
+    def __init__(self, model_dir, threads=8, cpus=None, rope_theta=None, log=print, nice=10):
+        import concurrent.futures
         import torch
         self.torch = torch
-        if cpus:
-            os.sched_setaffinity(0, cpus)
-        torch.set_num_threads(max(1, threads))
         self.threads = threads
+
+        def init_thread():  # the tower runs on this one thread: its OpenMP team inherits the nice value / CPU list
+            if cpus:
+                os.sched_setaffinity(0, cpus)
+            try:
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), nice)
+            except OSError:
+                pass
+            torch.set_num_threads(max(1, threads))
+        self.exec = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="vision", initializer=init_thread)
         with open(os.path.join(model_dir, "config.json")) as f:
             cfg = json.load(f)
         vc = cfg["vision_config"]
@@ -167,7 +176,10 @@ class VisionTower:
         return w
 
     def forward(self, pix, grid):
-        """pix float32 [N, 1536] (merge-block order), grid (t,h,w) -> merged tokens float32 [N/4, out_dim]"""
+        """Runs on the tower thread (capped threads, niced, pinned). pix float32 [N, 1536] (merge-block order), grid (t,h,w) -> merged tokens float32 [N/4, out_dim]"""
+        return self.exec.submit(self._forward, pix, grid).result()
+
+    def _forward(self, pix, grid):
         torch, F = self.torch, self.torch.nn.functional
         w = self.w
         with torch.inference_mode():
@@ -221,3 +233,99 @@ class VisionTower:
         t1 = time.time()
         emb = self.forward(pix, grid)
         return {"emb": emb.numpy(), "grid": grid, "hash": hsh, "prep_ms": (t1 - t0) * 1e3, "ms": (time.time() - t0) * 1e3}
+
+
+# ------------------------------------------------------------------------------------------------ server side
+def to_bf16_bits(a):
+    """float32 numpy -> uint16 bf16 bits, round to nearest even."""
+    x = np.ascontiguousarray(a, dtype=np.float32).view(np.uint32)
+    x = x + 0x7FFF + ((x >> 16) & 1)
+    return (x >> 16).astype(np.uint16)
+
+
+class VisionManager:
+    """Request-level image handling: collects image parts, prepares (decode / resize / patchify -> grid, token count),
+    encodes on the CPU (one at a time, capped threads, LRU cache of the bf16 embeddings by image hash) and writes the
+    embeddings to a shared-memory file the worker reads."""
+
+    def __init__(self, model_dir, threads=8, cpus=None, max_images=8, max_pixels=2359296, allow_http=True, cache_mb=1024,
+                 shm_dir="/dev/shm/q4mm", log=print):
+        import collections
+        import threading
+        self.tower = VisionTower(model_dir, threads=threads, cpus=cpus, log=log)
+        self.max_images, self.allow_http = max_images, allow_http
+        self.max_pixels = min(max_pixels, self.tower.max_pixels_cfg)
+        self.shm = shm_dir
+        os.makedirs(shm_dir, exist_ok=True)
+        self.cache = collections.OrderedDict()  # hash -> (grid, uint16 [n, dim])
+        self.cache_bytes, self.cache_cap = 0, cache_mb << 20
+        self.lock = threading.Lock()  # encodes run one at a time
+        self.clock = threading.Lock()
+        self.log = log
+        self.stats = {"images": 0, "cache_hits": 0, "encode_ms_total": 0.0, "encode_ms_last": 0.0, "tokens_total": 0}
+
+    @staticmethod
+    def collect(messages):
+        """Image urls of the messages in reading order; ImageError for unsupported media parts."""
+        urls = []
+        for m in messages if isinstance(messages, list) else []:
+            c = m.get("content") if isinstance(m, dict) else None
+            if not isinstance(c, list):
+                continue
+            for part in c:
+                if not isinstance(part, dict):
+                    continue
+                ty = part.get("type")
+                if ty in ("image_url", "image"):
+                    v = part.get("image_url", part.get("image"))
+                    url = v.get("url") if isinstance(v, dict) else v
+                    urls.append(url)
+                elif ty in ("video", "video_url", "audio", "audio_url", "input_audio"):
+                    raise ImageError(f"content part type {ty!r} is not supported (images only)")
+        return urls
+
+    def prepare(self, url):
+        raw = load_image_bytes(url, self.allow_http)
+        hsh = hashlib.sha256(raw).hexdigest()[:32]
+        with self.clock:
+            hit = self.cache.get(hsh)
+        if hit is not None:
+            return {"hash": hsh, "grid": hit[0], "n": hit[1].shape[0], "pix": None, "raw": None}
+        pix, grid, _ = preprocess(raw, self.tower.min_pixels, self.max_pixels, self.tower.patch, self.tower.merge, self.tower.tpatch)
+        return {"hash": hsh, "grid": grid, "n": pix.shape[0] // (self.tower.merge ** 2), "pix": pix}
+
+    def encode(self, prep):
+        """-> uint16 [n, dim] (bf16 bits); cached by image hash."""
+        with self.clock:
+            hit = self.cache.get(prep["hash"])
+            if hit is not None:
+                self.cache.move_to_end(prep["hash"])
+                self.stats["cache_hits"] += 1
+                return hit[1]
+        with self.lock:
+            with self.clock:
+                hit = self.cache.get(prep["hash"])
+            if hit is not None:
+                return hit[1]
+            t0 = time.time()
+            emb = to_bf16_bits(self.tower.forward(prep["pix"], prep["grid"]).numpy())
+            ms = (time.time() - t0) * 1e3
+        with self.clock:
+            self.stats["images"] += 1
+            self.stats["encode_ms_total"] += ms
+            self.stats["encode_ms_last"] = ms
+            self.stats["tokens_total"] += emb.shape[0]
+            self.cache[prep["hash"]] = (prep["grid"], emb)
+            self.cache_bytes += emb.nbytes
+            while self.cache_bytes > self.cache_cap and len(self.cache) > 1:
+                _, (_, old) = self.cache.popitem(last=False)
+                self.cache_bytes -= old.nbytes
+        self.log(f"vision: encoded {prep['grid'][1] * 16}x{prep['grid'][2] * 16} -> {emb.shape[0]} tokens in {ms:.0f} ms", flush=True)
+        return emb
+
+    def write(self, emb):
+        import uuid
+        path = os.path.join(self.shm, uuid.uuid4().hex + ".bf16")
+        with open(path, "wb") as f:
+            f.write(emb.tobytes())
+        return path

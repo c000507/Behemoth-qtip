@@ -16,6 +16,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 
+#include "qwen_rope_map.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -49,7 +50,7 @@ void q4s_fill_rows(int *slot, int *pos, int rows, int slot0, int pos0, hipStream
 // Rows already in the launch supply their own raw keys, earlier positions come from the ring: any chunking gives the same bits.
 void q4s_index_append(const uint16_t *qk, int ldqk, const int *slot, const int *pos, int rows, const uint16_t *q_ln,
                       const uint16_t *k_ln, float eps, float theta, const int *ptab, int maxpages, uint16_t *kidx,
-                      uint16_t *ring, uint16_t *qidx, hipStream_t st);
+                      uint16_t *ring, uint16_t *qidx, hipStream_t st, QRopeMap rm = {});
 
 // scores f32 scratch of q4s_select_scratch_bytes(); rows are processed in sub-batches that fit `scratch_bytes` (same bits).
 // rows_per_group T: consecutive rows of one slot scored together against shared keys (decode: 1 or the verify T <= 4;

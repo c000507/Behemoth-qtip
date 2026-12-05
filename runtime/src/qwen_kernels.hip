@@ -305,7 +305,7 @@ void q_sum_slices(const float *partial, int slices, size_t n, float *out, hipStr
 template <bool K8, bool V8>
 __global__ void q_qk_norm_rope_kernel(uint16_t *q, uint16_t *k, uint16_t *v, uint16_t *G, QKvCache kv, int rows,
                                       int pos0, int nq, int nkv, int hd, int rot, float theta, const uint16_t *q_norm,
-                                      const uint16_t *k_norm, float eps, const int *pt) {
+                                      const uint16_t *k_norm, float eps, const int *pt, int slot, QRopeMap rm) {
     int r = blockIdx.x % rows;
     int h = blockIdx.x / rows;
     int d = threadIdx.x;
@@ -332,7 +332,7 @@ __global__ void q_qk_norm_rope_kernel(uint16_t *q, uint16_t *k, uint16_t *v, uin
         float praw = bf2f(vec[d + rot / 2]);
         float psv = praw * inv * (1.0f + bf2f(w[d + rot / 2]));
         float inv_freq = __powf(theta, -2.0f * float(d) / float(rot));
-        float ang = float(pos0 + r) * inv_freq;
+        float ang = qrope_pos(rm, slot, pos0 + r, d % 3) * inv_freq;
         float c = cosf(ang), sn = sinf(ang);
         vec[d] = f2bf(sv * c - psv * sn);
         vec[d + rot / 2] = f2bf(psv * c + sv * sn);
@@ -346,20 +346,20 @@ __global__ void q_qk_norm_rope_kernel(uint16_t *q, uint16_t *k, uint16_t *v, uin
 }
 void q_qk_norm_rope(uint16_t *q, uint16_t *k, uint16_t *v, uint16_t *G, const QKvCache &kv, int rows, int pos0,
                     int nq, int nkv, int hd, int rot, float theta, const uint16_t *q_norm, const uint16_t *k_norm,
-                    float eps, hipStream_t s, const int *pt) {
+                    float eps, hipStream_t s, const int *pt, int slot, QRopeMap rm) {
     const unsigned grid = unsigned((nq + 2 * nkv) * rows);
     if (kv.k8() && kv.v8())
         q_qk_norm_rope_kernel<true, true><<<grid, hd, 0, s>>>(q, k, v, G, kv, rows, pos0, nq, nkv, hd, rot, theta,
-                                                              q_norm, k_norm, eps, pt);
+                                                              q_norm, k_norm, eps, pt, slot, rm);
     else if (kv.k8())
         q_qk_norm_rope_kernel<true, false><<<grid, hd, 0, s>>>(q, k, v, G, kv, rows, pos0, nq, nkv, hd, rot, theta,
-                                                               q_norm, k_norm, eps, pt);
+                                                               q_norm, k_norm, eps, pt, slot, rm);
     else if (kv.v8())
         q_qk_norm_rope_kernel<false, true><<<grid, hd, 0, s>>>(q, k, v, G, kv, rows, pos0, nq, nkv, hd, rot, theta,
-                                                               q_norm, k_norm, eps, pt);
+                                                               q_norm, k_norm, eps, pt, slot, rm);
     else
         q_qk_norm_rope_kernel<false, false><<<grid, hd, 0, s>>>(q, k, v, G, kv, rows, pos0, nq, nkv, hd, rot, theta,
-                                                                q_norm, k_norm, eps, pt);
+                                                                q_norm, k_norm, eps, pt, slot, rm);
     HIP_CHECK(hipGetLastError());
 }
 void q_qk_norm_rope(uint16_t *q, uint16_t *k, uint16_t *v, uint16_t *G, uint16_t *kc, uint16_t *vc,

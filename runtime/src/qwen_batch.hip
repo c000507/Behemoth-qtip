@@ -2063,7 +2063,7 @@ __global__ __launch_bounds__(256) void rope_b_kernel(const float *__restrict__ z
                                                      uint16_t *__restrict__ G, QKvCache kv, const int *__restrict__ meta, int bmax,
                                                      const int *__restrict__ ptab, int maxpages, int nq, int nkv, int rot,
                                                      float theta, const uint16_t *__restrict__ q_norm,
-                                                     const uint16_t *__restrict__ k_norm, float eps) {
+                                                     const uint16_t *__restrict__ k_norm, float eps, QRopeMap rm) {
     constexpr int hd = 256;
     const int h = blockIdx.x, b = blockIdx.y, d = threadIdx.x;
     const int slot = meta[bmax + b], pos = meta[2 * bmax + b];
@@ -2091,12 +2091,12 @@ __global__ __launch_bounds__(256) void rope_b_kernel(const float *__restrict__ z
     float o;
     if (d < rot / 2) {
         const float inv_freq = __powf(theta, -2.0f * float(d) / float(rot));
-        const float ang = float(pos) * inv_freq;
+        const float ang = qrope_pos(rm, slot, pos, d % 3) * inv_freq;
         o = sv * cosf(ang) - sh[d + rot / 2] * sinf(ang);
     } else if (d < rot) {
         const int dd = d - rot / 2;
         const float inv_freq = __powf(theta, -2.0f * float(dd) / float(rot));
-        const float ang = float(pos) * inv_freq;
+        const float ang = qrope_pos(rm, slot, pos, dd % 3) * inv_freq;
         o = sv * cosf(ang) + sh[dd] * sinf(ang);
     } else {
         o = sv;
@@ -2562,11 +2562,11 @@ __global__ __launch_bounds__(1024) void topk_kernel(const float *__restrict__ lo
 
 void q_rope_b(const float *z, int Wf, uint16_t *qout, uint16_t *G, const QKvCache &kv, const int *meta, int bmax, int B,
               const int *ptab, int maxpages, int nq, int nkv, int hd, int rot, float theta, const uint16_t *q_norm,
-              const uint16_t *k_norm, float eps, hipStream_t st) {
+              const uint16_t *k_norm, float eps, hipStream_t st, QRopeMap rm) {
     if (hd != 256) throw std::runtime_error("q_rope_b: head dim 256 only");
     const dim3 grid{unsigned(nq + nkv), unsigned(B)};
 #define ROPE_B(K8, V8) \
-    rope_b_kernel<K8, V8><<<grid, 256, 0, st>>>(z, Wf, qout, G, kv, meta, bmax, ptab, maxpages, nq, nkv, rot, theta, q_norm, k_norm, eps)
+    rope_b_kernel<K8, V8><<<grid, 256, 0, st>>>(z, Wf, qout, G, kv, meta, bmax, ptab, maxpages, nq, nkv, rot, theta, q_norm, k_norm, eps, rm)
     if (kv.k8() && kv.v8()) ROPE_B(true, true);
     else if (kv.k8()) ROPE_B(true, false);
     else if (kv.v8()) ROPE_B(false, true);
@@ -2576,11 +2576,11 @@ void q_rope_b(const float *z, int Wf, uint16_t *qout, uint16_t *G, const QKvCach
 }
 void q_rope_b(const float *z, int Wf, uint16_t *qout, uint16_t *G, uint16_t *kc, uint16_t *vc, const int *meta, int bmax,
               int B, const int *ptab, int maxpages, int nq, int nkv, int hd, int rot, float theta, const uint16_t *q_norm,
-              const uint16_t *k_norm, float eps, hipStream_t st) {
+              const uint16_t *k_norm, float eps, hipStream_t st, QRopeMap rm) {
     QKvCache kv;
     kv.k = kc;
     kv.v = vc;
-    q_rope_b(z, Wf, qout, G, kv, meta, bmax, B, ptab, maxpages, nq, nkv, hd, rot, theta, q_norm, k_norm, eps, st);
+    q_rope_b(z, Wf, qout, G, kv, meta, bmax, B, ptab, maxpages, nq, nkv, hd, rot, theta, q_norm, k_norm, eps, st, rm);
 }
 constexpr int ASPLIT_MIN = 128;  // smallest split of q_attn_bt (q_attn_b_split)
 size_t q_attn_b_scratch(int bmax, int nq, int max_context) {

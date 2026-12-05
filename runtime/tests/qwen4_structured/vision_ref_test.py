@@ -51,4 +51,21 @@ for raw in imgs:
     print(f"  merged {tuple(a.shape)}: max abs err {(a - b).abs().max():.3e} (ref max {b.abs().max():.2f}), min cos {cos.min():.6f}, mean cos {cos.mean():.6f}; ours {tm:.2f}s ref {tr:.2f}s")
     ok = pd < 1e-5 and cos.min() > 0.9999
     bad += not ok; print("  PASS" if ok else "  FAIL")
+# M-RoPE positions vs transformers get_rope_index (text, image, text, image, text)
+import types
+from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeModel
+stub = types.SimpleNamespace(config=cfg)
+stub.get_vision_position_ids = lambda *a, **k: Qwen4MoeModel.get_vision_position_ids(stub, *a, **k)
+for grids, layout in [([(1, 4, 6), (1, 10, 4)], [7, "i", 5, "i", 9]), ([(1, 8, 8)], ["i", 3]), ([], [11])]:
+    toks = []; types_ = []; gi = 0
+    for el in layout:
+        if el == "i":
+            t, h, w = grids[gi]; gi += 1; n = h * w // 4; toks += [1] * n; types_ += [1] * n
+        else:
+            toks += [2] * el; types_ += [0] * el
+    ids = torch.tensor([toks]); mt = torch.tensor([types_], dtype=torch.int32)
+    pos, deltas = Qwen4MoeModel.get_rope_index(stub, ids, mt, image_grid_thw=torch.tensor(grids) if grids else None)
+    mine, d = qv.mrope_positions(types_, grids)
+    ok = (pos[:, 0].numpy() == mine).all() and int(deltas[0, 0]) == d
+    print("mrope positions", layout, "PASS" if ok else f"FAIL (delta ref {int(deltas[0,0])} ours {d})"); bad += not ok
 sys.exit(1 if bad else 0)

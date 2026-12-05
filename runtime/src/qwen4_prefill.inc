@@ -131,10 +131,10 @@ void QwenStage::forward_layers_q4_split(const int *tokens_h, int rows, const std
                 int *rs = q4_rslot.data() + g0, *rp = q4_rpos.data() + g0;
                 q4s_fill_rows(rs, rp, sg.n, sg.slot, sg.pos0, stream);
                 q4s_index_append(q4_qkb.data() + g0 * 640, 640, rs, rp, sg.n, w.idx_qln.data(), w.idx_kln.data(), c.eps, c.theta, ptab_d.data(),
-                                 maxpages, w.kidx.data(), w.idx_ring.data(), q4_qidx.data() + g0 * 512, stream);
+                                 maxpages, w.kidx.data(), w.idx_ring.data(), q4_qidx.data() + g0 * 512, stream, rmap);
                 const int *spt = ptab_d.data() + size_t(sg.slot) * maxpages;
                 q_qk_norm_rope(q.data() + g0 * Wq, k.data() + g0 * Wk, v.data() + g0 * Wk, gate.data() + g0 * A, kvc(w), sg.n, sg.pos0, c.nq, c.nkv,
-                               c.hd, c.rot_dim, c.theta, w.q_norm.data(), w.k_norm.data(), c.eps, stream, spt);
+                               c.hd, c.rot_dim, c.theta, w.q_norm.data(), w.k_norm.data(), c.eps, stream, spt, sg.slot, rmap);
                 q4s_select(q4_qidx.data() + g0 * 512, rs, rp, sg.n, 16, ptab_d.data(), maxpages, w.kidx.data(), c.max_context, q4_sel_scr.data(),
                            q4_sel_scr_bytes, q4_sel.data() + g0 * 512, stream);
                 Q4sQView qv;

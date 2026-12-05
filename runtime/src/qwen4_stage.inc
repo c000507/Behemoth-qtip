@@ -314,12 +314,41 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
 
 // per-slot PLE state: hash context (host) + 9-row conv history (device); called from alloc_pools
 void QwenStage::q4_alloc_slots(int slots) {
+    if (std::getenv("QWEN4_MM")) {  // multimodal: per-slot M-RoPE table / delta + embedding overrides
+        const long rmax = cfg.max_context;
+        rope_tab.resize(size_t(slots) * size_t(rmax) * 3);
+        rope_len.resize(size_t(slots));
+        rope_delta.resize(size_t(slots));
+        HIP_CHECK(hipMemset(rope_len.data(), 0, rope_len.bytes()));
+        HIP_CHECK(hipMemset(rope_delta.data(), 0, rope_delta.bytes()));
+        rmap = QRopeMap{rope_tab.data(), rope_len.data(), rope_delta.data(), int(rmax)};
+        mm_slots.assign(size_t(slots), MmSlot{});
+    }
     if (!ple_on) return;
     ple_hslots.resize(size_t(slots) * 9 * 4 * cfg.hidden);
     HIP_CHECK(hipMemset(ple_hslots.data(), 0, ple_hslots.bytes()));
     ple_sts.assign(size_t(slots), q4::PleSeqState(ple_host->hash()));
     ple_pend.resize(size_t(slots) * 4 * 4 * cfg.hidden);
     ple_pend_tok.assign(size_t(slots), {});
+}
+// multimodal slot state: rope table (3 positions per prompt token) + delta for the tokens after the prompt, and the image
+// embeddings (bf16 rows, overwrite the token embeddings at the spans' positions during prefill). Called with a fresh slot.
+void QwenStage::mm_set(int slot, std::shared_ptr<const std::vector<uint16_t>> emb, const std::vector<std::array<int, 3>> &spans,
+                       const int *pos3, int n, int delta) {
+    if (!rmap.tab) throw std::runtime_error("multimodal input needs QWEN4_MM=1 (worker --mm)");
+    if (n > rmap.rmax) throw std::runtime_error("multimodal prompt longer than max_context");
+    HIP_CHECK(hipMemcpyAsync(rope_tab.data() + size_t(slot) * size_t(rmap.rmax) * 3, pos3, size_t(n) * 12, hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(rope_len.data() + slot, &n, 4, hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(rope_delta.data() + slot, &delta, 4, hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipStreamSynchronize(stream));  // host arguments are stack / caller memory
+    mm_slots[size_t(slot)] = MmSlot{std::move(emb), spans};
+}
+void QwenStage::mm_reset(int slot) {
+    if (!rmap.tab || slot < 0 || size_t(slot) >= mm_slots.size()) return;
+    static const int zero = 0;
+    HIP_CHECK(hipMemcpyAsync(rope_len.data() + slot, &zero, 4, hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(rope_delta.data() + slot, &zero, 4, hipMemcpyHostToDevice, stream));
+    mm_slots[size_t(slot)] = MmSlot{};
 }
 void QwenStage::q4_ple_reset(int slot) {
     if (!ple_on || slot < 0 || size_t(slot) >= ple_sts.size()) return;
@@ -391,6 +420,17 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
     if (rows > chunk) throw std::runtime_error("qwen4: rows > chunk");
     HIP_CHECK(hipMemcpyAsync(tokens_d.data(), tokens_h, size_t(rows) * 4, hipMemcpyHostToDevice, stream));
     q_embed_gather(embed.data(), tokens_d.data(), state.data(), rows, H, stream);
+    if (!mm_slots.empty())  // image rows: the vision embeddings replace the placeholder token embeddings
+        for (const Seg &sg : sv) {
+            const MmSlot &ms = mm_slots[size_t(sg.slot)];
+            if (!ms.emb) continue;
+            for (const auto &sp : ms.spans) {  // {abs start, n, row offset in the embedding table}
+                const int a = std::max(sp[0], sg.pos0), b = std::min(sp[0] + sp[1], sg.pos0 + sg.n);
+                if (a >= b) continue;
+                HIP_CHECK(hipMemcpyAsync(state.data() + size_t(sg.row0 + (a - sg.pos0)) * H, ms.emb->data() + size_t(sp[2] + (a - sp[0])) * H,
+                                         size_t(b - a) * H * 2, hipMemcpyHostToDevice, stream));
+            }
+        }
     q4_hc_expand(state.data(), layers[size_t(l_begin)].hca_g.data(), rows, q4_r.data(), q4_xn.data(), stream);
     q4_chk(stream, tp_rank, -1, "expand r", q4_r.data(), size_t(rows) * 4 * H, false);
     const char *dump = std::getenv("QWEN_DUMP_LAYERS");
@@ -421,11 +461,11 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
                 int *rs = q4_rslot.data() + sg.row0, *rp = q4_rpos.data() + sg.row0;
                 q4s_fill_rows(rs, rp, sg.n, sg.slot, sg.pos0, stream);
                 q4s_index_append(q4_qkb.data() + size_t(sg.row0) * 640, 640, rs, rp, sg.n, w.idx_qln.data(), w.idx_kln.data(), c.eps, c.theta,
-                                 ptab_d.data(), maxpages, w.kidx.data(), w.idx_ring.data(), q4_qidx.data() + size_t(sg.row0) * 512, stream);
+                                 ptab_d.data(), maxpages, w.kidx.data(), w.idx_ring.data(), q4_qidx.data() + size_t(sg.row0) * 512, stream, rmap);
                 const int *spt = ptab_d.data() + size_t(sg.slot) * maxpages;
                 q_qk_norm_rope(q.data() + size_t(sg.row0) * Wq, k.data() + size_t(sg.row0) * Wk, v.data() + size_t(sg.row0) * Wk,
                                gate.data() + size_t(sg.row0) * A, kvc(w), sg.n, sg.pos0, c.nq, c.nkv, c.hd, c.rot_dim, c.theta,
-                               w.q_norm.data(), w.k_norm.data(), c.eps, stream, spt);
+                               w.q_norm.data(), w.k_norm.data(), c.eps, stream, spt, sg.slot, rmap);
                 q4s_select(q4_qidx.data() + size_t(sg.row0) * 512, rs, rp, sg.n, 16, ptab_d.data(), maxpages, w.kidx.data(), c.max_context,
                            q4_sel_scr.data(), q4_sel_scr_bytes, q4_sel.data() + size_t(sg.row0) * 512, stream);
                 Q4sQView qv;
@@ -536,9 +576,9 @@ void QwenStage::q4_mtp_layer_decode(int B, bool kv_only) {
     gemv(w.idx_lin, q4_mixed.data(), H, q4_zidx.data(), 640);
     q_f32_to_bf16(q4_zidx.data(), q4_qkb.data(), long(B) * 640, stream);
     q4s_index_append(q4_qkb.data(), 640, meta + bmax, meta + 2 * bmax, B, w.idx_qln.data(), w.idx_kln.data(), c.eps, c.theta, ptab_d.data(), maxpages,
-                     w.kidx.data(), w.idx_ring.data(), q4_qidx.data(), stream);
+                     w.kidx.data(), w.idx_ring.data(), q4_qidx.data(), stream, rmap);
     q_rope_b(z.data(), Wf, bq.data(), bG.data(), kvc(w), meta, bmax, B, ptab_d.data(), maxpages, c.nq, c.nkv, c.hd, c.rot_dim, c.theta, w.q_norm.data(),
-             w.k_norm.data(), c.eps, stream);
+             w.k_norm.data(), c.eps, stream, rmap);
     if (kv_only) return;
     q4s_select(q4_qidx.data(), meta + bmax, meta + 2 * bmax, B, 1, ptab_d.data(), maxpages, w.kidx.data(), c.max_context, q4_sel_scr.data(),
                q4_sel_scr_bytes, q4_sel.data(), stream);
@@ -589,10 +629,10 @@ void QwenStage::q4_mtp_prefill_rows(const int *tokens_h, int rows, const std::ve
         int *rs = q4_rslot.data() + sg.row0, *rp = q4_rpos.data() + sg.row0;
         q4s_fill_rows(rs, rp, sg.n, sg.slot, sg.pos0, stream);
         q4s_index_append(q4_qkb.data() + size_t(sg.row0) * 640, 640, rs, rp, sg.n, mtpw.idx_qln.data(), mtpw.idx_kln.data(), c.eps, c.theta, ptab_d.data(),
-                         maxpages, mtpw.kidx.data(), mtpw.idx_ring.data(), q4_qidx.data() + size_t(sg.row0) * 512, stream);
+                         maxpages, mtpw.kidx.data(), mtpw.idx_ring.data(), q4_qidx.data() + size_t(sg.row0) * 512, stream, rmap);
         q_qk_norm_rope(q.data() + size_t(sg.row0) * Wq, k.data() + size_t(sg.row0) * Wk, v.data() + size_t(sg.row0) * Wk, gate.data() + size_t(sg.row0) * A,
                        kvc(mtpw), sg.n, sg.pos0, c.nq, c.nkv, c.hd, c.rot_dim, c.theta, mtpw.q_norm.data(), mtpw.k_norm.data(), c.eps, stream,
-                       ptab_d.data() + size_t(sg.slot) * maxpages);
+                       ptab_d.data() + size_t(sg.slot) * maxpages, sg.slot, rmap);
     }
     HIP_CHECK(hipStreamSynchronize(stream));  // nt (pageable) consumed
 }
@@ -696,9 +736,9 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
             gemv(w.f_qkv, q4_mixed.data(), H, z.data(), Wf);
             gemv_bf(w.idx_lin, q4_mixed.data(), H, q4_qkb.data(), 640, nullptr);  // bf16 straight out (same rounding as the f32 -> bf16 launch it replaces)
             q4s_index_append(q4_qkb.data(), 640, meta + bmax, meta + 2 * bmax, B, w.idx_qln.data(), w.idx_kln.data(), c.eps, c.theta, ptab_d.data(),
-                             maxpages, w.kidx.data(), w.idx_ring.data(), q4_qidx.data(), stream);
+                             maxpages, w.kidx.data(), w.idx_ring.data(), q4_qidx.data(), stream, rmap);
             q_rope_b(z.data(), Wf, bq.data(), bG.data(), kvc(w), meta, bmax, B, ptab_d.data(), maxpages, c.nq, c.nkv, c.hd, c.rot_dim, c.theta,
-                     w.q_norm.data(), w.k_norm.data(), c.eps, stream);
+                     w.q_norm.data(), w.k_norm.data(), c.eps, stream, rmap);
             q4s_select(q4_qidx.data(), meta + bmax, meta + 2 * bmax, B, TT, ptab_d.data(), maxpages, w.kidx.data(), c.max_context, q4_sel_scr.data(),
                        q4_sel_scr_bytes, q4_sel.data(), stream);
             Q4sQView qv;

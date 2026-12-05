@@ -49,7 +49,7 @@ __global__ void fill_rows_kernel(int *slot, int *pos, int rows, int slot0, int p
 __global__ __launch_bounds__(128) void idx_key_kernel(const uint16_t *__restrict__ qk, int ldqk, const int *__restrict__ slot,
                                                       const int *__restrict__ pos, const uint16_t *__restrict__ k_ln, float eps,
                                                       float theta, const int *__restrict__ ptab, int maxpages,
-                                                      uint16_t *__restrict__ kidx, const uint16_t *__restrict__ ring) {
+                                                      uint16_t *__restrict__ kidx, const uint16_t *__restrict__ ring, QRopeMap rm) {
     const int r = blockIdx.x, d = threadIdx.x;
     const int p = pos[r];
     if ((p & 3) != 3) return;
@@ -75,7 +75,7 @@ __global__ __launch_bounds__(128) void idx_key_kernel(const uint16_t *__restrict
     float o = y;
     if (d < 64) {
         const int j = d & 31;
-        const float ang = float(p0) * powf(theta, -float(j) / 32.0f);
+        const float ang = qrope_pos(rm, s, p0, j % 3) * powf(theta, -float(j) / 32.0f);
         const float c = cosf(ang), sn = sinf(ang);
         o = d < 32 ? y * c - sh[d + 32] * sn : y * c + sh[d - 32] * sn;
     }
@@ -87,7 +87,7 @@ __global__ __launch_bounds__(128) void idx_key_kernel(const uint16_t *__restrict
 __global__ __launch_bounds__(160) void idx_q_kernel(const uint16_t *__restrict__ qk, int ldqk, const int *__restrict__ slot,
                                                     const int *__restrict__ pos, int rows, const uint16_t *__restrict__ q_ln,
                                                     float eps, float theta, uint16_t *__restrict__ qidx,
-                                                    uint16_t *__restrict__ ring) {
+                                                    uint16_t *__restrict__ ring, QRopeMap rm) {
     const int r = blockIdx.x, wave = threadIdx.x >> 5, l = threadIdx.x & 31;
     const int p = pos[r], s = slot[r];
     if (wave == 4) {
@@ -108,7 +108,7 @@ __global__ __launch_bounds__(160) void idx_q_kernel(const uint16_t *__restrict__
     float y[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) y[i] = rbf(x[i] * inv * (1.0f + bf(q_ln[l + 32 * i])));
-    const float ang = float(p) * powf(theta, -float(l) / 32.0f);
+    const float ang = qrope_pos(rm, s, p, l % 3) * powf(theta, -float(l) / 32.0f);
     const float c = cosf(ang), sn = sinf(ang);
     uint16_t *dst = qidx + (long(r) * Q4S_IDX_HEADS + wave) * KD;
     dst[l] = tobf(y[0] * c - y[1] * sn);
@@ -593,11 +593,11 @@ void q4s_fill_rows(int *slot, int *pos, int rows, int slot0, int pos0, hipStream
 
 void q4s_index_append(const uint16_t *qk, int ldqk, const int *slot, const int *pos, int rows, const uint16_t *q_ln,
                       const uint16_t *k_ln, float eps, float theta, const int *ptab, int maxpages, uint16_t *kidx, uint16_t *ring,
-                      uint16_t *qidx, hipStream_t st) {
+                      uint16_t *qidx, hipStream_t st, QRopeMap rm) {
     if (rows <= 0) return;
-    idx_key_kernel<<<unsigned(rows), 128, 0, st>>>(qk, ldqk, slot, pos, k_ln, eps, theta, ptab, maxpages, kidx, ring);
+    idx_key_kernel<<<unsigned(rows), 128, 0, st>>>(qk, ldqk, slot, pos, k_ln, eps, theta, ptab, maxpages, kidx, ring, rm);
     HIP_CHECK(hipGetLastError());
-    idx_q_kernel<<<unsigned(rows), 160, 0, st>>>(qk, ldqk, slot, pos, rows, q_ln, eps, theta, qidx, ring);
+    idx_q_kernel<<<unsigned(rows), 160, 0, st>>>(qk, ldqk, slot, pos, rows, q_ln, eps, theta, qidx, ring, rm);
     HIP_CHECK(hipGetLastError());
 }
 
