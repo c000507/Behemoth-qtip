@@ -143,6 +143,7 @@ static void spec_greedy(behemoth::QwenModel &m, const std::vector<int> &slots, s
 int main(int argc, char **argv) {
     bool tp = false, mtp = false;
     int mtp_test = 0, mtp_seqs = 16;
+    std::vector<std::pair<int, std::string>> mtp_specs;  // --mtp-test is repeatable
     int prefix_test = 0, prefix_split = 0;
     struct PTest {
         int n, p;
@@ -251,7 +252,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--decode-ppl")) decode_ppl = std::atoi(next().c_str());
         else if (!std::strcmp(argv[i], "--mtp")) mtp = true;
         else if (!std::strcmp(argv[i], "--mtp-seqs")) mtp_seqs = std::atoi(next().c_str());
-        else if (!std::strcmp(argv[i], "--mtp-test")) { mtp_test = std::atoi(next().c_str()); mtp_file = next(); }
+        else if (!std::strcmp(argv[i], "--mtp-test")) { mtp_test = std::atoi(next().c_str()); mtp_file = next(); mtp_specs.push_back({mtp_test, mtp_file}); }
         else if (!std::strcmp(argv[i], "--bench-file")) bench_file = next();
         else if (!std::strcmp(argv[i], "--prefix-test")) {  // repeatable
             PTest t;
@@ -1244,6 +1245,10 @@ int main(int argc, char **argv) {
                 m.seq_free(2);
                 std::printf("prefix test N %d P %d: %s\n", N, P, fails ? "FAILED" : "all passed");
             }
+            for (const auto &mtp_sp : mtp_specs) {
+            mtp_test = mtp_sp.first;
+            mtp_file = mtp_sp.second;
+            std::printf("== mtp-test group %d x %s\n", mtp_test, mtp_file.c_str());
             if (mtp_test > 0 && m.has_mtp()) {  // greedy MTP speculative == greedy plain (alone and batched)
                 std::vector<behemoth::QwenCand> cand(static_cast<size_t>(K));
                 std::vector<std::vector<int>> prompts;
@@ -1346,6 +1351,7 @@ int main(int argc, char **argv) {
                     compare(spec, "batched", ss, behemoth_now() - t0);
                     for (int p = 0; p < n; ++p) m.seq_free(p);
                 }
+            }
             }
             return 0;
         }
