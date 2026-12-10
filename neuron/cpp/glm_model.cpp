@@ -447,8 +447,11 @@ class GlmModel final : public Backend {
             check(nrt_add_tensor_to_tensor_set(out, ("output" + std::to_string(s + 1)).c_str(), bind(g.states[s]).t), "add state output");
         return sets[key] = {in, out};
     }
-    std::pair<nrt_tensor_set_t *, nrt_tensor_set_t *> head_set(const Graph &h, int R, int Q, int r) {
-        auto key = std::make_tuple(&h, R * 1000 + Q, 0, r);
+    // The head reads residual buffer `parity`: the one the last layer launch wrote. Every launch writes x[1 - parity] and
+    // flips it, so after an odd number of launches (fused layer NEFFs with an odd layer count, or a plan mixing fused
+    // and sub-block layers) the final residual is in x[1], not x[0].
+    std::pair<nrt_tensor_set_t *, nrt_tensor_set_t *> head_set(const Graph &h, int R, int Q, int parity, int r) {
+        auto key = std::make_tuple(&h, R * 1000 + Q, parity, r);
         std::lock_guard lock(sets_mutex);
         if (auto it = sets.find(key); it != sets.end())
             return it->second;
@@ -459,7 +462,7 @@ class GlmModel final : public Backend {
         check(nrt_allocate_tensor_set(&out), "set");
         for (size_t i = 0; i < h.inputs.size(); ++i) {
             const auto &n = h.inputs[i];
-            const Dev &d = n == "x" ? st.x[0] : n == "rows" ? st.rows.at(h.S) : rank.t.at("head." + n);
+            const Dev &d = n == "x" ? st.x[parity] : n == "rows" ? st.rows.at(h.S) : rank.t.at("head." + n);
             if (d.bytes != h.input_bytes[i])
                 throw std::runtime_error("GLM: head input " + n + " size mismatch");
             check(nrt_add_tensor_to_tensor_set(in, ("input" + std::to_string(i)).c_str(), d.t), "add head input");
@@ -625,7 +628,7 @@ class GlmModel final : public Backend {
                 put(st.slot, L.slot.data(), L.slot.size() * 8);
                 for (const auto &[width, t] : tables)
                     put(st.table.at(width), t.data(), t.size() * 8);
-                int parity = 0;
+                int parity = 0; // the residual buffer the next launch reads (the embedding is in x[0])
                 for (int l = 0; l < layers; ++l)
                     for (const Graph *g : plan[size_t(l)]) {
                         auto [in, o] = layer_set(*g, l, parity, r);
@@ -635,7 +638,7 @@ class GlmModel final : public Backend {
                 const auto t1 = Clock::now();
                 if (head) {
                     put(st.rows.at(head->S), rows.data(), rows.size() * 8);
-                    auto [in, o] = head_set(*head, L.R, L.Q, r);
+                    auto [in, o] = head_set(*head, L.R, L.Q, parity, r);
                     check(nrt_execute(head->model[size_t(r)], in, o), "head execute");
                     out[size_t(r)].resize(size_t(head->S) * size_t(vocab_shard));
                     check(nrt_tensor_read(st.logits.at(head->S).t, out[size_t(r)].data(), 0, out[size_t(r)].size() * 4), "read logits");

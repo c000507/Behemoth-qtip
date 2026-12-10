@@ -227,6 +227,7 @@ struct Part {
 struct Model {
     std::unique_ptr<neuron::Backend> b;
     float total_weight = 0;
+    bool kda = false, mla = false; // the model has such layers (else the fake graphs leave x[1], x[4] / x[2] at 0)
 };
 Model open(const Fixture &fx) {
     neuron::ModelOptions o;
@@ -234,8 +235,11 @@ Model open(const Fixture &fx) {
     o.neff_dir = fx.neffs;
     o.verbose = false;
     Model m{neuron::make_glm_backend(o), 0.f};
-    for (size_t l = 0; l < fx.layers.size(); ++l)
+    for (size_t l = 0; l < fx.layers.size(); ++l) {
         m.total_weight += layer_weight(int(l), false) + layer_weight(int(l), true);
+        m.kda |= fx.layers[l].attn == "kda";
+        m.mla |= fx.layers[l].attn == "mla";
+    }
     return m;
 }
 // Runs one step; returns per sampled token: the 5 logits, and appends the tokens to each sequence's history.
@@ -277,7 +281,7 @@ std::vector<float> expect(const Model &m, const std::vector<int> &h, size_t p) {
     float sum = 0;
     for (size_t i = 0; i <= p; ++i)
         sum += float(h[i]);
-    return {m.total_weight, sum, sum, float(h[p]), float(p + 1)};
+    return {m.total_weight, m.kda ? sum : 0.f, m.mla ? sum : 0.f, float(h[p]), m.kda ? float(p + 1) : 0.f};
 }
 bool same(const std::vector<float> &a, const std::vector<float> &b, const char *what) {
     if (a == b)
@@ -313,6 +317,40 @@ void sub_block_mode() {
     Seq a{{17, 3, 29, 8}, {}};
     prompt_and_decode(m, a, {5, 9, 2, 11, 4, 6}, 30, "sub-block mode");
     cleanup(fx);
+}
+
+void fused_parity() {
+    // fused layer NEFFs: one launch per layer, so an odd layer count leaves the final residual in buffer 1
+    for (int n : {3, 4, 1}) {
+        std::vector<LayerKind> layers;
+        for (int l = 0; l < n; ++l)
+            layers.push_back({l % 2 ? "mla" : "kda", "dense"});
+        auto fx = make_fixture("fused" + std::to_string(n), layers, buckets({"layer_kda_dense", "layer_mla_dense"}, {1, 2}, {4}, {2, 4}));
+        auto m = open(fx);
+        Seq a{{12, 5, 20}, {}};
+        fake_nrt::reset();
+        prompt_and_decode(m, a, {7, 3, 9, 1, 2}, 6, ("fused layers, " + std::to_string(n) + " layers").c_str());
+        CHECK(launches("kda") == 0 && launches("layer_kda_dense") == (n + 1) / 2 * 8);
+        cleanup(fx);
+    }
+    // a mixed plan: layer 0 fused, layer 1 (mla + moe) has no fused NEFF -> 3 launches per step
+    auto fx = make_fixture("mixed", {{"kda", "dense"}, {"mla", "moe"}}, buckets({"layer_kda_dense", "mla", "moe"}, {1, 2}, {4}, {2, 4}));
+    auto m = open(fx);
+    Seq a{{9, 4, 1}, {}};
+    prompt_and_decode(m, a, {2, 4, 6, 8, 10, 12}, 5, "mixed fused / sub-block plan");
+    cleanup(fx);
+    // NEURON_LAYERS=3 on a 4-layer fused model (reduced runs)
+    auto fy = make_fixture("fused_env", {{"kda", "dense"}, {"mla", "dense"}, {"kda", "dense"}, {"mla", "dense"}},
+                           buckets({"layer_kda_dense", "layer_mla_dense"}, {1}, {4}, {2}));
+    setenv("NEURON_LAYERS", "3", 1);
+    auto m3 = open(fy);
+    unsetenv("NEURON_LAYERS");
+    m3.total_weight = 0;
+    for (int l = 0; l < 3; ++l)
+        m3.total_weight += layer_weight(l, false) + layer_weight(l, true);
+    Seq b{{3, 7}, {}};
+    prompt_and_decode(m3, b, {1, 5, 3}, 3, "NEURON_LAYERS=3 of 4, fused");
+    cleanup(fy);
 }
 
 void slots_pages_spill() {
@@ -367,7 +405,7 @@ void bucket_selection() {
 
 int main() {
     const std::vector<std::pair<const char *, void (*)()>> cases = {
-        {"sub-block mode", sub_block_mode}, {"slots / pages / spill", slots_pages_spill}, {"bucket selection", bucket_selection}};
+        {"sub-block mode", sub_block_mode}, {"fused NEFFs: residual parity", fused_parity}, {"slots / pages / spill", slots_pages_spill}, {"bucket selection", bucket_selection}};
     for (const auto &[name, fn] : cases) {
         const int before = failures;
         try {
