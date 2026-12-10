@@ -50,7 +50,9 @@ struct Fixture {
 json geometry() {
     return {{"arch", "glm5_next"}, {"hidden", HIDDEN}, {"streams", STREAMS}, {"intermediate", 32}, {"vocab", VOCAB}, {"layers", 0},
             {"heads", 2}, {"linear_heads", 2}, {"linear_dim", 4}, {"kv_rank", 4}, {"q_rank", 4}, {"experts", 4},
-            {"expert_intermediate", 8}, {"tp", TP}, {"ep", TP}, {"page", 16}};
+            {"expert_intermediate", 8}, {"tp", TP}, {"ep", TP}, {"page", 16},
+            {"constants", {{"index_topk", 2048}, {"index_kpool", 4}, {"routed_scaling_factor", 2.5}, {"rms_norm_eps", 1e-5},
+                           {"norm_topk_prob", true}, {"swiglu_limit", 10.0}}}};
 }
 float layer_weight(int l, bool mlp) { return std::ldexp(1.f, 2 * l + (mlp ? 1 : 0)); }
 
@@ -452,6 +454,43 @@ void mid_chunk_rows() {
     cleanup(fy);
 }
 
+void trace_constants() {
+    const std::vector<LayerKind> layers{{"kda", "dense"}, {"mla", "dense"}};
+    const auto graphs = buckets({"kda", "mla", "dense"}, {1}, {4}, {2});
+    auto geo = [&](auto change) {
+        json g = geometry();
+        g["layers"] = int(layers.size());
+        change(g);
+        return json{{"geometry", g}};
+    };
+    auto opens = [&](const char *name, json meta_extra, json prepared_extra, std::string *error) {
+        auto fx = make_fixture(name, layers, graphs, 5, meta_extra, prepared_extra);
+        bool ok = true;
+        try {
+            auto m = open(fx);
+            Seq a{{4, 1}, {}};
+            prompt_and_decode(m, a, {3, 2}, 1, name);
+        } catch (const std::exception &e) {
+            ok = false;
+            if (error) *error = e.what();
+        }
+        cleanup(fx);
+        return ok;
+    };
+    std::string error;
+    CHECK(opens("same constants", json::object(), json::object(), nullptr));
+    // a NEFF traced with another index_topk / routed_scaling_factor (same shapes): refused, naming the constant
+    CHECK(!opens("topk differs", geo([](json &g) { g["constants"]["index_topk"] = 512; }), json::object(), &error) &&
+          error.find("index_topk 512") != std::string::npos && error.find("2048") != std::string::npos);
+    CHECK(!opens("scale differs", geo([](json &g) { g["constants"]["routed_scaling_factor"] = 1.0; }), json::object(), &error) &&
+          error.find("routed_scaling_factor") != std::string::npos);
+    CHECK(!opens("extra constant", geo([](json &g) { g["constants"]["new_knob"] = 1; }), json::object(), &error) &&
+          error.find("new_knob") != std::string::npos);
+    // directories from before the constants were recorded: loaded (with a warning on stderr)
+    CHECK(opens("old prepared", json::object(), geo([](json &g) { g.erase("constants"); }), nullptr));
+    CHECK(opens("old NEFFs", geo([](json &g) { g.erase("constants"); }), json::object(), nullptr));
+}
+
 void bucket_selection() {
     // decode R buckets 1 and 4 (no 2 or 3): 3 rows run as one R=4 launch padded with the scratch slot / page; P picks
     // the smallest table covering the longest row; a 9-token prompt with chunk buckets 4 and 8 runs as 8 + 1 (Q=4 padded)
@@ -478,7 +517,8 @@ void bucket_selection() {
 
 int main() {
     const std::vector<std::pair<const char *, void (*)()>> cases = {
-        {"sub-block mode", sub_block_mode}, {"fused NEFFs: residual parity", fused_parity}, {"slots / pages / spill", slots_pages_spill}, {"bucket selection", bucket_selection}, {"state_drop", state_drop}, {"sampled rows inside a prefill chunk", mid_chunk_rows}};
+        {"sub-block mode", sub_block_mode}, {"fused NEFFs: residual parity", fused_parity}, {"slots / pages / spill", slots_pages_spill}, {"bucket selection", bucket_selection}, {"state_drop", state_drop}, {"sampled rows inside a prefill chunk", mid_chunk_rows},
+        {"trace-time constants", trace_constants}};
     for (const auto &[name, fn] : cases) {
         const int before = failures;
         try {

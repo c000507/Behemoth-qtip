@@ -208,6 +208,7 @@ class GlmModel final : public Backend {
                 if (mg.at(k) != geo.at(k))
                     throw std::runtime_error("NEFF " + dir.path().string() + " was traced for " + std::string(k) + " " + mg.at(k).dump() +
                                              ", the prepared model has " + geo.at(k).dump() + " (retrace with MODEL=... TP=... EP=...)");
+            check_constants(geo, mg, dir.path());
             Graph gr;
             gr.kind = kind.substr(4);
             if (gr.kind.rfind("layer_", 0) == 0) {
@@ -265,6 +266,29 @@ class GlmModel final : public Backend {
                 throw std::runtime_error("GLM bucket R=" + std::to_string(R) + " Q=" + std::to_string(Q) + " has no head NEFF for " +
                                          std::to_string(R * Q) + " rows");
         }
+    }
+    // Trace-time constants (glm_graphs.Geo.constants(): index_topk, pool, routing / norm constants, ...) are baked into
+    // the graph: a NEFF traced from another config computes another function with the same shapes. Both sides record
+    // them (geometry.constants) since the review fixes; a prepared directory or NEFF from before has none: loaded with a
+    // warning (once), as nothing can be compared.
+    bool warned_constants = false;
+    void check_constants(const json &geo, const json &mg, const std::filesystem::path &dir) {
+        if (!geo.contains("constants") || !mg.contains("constants")) {
+            if (!warned_constants)
+                std::cerr << "GLM: warning: " << (geo.contains("constants") ? "NEFF " + dir.string() : "the prepared directory")
+                          << " records no trace-time constants (index_topk, routing, eps, ...; written before they were recorded): "
+                             "cannot check that the NEFFs were traced from the same config; repack / retrace to enable the check\n";
+            warned_constants = true;
+            return;
+        }
+        const auto &a = geo.at("constants"), &b = mg.at("constants");
+        for (const auto &[k, v] : a.items())
+            if (!b.contains(k) || b.at(k) != v)
+                throw std::runtime_error("NEFF " + dir.string() + " was traced with " + k + " " + (b.contains(k) ? b.at(k).dump() : "(absent)") +
+                                         ", the prepared model has " + v.dump() + " (retrace from the same config.json)");
+        for (const auto &[k, v] : b.items())
+            if (!a.contains(k))
+                throw std::runtime_error("NEFF " + dir.string() + " was traced with " + k + " " + v.dump() + ", the prepared model does not record it");
     }
     // the cheapest graph of `kind` with exactly (R, Q) and at least P table pages (P ignored without an mla sub-block)
     const Graph *find(const std::string &kind, int R, int Q, int P) const {

@@ -105,11 +105,21 @@ class Geo:
         g = rank // self.ETP
         return list(range(g * self.El, (g + 1) * self.El))
 
+    def constants(self):
+        """Every config value the graphs bake in at trace time besides the shapes (meta() 'constants'): the runtime
+        refuses NEFFs whose constants differ from the prepared directory's (cpp/glm_model.cpp)."""
+        return {'index_topk': self.topk, 'index_kpool': self.pool, 'index_n_heads': self.iheads, 'index_head_dim': self.idim,
+                'qk_nope_head_dim': self.qdim, 'v_head_dim': self.vdim, 'short_conv_kernel_size': self.conv,
+                'gate_lower_bound': self.glow, 'hc_sinkhorn_iters': self.sinkhorn, 'hc_eps': self.hc_eps, 'rms_norm_eps': self.eps,
+                'num_experts_per_tok': self.K, 'n_group': self.groups, 'topk_group': self.top_groups,
+                'norm_topk_prob': self.norm_topk, 'routed_scaling_factor': self.rscale, 'swiglu_limit': self.limit,
+                'n_shared_experts': self.nshared}
+
     def meta(self):
         return {'arch': 'glm5_next', 'hidden': self.H, 'streams': self.S, 'intermediate': self.FF, 'vocab': self.V,
                 'layers': self.L, 'heads': self.heads, 'linear_heads': self.lheads, 'linear_dim': self.ldim,
                 'kv_rank': self.kvrank, 'q_rank': self.qrank, 'experts': self.E, 'expert_intermediate': self.EI,
-                'tp': self.TP, 'ep': self.EP, 'page': PAGE}
+                'tp': self.TP, 'ep': self.EP, 'page': PAGE, 'constants': self.constants()}
 
 
 def geo_from_env():
