@@ -414,6 +414,44 @@ void state_drop() {
     cleanup(fx);
 }
 
+void mid_chunk_rows() {
+    // prompt logits: sampled rows inside a prefill chunk (not only its last token), across chunks and with padding
+    auto fx = make_fixture("rows", {{"kda", "dense"}, {"mla", "dense"}}, buckets({"kda", "mla", "dense"}, {1}, {4}, {2}));
+    auto m = open(fx);
+    Seq a{{8, 3}, {}};
+    const std::vector<int> prompt{4, 7, 1, 9, 2, 6};
+    std::vector<bool> sample{true, false, true, true, false, true}; // chunk 0: rows 0, 2, 3; chunk 1 (padded): row 1
+    auto r = step(m, {{&a, prompt, sample}});
+    CHECK(r.size() == 4);
+    size_t k = 0;
+    for (size_t i = 0; i < prompt.size(); ++i)
+        if (sample[i] && k < r.size())
+            CHECK(same(r[k++], expect(m, a.history, i), "sampled prefill row"));
+    // every row of a chunk
+    Seq b{{5, 11}, {}};
+    r = step(m, {{&b, {3, 3, 5, 1}, {true, true, true, true}}});
+    CHECK(r.size() == 4);
+    for (size_t i = 0; i < r.size(); ++i)
+        CHECK(same(r[i], expect(m, b.history, i), "every chunk row"));
+    cleanup(fx);
+    // head NEFFs for one row only (S = 1): two sampled rows in a chunk fail loudly instead of returning stale logits
+    std::vector<GraphSpec> one;
+    for (const auto &g : buckets({"kda", "mla", "dense"}, {1}, {4}, {2}))
+        if (g.kind != "head" || g.S == 1)
+            one.push_back(g);
+    auto fy = make_fixture("rows1", {{"kda", "dense"}, {"mla", "dense"}}, one);
+    auto m1 = open(fy);
+    Seq c{{2, 9}, {}};
+    bool threw = false;
+    try {
+        step(m1, {{&c, {1, 2, 3}, {false, true, true}}});
+    } catch (const std::exception &e) {
+        threw = std::string(e.what()).find("no head NEFF for 2 rows") != std::string::npos;
+    }
+    CHECK(threw);
+    cleanup(fy);
+}
+
 void bucket_selection() {
     // decode R buckets 1 and 4 (no 2 or 3): 3 rows run as one R=4 launch padded with the scratch slot / page; P picks
     // the smallest table covering the longest row; a 9-token prompt with chunk buckets 4 and 8 runs as 8 + 1 (Q=4 padded)
@@ -440,7 +478,7 @@ void bucket_selection() {
 
 int main() {
     const std::vector<std::pair<const char *, void (*)()>> cases = {
-        {"sub-block mode", sub_block_mode}, {"fused NEFFs: residual parity", fused_parity}, {"slots / pages / spill", slots_pages_spill}, {"bucket selection", bucket_selection}, {"state_drop", state_drop}};
+        {"sub-block mode", sub_block_mode}, {"fused NEFFs: residual parity", fused_parity}, {"slots / pages / spill", slots_pages_spill}, {"bucket selection", bucket_selection}, {"state_drop", state_drop}, {"sampled rows inside a prefill chunk", mid_chunk_rows}};
     for (const auto &[name, fn] : cases) {
         const int before = failures;
         try {

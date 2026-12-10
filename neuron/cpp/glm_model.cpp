@@ -789,11 +789,13 @@ class GlmModel final : public Backend {
                 }
                 fill_table(L, 0, req);
                 L.slot[0] = acquire_slot(page_at(req, 0), lay.positions[size_t(first + done)], pinned);
-                const int last = first + done + take - 1;
-                if (sample_of[size_t(last)] >= 0) {
-                    L.head_rows.push_back(take - 1);
-                    L.destination.push_back(sample_of[size_t(last)]);
-                }
+                // every sampled token of the chunk (usually only its last; prompt logits ask for more): the head NEFF
+                // gathers rows by index, a head bucket with S >= their count is required (else a loud error in execute)
+                for (int i = 0; i < take; ++i)
+                    if (const int s = sample_of[size_t(first + done + i)]; s >= 0) {
+                        L.head_rows.push_back(i);
+                        L.destination.push_back(s);
+                    }
                 execute(L, logits.data());
                 done += take;
             }
