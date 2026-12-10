@@ -314,6 +314,23 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
 
 // per-slot PLE state: hash context (host) + 9-row conv history (device); called from alloc_pools
 void QwenStage::q4_alloc_slots(int slots) {
+    if (std::getenv("QWEN4_ARTRACE")) {  // debug: exchange timing stamps, dumped for every device at exit
+        q4_artrace_enable(true);
+        static std::vector<int> devs;
+        static bool reg = false;
+        int dev = 0;
+        HIP_CHECK(hipGetDevice(&dev));
+        devs.push_back(dev);
+        if (!reg) {
+            reg = true;
+            std::atexit([] {
+                for (int d : devs) {
+                    if (hipSetDevice(d) != hipSuccess) continue;
+                    q4_artrace_dump(d);
+                }
+            });
+        }
+    }
     if (std::getenv("QWEN4_MM")) {  // multimodal: per-slot M-RoPE table / delta + embedding overrides
         const long rmax = cfg.max_context;
         rope_tab.resize(size_t(slots) * size_t(rmax) * 3);
@@ -521,10 +538,61 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
 
 // ---- speculative decoding (MTP head) and batched decode
 // both ranks: add own + peer partials into the residual `r` (device-flag exchange), next norm
-void QwenStage::q4_ar_write(uint16_t *r, const float *inj, const uint16_t *gain_next, int rows, bool fused) {
+static int q4_pf_blocks() {
+    static const int b = std::getenv("QWEN4_PF") ? std::atoi(std::getenv("QWEN4_PF")) : 0;
+    return b;
+}
+static size_t q4_pf_budget() {
+    static const size_t kb = std::getenv("QWEN4_PF_KB") ? size_t(std::atol(std::getenv("QWEN4_PF_KB"))) : 6144;
+    return kb << 10;
+}
+// add [p, p + n) clipped to the remaining budget
+static void pf_add(Q4Prefetch &pf, size_t &left, const void *p, size_t n) {
+    if (!p || !left) return;
+    n = std::min(n, left);
+    pf.add(p, n);
+    left -= n & ~size_t(15);
+}
+// after the attention / DeltaNet exchange of layer L: the MLP HC read, the router, the shared expert
+Q4Prefetch QwenStage::q4_pf_after_attn(int L) const {
+    Q4Prefetch pf;
+    if (!(pf.blocks = q4_pf_blocks())) return pf;
+    size_t left = q4_pf_budget();
+    const LayerW &w = layers[size_t(L)];
+    const size_t W = 4 * size_t(cfg.hidden), LR = 256;
+    if (w.hcm_d8.size()) pf_add(pf, left, w.hcm_d8.data(), LR * W), pf_add(pf, left, w.hcm_u8.data(), W * LR);
+    else pf_add(pf, left, w.hcm_d.data(), LR * W * 2), pf_add(pf, left, w.hcm_u.data(), W * LR * 2);
+    pf_add(pf, left, w.hcm_i.data(), 4 * W * 2);
+    pf_add(pf, left, w.q4_moe.router, size_t(w.q4_moe.router_rows) * cfg.hidden * 2);
+    const Q4Experts &sh = w.q4_moe.shared;
+    pf_add(pf, left, sh.wgu, size_t(2) * sh.Il * cfg.hidden);
+    pf_add(pf, left, sh.wd, size_t(cfg.hidden) * sh.Il);
+    return pf;
+}
+// after the MoE exchange of layer L: the next layer's attention HC read and its first projection
+Q4Prefetch QwenStage::q4_pf_after_moe(int L) const {
+    Q4Prefetch pf;
+    if (!(pf.blocks = q4_pf_blocks()) || L + 1 >= l_end) return pf.blocks = 0, pf;
+    size_t left = q4_pf_budget();
+    const LayerW &w = layers[size_t(L) + 1];
+    const size_t W = 4 * size_t(cfg.hidden), LR = 256;
+    if (w.hca_d8.size()) pf_add(pf, left, w.hca_d8.data(), LR * W), pf_add(pf, left, w.hca_u8.data(), W * LR);
+    else pf_add(pf, left, w.hca_d.data(), LR * W * 2), pf_add(pf, left, w.hca_u.data(), W * LR * 2);
+    pf_add(pf, left, w.hca_i.data(), 4 * W * 2);
+    const Linear &f = w.full ? w.f_qkv : w.f_qkvz;
+    if (f.fp8) pf_add(pf, left, f.w8.data(), size_t(f.m) * f.n);
+    else pf_add(pf, left, f.w.data(), size_t(f.m) * f.n * 2);
+    return pf;
+}
+
+void QwenStage::q4_ar_write(uint16_t *r, const float *inj, const uint16_t *gain_next, int rows, bool fused, const Q4Prefetch *pf) {
+    static const bool no_ar = std::getenv("QWEN4_ABL_NOAR") != nullptr;  // timing ablation only (wrong output): no wait / peer read
     if (fused) {  // the producers of q4_own mirrored it into ar_host (Q4ArMirror)
-        q4_hc_write_ar(r, q4_own.data(), tp_peer->ar_host, ar_slot_bytes, tp_peer->ar_flags, ar_flags, ar_ctr.data(), ar_ctr.data() + 2, AR_SLOTS, tp_rank, inj,
-                       gain_next, rows, q4_xn.data(), stream);
+        static const bool ll = std::getenv("QWEN4_AR_LL") != nullptr;
+        const bool use_ll = ll && !no_ar && ar_ll && tp_peer->ar_ll && rows <= 64;
+        Q4ArMirror llm{ar_host, ar_slot_bytes, ar_ctr.data(), AR_SLOTS, ar_ll, AR_LL_SLOT};
+        q4_hc_write_ar(r, q4_own.data(), no_ar ? nullptr : tp_peer->ar_host, ar_slot_bytes, tp_peer->ar_flags, ar_flags, ar_ctr.data(), ar_ctr.data() + 2, AR_SLOTS, tp_rank, inj,
+                       gain_next, rows, q4_xn.data(), stream, nullptr, use_ll ? &llm : nullptr, nullptr, pf, use_ll ? tp_peer->ar_ll : nullptr, AR_LL_SLOT);
         ++ar_hseq;
         return;
     }
@@ -682,7 +750,10 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         q4_mtp_layer_decode(B, false);
         q4_hc_read(mtp_hc_final, q4_xn.data(), B, q4_hc_ws.data(), state.data(), nullptr, stream);
         q_rows_scatter(q4_mr.data(), 4 * H, meta2_d.data() + 6 * bmax, mchain.data(), B, stream);  // chain input
-        q_bf16_gemv_any(lm_head_w.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, stream);
+        // draft logits: the fp8 lm_head of the main path when it is loaded (QWEN4_FP8_LIN lm / all); drafts only (verification is exact)
+        static const bool draft_bf16 = std::getenv("QWEN4_DRAFT_LM_BF16") != nullptr;
+        if (!draft_bf16 && B <= 64 && lm8.fp8) q4_gemm_fp8(lm8.w8.data(), lm8.ws.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, false, stream);
+        else q_bf16_gemv_any(lm_head_w.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, stream);
         topk_rows(B);
         return;
     }
@@ -702,7 +773,9 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         else q_bf16_gemv_any(Lw.w.data(), Lw.m, Lw.n, x, ldx, B, y, ldy, stream);
     };
     // TP2: the producers of a rank's partial mirror it into the exchange host slot, q4_hc_write_ar publishes / waits / reads the peer's
-    const Q4ArMirror mir{ar_host, ar_slot_bytes, ar_ctr.data(), AR_SLOTS};
+    Q4ArMirror mir{ar_host, ar_slot_bytes, ar_ctr.data(), AR_SLOTS};
+    static const bool ar_ll_on = std::getenv("QWEN4_AR_LL") != nullptr;  // flag-in-data exchange words (needs AR_FUSED)
+    if (ar_ll_on && ar_ll && tp_peer && tp_peer->ar_ll && B <= 64) mir.ll = ar_ll, mir.ll_slot = AR_LL_SLOT;
     static const bool ar_fused = std::getenv("QWEN4_AR_FUSED") != nullptr;  // item 2: exchange inside q4_hc_write_ar (default off until validated)
     const Q4ArMirror *pmir = tp_size > 1 && ar_fused ? &mir : nullptr;
     auto gemv_bf = [&](const Linear &Lw, const uint16_t *x, int ldx, uint16_t *y, int ldy, const Q4ArMirror *mm) {
@@ -771,21 +844,25 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
                            B / TT, TT, Wq, V, c.lin_nk, nv, c.conv_k, c.eps, stream);
             gemv_bf(w.l_out, o_in.data(), V, q4_own.data(), w.l_out.m, pmir);
         }
-        q4_ar_write(q4_r.data(), q4_inj.data(), w.hcm_g.data(), B, pmir != nullptr);
+        const Q4Prefetch pf_a = q4_pf_after_attn(L);
+        q4_ar_write(q4_r.data(), q4_inj.data(), w.hcm_g.data(), B, pmir != nullptr, &pf_a);
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
         if (w.hcm_d8.size()) hcm.down8 = w.hcm_d8.data(), hcm.down_s = w.hcm_ds.data(), hcm.up8 = w.hcm_u8.data(), hcm.up_s = w.hcm_us.data();
         q4_hc_read(hcm, q4_xn.data(), B, q4_hc_ws.data(), q4_mixed.data(), q4_inj.data(), stream, hx8, hxs);
         static const bool comb_fuse = std::getenv("QWEN4_COMB_FUSE") != nullptr;  // MoE combine inside the exchange kernel (needs AR_FUSED, B <= 32)
         const uint16_t *gnext = L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain;
+        const Q4Prefetch pf_m = q4_pf_after_moe(L);
         if (comb_fuse && pmir && B <= 32) {
             Q4MoeRaw raw;
             q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream, pmir, hx8, hxs, &raw);
-            q4_hc_write_ar(q4_r.data(), q4_own.data(), tp_peer->ar_host, ar_slot_bytes, tp_peer->ar_flags, ar_flags, ar_ctr.data(), ar_ctr.data() + 2, AR_SLOTS,
-                           tp_rank, q4_inj.data(), gnext, B, q4_xn.data(), stream, &raw, pmir, ar_ctr.data() + 1);
+            static const bool no_ar = std::getenv("QWEN4_ABL_NOAR") != nullptr;  // timing ablation only (wrong output)
+            q4_hc_write_ar(q4_r.data(), q4_own.data(), no_ar ? nullptr : tp_peer->ar_host, ar_slot_bytes, tp_peer->ar_flags, ar_flags, ar_ctr.data(), ar_ctr.data() + 2, AR_SLOTS,
+                           tp_rank, q4_inj.data(), gnext, B, q4_xn.data(), stream, &raw, pmir, ar_ctr.data() + 1, &pf_m,
+                           mir.ll && !no_ar ? tp_peer->ar_ll : nullptr, AR_LL_SLOT);
             ++ar_hseq;
         } else {
             q4_moe_forward(w.q4_moe, q4_mixed.data(), B, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream, pmir, hx8, hxs);
-            q4_ar_write(q4_r.data(), q4_inj.data(), gnext, B, pmir != nullptr);
+            q4_ar_write(q4_r.data(), q4_inj.data(), gnext, B, pmir != nullptr, &pf_m);
         }
     }
     if (has_mtp) q_rows_scatter(q4_r.data(), 4 * H, meta + 6 * bmax, hslot.data(), B, stream);  // h rows for the MTP head

@@ -554,7 +554,14 @@ struct QwenStage {
         HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&ar_flags), AR_SLOTS * 16 * sizeof(unsigned),
                                 hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));
         std::memset(ar_flags, 0, AR_SLOTS * 16 * sizeof(unsigned));
+        if (cfg.q4) {  // LL (flag-in-data) decode slots, QWEN4_AR_LL: <= 64 rows x 2048 x 4 bytes each
+            HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&ar_ll), size_t(AR_LL_SLOT) * AR_SLOTS,
+                                    hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));
+            std::memset(ar_ll, 0, size_t(AR_LL_SLOT) * AR_SLOTS);
+        }
     }
+    char *ar_ll = nullptr;
+    static constexpr long AR_LL_SLOT = 64L * 2048 * 4;
     // output buffer for a row-parallel linear whose result goes to residual_reduce (TP: the round's
     // send buffer, after the peer finished reading it two rounds ago)
     float *rr_buf(float *fallback, int rows) {
@@ -609,7 +616,11 @@ struct QwenStage {
     void q4_mtp_build(int rows, const int *tok_d, const uint16_t *h_src, bool graph);
     void q4_dec_lin(const Linear &Lw, const uint16_t *x, int ldx, int rows, float *y, int ldy);  // capturable decode linear: fp8 or bf16 weights, 64-row blocks
     void q4_mtp_layer_decode(int B, bool kv_only);
-    void q4_ar_write(uint16_t *r, const float *inj, const uint16_t *gain_next, int rows, bool fused = false);
+    void q4_ar_write(uint16_t *r, const float *inj, const uint16_t *gain_next, int rows, bool fused = false, const Q4Prefetch *pf = nullptr);
+    // QWEN4_PF=blocks (QWEN4_PF_KB budget): weights of the kernels after a decode exchange, warmed by the exchange kernel
+    Q4Prefetch q4_pf_after_attn(int L) const;
+    int q4_trace_n = 0;
+    Q4Prefetch q4_pf_after_moe(int L) const;
     DeviceBuffer<uint8_t> q4_x8;  // fp8 activations of the mixed rows (q4_hc_read QO), QWEN4_HC_QUANT
     DeviceBuffer<float> q4_xs;
     void q4_spec_commit(int slot, int nacc);

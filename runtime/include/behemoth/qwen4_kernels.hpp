@@ -63,7 +63,23 @@ struct Q4ArMirror {
     long slot_bytes = 0;
     const unsigned *seq = nullptr;
     int nslot = 0;
+    // QWEN4_AR_LL: flag-in-data host slots instead (ll != null): every 8-byte word = {2 bf16 of the row, round + 1}, written with one
+    // 64-bit system-scope store; the reader polls the words themselves (no separate flag, fence or counter). [nslot][ll_slot] bytes,
+    // element e of the [rows][2048] partial at byte 4 * e of the slot.
+    char *ll = nullptr;
+    long ll_slot = 0;
 };
+#if defined(__HIPCC__)
+// LL write of 8 bf16 (elements e .. e + 7, e % 8 == 0) of the round's slot
+__device__ __forceinline__ void q4_st_ll16(const Q4ArMirror &m, size_t e, uint4 v) {
+    const unsigned rnd = *m.seq, flag = rnd + 1;
+    uint64_t *q = reinterpret_cast<uint64_t *>(m.ll + size_t(rnd % unsigned(m.nslot)) * m.ll_slot) + e / 2;
+    __hip_atomic_store(q, (uint64_t(flag) << 32) | v.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(q + 1, (uint64_t(flag) << 32) | v.y, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(q + 2, (uint64_t(flag) << 32) | v.z, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(q + 3, (uint64_t(flag) << 32) | v.w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+#endif
 
 // router logits GEMM (T <= 16, T * slots <= 4096) + q4_route_plan in ONE launch (last block to finish routes); same outputs as q4_router_logits +
 // q4_route_plan. q4_moe_forward uses it for T <= 16 when QWEN4_MOE_FUSE is set.
@@ -154,9 +170,25 @@ void q4_hc_write(uint16_t *r, const uint16_t *own, const uint16_t *peer, int ran
 // TP2 variant that also performs the exchange: publishes this rank's round flag (the producer of `own` mirrored its rows into the host
 // slot, Q4ArMirror), spins on the peer's flag and reads the peer's rows straight from the peer's host slot (no push / pull kernels).
 // own / peer order as q4_hc_write; the last block advances seq.
+// Weight ranges to pull into L2 / MALL by extra blocks of the exchange kernel while it waits for the peer (the kernels that follow read
+// them hot). Pure cache warming: no output depends on it.
+// debug: per-exchange timing stamps (QWEN4_ARTRACE), current device
+void q4_artrace_enable(bool on);
+void q4_artrace_dump(int rank);
+struct Q4Prefetch {
+    static constexpr int N = 8;
+    const void *p[N] = {};
+    size_t n[N] = {};  // bytes (multiple of 16)
+    int cnt = 0;
+    int blocks = 0;  // extra blocks (1024 threads)
+    void add(const void *ptr, size_t bytes) {
+        if (cnt < N && ptr && bytes >= 16) p[cnt] = ptr, n[cnt++] = bytes & ~size_t(15);
+    }
+};
 void q4_hc_write_ar(uint16_t *r, const uint16_t *own, const void *peer_hbase, long slot_bytes, const unsigned *peer_flag, unsigned *my_flag,
                     unsigned *seq, unsigned *ctr, int nslot, int rank, const float *inj, const uint16_t *gain_next, int T, uint16_t *xn,
-                    hipStream_t st, const Q4MoeRaw *raw = nullptr, const Q4ArMirror *mirror = nullptr, unsigned *push_ctr = nullptr);
+                    hipStream_t st, const Q4MoeRaw *raw = nullptr, const Q4ArMirror *mirror = nullptr, unsigned *push_ctr = nullptr,
+                    const Q4Prefetch *pf = nullptr, const char *peer_ll = nullptr, long ll_slot = 0);
 
 // ------------------------------------------------------------------------------------------- decode bf16 GEMM
 // y[row][j] = sum_k w[j][k] x[row][k], rows 1..64 (weights streamed once: bf16 WMMA, tokens as N, 8 K-split waves per 16 features).

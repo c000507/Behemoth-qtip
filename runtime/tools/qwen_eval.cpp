@@ -435,21 +435,33 @@ int main(int argc, char **argv) {
                 for (int B : bench_batch) {
                     if (B > src) continue;
                     for (int k : bench_ks) {
-                        const long need = long(B) * ((bctx + 4 * bench_steps + 8 + 63) / 64);
+                        const long need = long(B) * ((bctx + 4 * bench_steps + 8 + 64 + 63) / 64 + 1);
                         if (need > m.kv_pages_free() || (k > 0 && (!m.has_mtp() || m.verify_max(k) < 1))) {
                             std::printf("kbench ctx %d B %2d k %d: skipped\n", bctx, B, k);
                             continue;
                         }
                         std::vector<int> slots(static_cast<size_t>(B));
+                        // QBENCH_DISTINCT=n: every decoder gets its own n-token tail after the shared context (distinct rows ->
+                        // realistic expert routing / DeltaNet states at B > 1; forked identical rows touch only 8 experts)
+                        static const int distinct = std::getenv("QBENCH_DISTINCT") ? std::atoi(std::getenv("QBENCH_DISTINCT")) : 0;
+                        std::vector<int> first(static_cast<size_t>(B), c0[0].id);
                         for (int b = 0; b < B; ++b) {
                             slots[size_t(b)] = b;
                             m.seq_fork(src, b);
+                            if (distinct > 0) {
+                                std::vector<int> tail(static_cast<size_t>(distinct));
+                                for (int i = 0; i < distinct; ++i)
+                                    tail[size_t(i)] = bt.empty() ? 1000 + ((b + 1) * 104729 + i * 7919) % 100000 : bt[size_t(b * 977 + i * 13 + 7) % bt.size()];
+                                std::vector<behemoth::QwenCand> cb(static_cast<size_t>(K));
+                                m.seq_prefill(b, tail.data(), tail.size(), cb.data());
+                                first[size_t(b)] = cb[0].id;
+                            }
                         }
                         std::vector<behemoth::QwenCand> cand(size_t(B) * K);
                         double dt = 0, tps = 1;
                         long steps = 0;
                         if (k == 0) {
-                            std::vector<int> toks(static_cast<size_t>(B), c0[0].id);
+                            std::vector<int> toks(first);
                             m.decode_batch(slots.data(), toks.data(), B, cand.data());  // warm (graph capture)
                             const double t0 = behemoth_now();
                             for (int i = 0; i < bench_steps; ++i) {
@@ -459,7 +471,7 @@ int main(int argc, char **argv) {
                             dt = behemoth_now() - t0;
                             steps = bench_steps;
                         } else {
-                            std::vector<int> last(size_t(B), c0[0].id);
+                            std::vector<int> last(first);
                             std::vector<std::vector<int>> out;
                             SpecStats warm, ss;
                             spec_greedy(m, slots, last, 4, out, warm, k, k);

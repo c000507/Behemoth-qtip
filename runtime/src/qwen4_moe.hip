@@ -707,7 +707,8 @@ __global__ __launch_bounds__(256) void q4_combine_kernel(const uint16_t *__restr
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i] = uint32_t(f2bf(acc[2 * i])) | (uint32_t(f2bf(acc[2 * i + 1])) << 16);
     *reinterpret_cast<uint4 *>(out + size_t(t) * H + col) = make_uint4(o[0], o[1], o[2], o[3]);
-    if (mir.hbase) {  // all-reduce host slot of the round
+    if (mir.ll) q4_st_ll16(mir, size_t(t) * H + col, make_uint4(o[0], o[1], o[2], o[3]));
+    else if (mir.hbase) {  // all-reduce host slot of the round
         st_sys16(reinterpret_cast<uint16_t *>(mir.hbase + size_t(*mir.seq % unsigned(mir.nslot)) * mir.slot_bytes) + size_t(t) * H + col, make_uint4(o[0], o[1], o[2], o[3]));
     }
 }

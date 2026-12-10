@@ -91,7 +91,8 @@ __global__ __launch_bounds__(256) void q4_skinny_kernel(const uint16_t *__restri
 #pragma unroll
                 for (int i = 0; i < 4; ++i) o[i] = uint32_t(f2bf(v[2 * i])) | (uint32_t(f2bf(v[2 * i + 1])) << 16);
                 *reinterpret_cast<uint4 *>(static_cast<uint16_t *>(y) + size_t(row) * ldy + f) = make_uint4(o[0], o[1], o[2], o[3]);
-                if (mir.hbase)  // all-reduce host slot of the round (same [row][ldy] layout)
+                if (mir.ll) q4_st_ll16(mir, size_t(row) * ldy + f, make_uint4(o[0], o[1], o[2], o[3]));
+                else if (mir.hbase)  // all-reduce host slot of the round (same [row][ldy] layout)
                     st_sys16(reinterpret_cast<uint16_t *>(mir.hbase + size_t(*mir.seq % unsigned(mir.nslot)) * mir.slot_bytes) + size_t(row) * ldy + f,
                              make_uint4(o[0], o[1], o[2], o[3]));
             } else {
@@ -217,7 +218,8 @@ __global__ __launch_bounds__(256) void q4_skinny8_kernel(const uint8_t *__restri
 #pragma unroll
                 for (int i = 0; i < 4; ++i) o[i] = uint32_t(f2bf(v[2 * i])) | (uint32_t(f2bf(v[2 * i + 1])) << 16);
                 *reinterpret_cast<uint4 *>(static_cast<uint16_t *>(y) + size_t(row) * ldy + f) = make_uint4(o[0], o[1], o[2], o[3]);
-                if (mir.hbase)
+                if (mir.ll) q4_st_ll16(mir, size_t(row) * ldy + f, make_uint4(o[0], o[1], o[2], o[3]));
+                else if (mir.hbase)
                     st_sys16(reinterpret_cast<uint16_t *>(mir.hbase + size_t(*mir.seq % unsigned(mir.nslot)) * mir.slot_bytes) + size_t(row) * ldy + f,
                              make_uint4(o[0], o[1], o[2], o[3]));
             } else {
