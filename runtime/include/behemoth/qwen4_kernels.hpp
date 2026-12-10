@@ -53,6 +53,8 @@ void q4_moe_plan(const int *idx, Q4MoePlan &p, hipStream_t st);
 
 // q4_router_topk + q4_moe_plan in one launch when T * slots <= 4096 (decode), otherwise the two calls. Same outputs up to the
 // order of pairs inside an expert (arbitrary: no output bit depends on it).
+// router logits with the fused decode router's arithmetic (16 K-split waves) for any T (QWEN4_ROWINV)
+void q4_router_logits16(const uint16_t *x, int ldx, int T, const uint16_t *w, int m, float *logits, hipStream_t st);
 void q4_route_plan(const float *logits, int m, int E_router, int slots, int ep_base, int ep_n, int *idx, float *wgt, Q4MoePlan &p, hipStream_t st);
 
 // Mirror of a bf16 [rows][2048] partial into the all-reduce host slot of the current round (slot = *seq % nslot): the producer kernel
