@@ -3,7 +3,9 @@
 Scope (as decided): **FP8 weights fully resident** (no QTIP 2-bit, no host/NVMe weight or expert streaming), FP8 K/V
 (the MLA latent cache), tensor parallel + expert parallel across up to 32 NeuronCores of a **trn1.32xlarge** (trn2 noted).
 Llama / Mistral path: unchanged. The new binaries give logits bit-identical to an origin/rocm-to-neff build on the
-8B oracle set (13/13 top-1, mean KL 0.022); `neuron/cpp/host_test.sh` passes (160 checks).
+8B oracle set (13/13 top-1, mean KL 0.022); `neuron/cpp/host_test.sh` passes (181 engine + 74 prefix-state + 59 Inkling
+tools + 133 `glm_model_test` + 19 request-metrics checks; the Qwen tool test is skipped without a Qwen tokenizer). Review
+fixes and what is still untested on a device: section 8.
 Both variants of the reference implementation in `glm53/` are covered: the original **320B MoE** (45 layers, 42 MoE) and
 the **80-layer dense conversion**. Everything below that says "measured" was run on the trn1.2xlarge build host
 (2 NeuronCores, TP=2) on reduced configurations; full-size numbers are projections from those measurements.
@@ -19,7 +21,10 @@ the **80-layer dense conversion**. Everything below that says "measured" was run
 trn1.32xlarge quota is not available on this account yet (the On-Demand Trn vCPU quota is 64; trn1.32xlarge needs 128).
 Nothing in the code is hard-wired to TP=2: TP, EP and the expert-TP degree (ETP = TP / EP) are trace-time and repack-time
 parameters (`TP=`, `EP=` / `--tp`, `--ep`), the runtime takes them from the prepared directory and refuses NEFFs traced for
-another layout.
+another layout or from another config (dimensions and the trace-time constants, section 8). The all-dense model shards at
+any TP dividing its heads / intermediate (TP=64 included: its config's `n_routed_experts` 288 is ignored without MoE
+layers); the MoE needs EP | 288 (TP=64: EP=32, ETP=2). Until the review fixes, fused layer NEFFs with an odd number of
+launches fed the head the wrong residual buffer (section 8): only TP=2 sub-block and even fused runs were measured below.
 
 ## 2. Memory budget (FP8, per NeuronCore of 16 GiB)
 
@@ -73,7 +78,9 @@ directory is a `glm_repack.py` prepared directory; the Llama/Mistral path is unt
   reset in-graph at position 0 (new or preempted sequence), LRU spill/restore to host;
 * prefill chunks padded with position -1 tokens (no state update); decode rows padded with a scratch slot / page;
 * the engine disables prompt-lookup speculation (a rejected draft would advance the recurrent state) and the prefix cache
-  (restored pages carry no KDA state) for this model family.
+  (restored pages carry no KDA state) for this model family; it drops a retired request's KDA slot and host spill
+  (`state_drop`, `drop_finished_state`); `last_profile` reports `kda_live`, `kda_spilled`, `kda_spilled_bytes`, `kda_drops`;
+* every sampled row of a prefill chunk is read back (prompt logits), through a head NEFF with S >= the rows (else an error).
 Server: GLM tokenizer + the checkpoint's own Jinja chat template (`<think>` reasoning split as on the GPU server) and
 **GLM tool calls** (`<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`): tools rendered by the
 template, `tool_choice` required / named / auto with a grammar over the tools' parameter schemas, streaming parser
@@ -128,7 +135,11 @@ hidden 8192, 64 heads, vocab 128256; `/mnt/evo/dense70b_nvfp4/p2s1150_bf16`, rep
 | device: 2 sequences as rows of each step, sequence 0 vs single-row run | 1.9e-2 | 38/39 | 6e-4 |
 
 The FP8 loss (~5 % logit rel L2, KL 5e-3 on this 4-layer prefix) is the format's (row-scaled E4M3 weights and
-activations); the device adds nothing measurable on top of the exact mirror. Long context with the sparse selection active (2112-token prompt, 16-token prefill chunks through the
+activations); the device adds nothing measurable on top of the exact mirror. This model's source is BF16 (one
+quantisation). The MoE checkpoint is block-128 FP8: the repacker re-rounds it to row-scaled E4M3, measured on the host
+only (`tests/glm_requant_study.py`, section 8): +2.6 % weight error per projection, residual update per sub-block 3.9 %
+instead of 2.5 % with the block scales kept (tiny MoE); expect the MoE's FP8 logit loss to be larger than the dense
+model's 5 % - unmeasured on real weights. Long context with the sparse selection active (2112-token prompt, 16-token prefill chunks through the
 `P=160` buckets, oracle at chunk ends 2047 / 2063 / 2079 / 2095 / 2111; from 2052 keys on only the top 512 of the
 complete 4-token pools plus the tail are visible): rel L2 4.6-5.5e-2, KL 3.7-5.5e-3 at every position - the same as at
 short context - top-1 3/5 (the two misses are near-ties at these KL values).
@@ -185,11 +196,16 @@ Not done / known limits (any instance):
 * the MLA cache is replicated on every core (latent shared by all heads); KV=fp8 (E4M3 latent + per-token scale) is
   implemented and checked on the CPU mirror (3-5 % per block), not yet run on the device.
 * KDA prefill is a per-token loop in the graph (chunked WY form not implemented); no prefix cache, no speculation for
-  GLM (both off by design: recurrent state); a sequence's KDA state is keyed by its first page.
+  GLM (both off by design: recurrent state); a sequence's KDA state is keyed by its first page. A preempted request's
+  old state stays until LRU eviction or a new sequence at position 0 on that page (retired requests are dropped).
 * tool calls are implemented for GLM's own format (the MoE checkpoint's tokenizer); the dense conversion ships a
   Llama-3.1 tokenizer / template whose tool format is not implemented on Neuron.
-* shared indexer layers (`indexer_types: shared`) and RoPE MLA are rejected (neither checkpoint uses them); MTP and
-  vision weights are not loaded.
+* rejected at repack / trace (`glm_graphs.Geo.validate`, the glm53 oracle's set; neither checkpoint uses them): shared
+  indexer layers, RoPE MLA, `index_kpool_always_select_tail` / `index_kpool_compress` / `mhc` false, `scoring_func` other
+  than sigmoid, `topk_method` other than noaux_tc, `attention_bias`, `num_key_value_heads != heads`, `index_topk` not a
+  multiple of `index_kpool`, `hidden_act` other than silu. `indexer_rope_interleave` is ignored on purpose: with
+  `qk_rope_head_dim` 0 (required) the indexer has no rotary part (transformers `Glm5NextTextIndexer` applies no RoPE; its
+  config rejects `qk_rope_head_dim > 0`). MTP and vision weights are not loaded.
 
 ## 7. How to run
 
@@ -204,6 +220,49 @@ glm_run /models/glm-tp32 /neffs/glm-tp32 tokens.json out.f32 [1|16|rows2]
 NEURON_RT_VISIBLE_CORES=0-31 NEURON_RT_ROOT_COMM_ID=127.0.0.1:62128 BEHEMOTH_NEURON_NEFF_DIR=/neffs/glm-tp32 \
   neuron_server --model /models/glm-tp32 --port 8080
 ```
-Checks: `tests/test_glm_cpu.py` (CPU mirror vs the glm53 oracle), `tests/test_glm_device.py` (each sub-block NEFF vs the
-mirror, one core), `tests/test_glm_fp8_device.py` (TP-sharded NEFFs through `cpp/neff_io.cpp`), `tests/glm_fp8_probe.py`
-(the device's FP8 matmul semantics), `runtime/tests/structured_tests.cpp` (`glm_tools`), `neuron/cpp/host_test.sh`.
+Checks: `tests/test_glm_cpu.py` (CPU mirror vs the glm53 oracle), `tests/test_glm_config.py` (config rejections, dense
+TP, constants, block-128 scales, top-k ties, FP8 scale modes; no oracle needed), `tests/test_glm_device.py` (each
+sub-block NEFF vs the mirror, one core), `tests/test_glm_fp8_device.py` (TP-sharded NEFFs through `cpp/neff_io.cpp`),
+`tests/glm_fp8_probe.py` (the device's FP8 matmul semantics), `runtime/tests/structured_tests.cpp` (`glm_tools`),
+`neuron/cpp/host_test.sh` (incl. `glm_model_test`: glm_model.cpp on a fake Neuron runtime), `tests/glm_requant_study.py`
+(FP8 requantisation measurements).
+
+## 8. Review fixes (branch glm53-review-fixes)
+
+All host-side; nothing below has run on a NeuronCore yet.
+
+| # | finding | change | test (host) |
+|---|---|---|---|
+| 1 | head read `x[0]` whatever the parity: wrong residual with fused NEFFs and an odd launch count (45-layer MoE, odd `NEURON_LAYERS`, mixed fused / sub-block plans; 1 fused layer: the embedding) | the head binds the buffer the last launch wrote (parity in the tensor-set key) | `glm_model_test` fused 3 / 4 / 1 layers, mixed plan, `NEURON_LAYERS=3` (24 wrong rows before) |
+| 2 | block-128 FP8 re-rounded to row-scaled E4M3, unmeasured | measured (below); default unchanged; `glm_repack.py --fp8-scale mse` opt-in | `glm_requant_study.py`, `test_glm_config.py` |
+| 3 | finished sequences' KDA slots / host spills never dropped | `GlmModel::state_drop`; the engine calls it on retire for backends with `drop_finished_state()` (GLM only; other families unchanged) | `glm_model_test` state_drop, `prefix_state_test` (fake model) |
+| 4 | no host test of glm_model.cpp | `neuron/cpp/fake_nrt/` (host nrt.h + fake graphs) and `glm_model_test` (page tables, slot LRU, spill / restore, buckets, parity, state_drop, head rows, constants) in `host_test.sh` | 133 checks |
+| 5 | unsupported config features accepted silently | `Geo.validate` rejects the oracle's set (section 6); `indexer_rope_interleave` documented | `test_glm_config.py` |
+| 6 | dense TP=64 refused by MoE checks | expert checks only with MoE layers | `test_glm_config.py` (TP 8..64) |
+| 7 | non-last sampled rows of a prefill chunk returned stale logits | all sampled rows gathered by the head; error without a wide enough head bucket | `glm_model_test` |
+| 8 | block size inferred as ceil(rows / scale rows) | fixed 128, scale shape validated | `test_glm_config.py` (300 x 200 weight) |
+| 9 | ties: equal non-zero pool scores selected > k pools; router / group ties unspecified | `topk_mask`: exactly k, lowest index first (oracle order), from top-k values + comparisons; cost: one more top-k of the same size + ~8 elementwise ops per selection | `test_glm_config.py` (vs the oracle's sort order) |
+| 10 | NEFF / prepared matching checked only dimensions | `geometry.constants` (index_topk, pool, routing, eps, ...) in meta.json and prepared.json, compared key by key; directories without them load with a warning | `glm_model_test` |
+
+FP8 requantisation (finding 2), `tests/glm_requant_study.py`, weight error / output error (with the graphs' FP8
+activation quantisation) per projection, 1024 x 1024 weights through a block-128 FP8 checkpoint:
+
+| weights | rows224 (default) | rows240 | rowsmse | fold (per-input-block scale into the activation) | block (keep block scales) |
+|---|---|---|---|---|---|
+| gaussian | 2.66 / 3.39 % | 2.63 / 3.33 % | 2.52 / 3.26 % | 2.64 / 3.37 % | 0 / 2.06 % |
+| row / column scales (lognormal) | 2.51 / 3.25 % | 2.52 / 3.34 % | 2.36 / 3.22 % | 2.45 / 3.28 % | 0 / 2.17 % |
+| student-t (heavy tails) | 2.41 / 3.16 % | 2.41 / 3.22 % | 2.30 / 3.06 % | 2.43 / 3.27 % | 0 / 1.98 % |
+| 8 outlier input channels x30 | 2.03 / 3.39 % | 2.04 / 3.40 % | 1.90 / 3.29 % | 2.40 / 3.47 % | 0 / 2.61 % |
+
+Tiny block-FP8 MoE checkpoint: residual update per sub-block vs bf16 weights, median: rows224 3.9 %, rows240 3.4 %,
+rowsmse 3.6 %, block 2.5 %. End to end the random tiny network amplifies any FP8 error chaotically (logit rel L2 0.16 to
+0.37 across the options, bf16 0.016): not a ranking. Why 224: trn1 runs IEEE-style E4M3 (max 240; the e4m3fn codes from
+240 to 448 are Inf / NaN there), 224 is the Neuron FP8 path's convention; 448 is not available, 240 gains nothing
+consistent. Within the graph contract (codes + one scale per row) the error is the mantissa rounding onto another grid;
+MSE clipping takes ~5 % off it. **Recommended follow-up (device):** keep the block scales in the graph - a K-blocked
+matmul (per 128-wide input block partial sums times the block's scale, i.e. the scale applied per PSUM tile of the
+tensor engine's 128-deep contraction) or an NKI kernel; measure its cost at decode / prefill and the MoE checkpoint's
+logit loss with and without it on the instance.
+
+Still untested on a device: all of the above (fused-parity fix, state_drop under the real runtime, head row gathering,
+the new top-k ops' trace and cost, constants in real meta.json / prepared.json), plus everything section 6 lists.
