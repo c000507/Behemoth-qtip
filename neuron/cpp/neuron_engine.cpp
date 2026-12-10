@@ -188,6 +188,7 @@ struct Engine::Impl {
     using Snapshot = std::shared_ptr<StateBlob>;
     using Snapshots = std::map<size_t, Snapshot>; // by position = tokens the state has absorbed
     bool state_cache = false;
+    bool drop_finished = false; // model.drop_finished_state(): state_drop on retire also without state_cache
     size_t snap_interval = 1024, snap_tail = 8, state_cap = 0, state_total = 0;
     bool snap_end = true;
     // BEHEMOTH_NEURON_QWEN35_PREFIX_ALIGN=1: snapshots only at multiples of the prefill chunk, the tail one at the last such
@@ -265,6 +266,9 @@ struct Engine::Impl {
                                                            : std::string("off (the model has no usable MTP head / verify buckets)")) << "\n";
         // recurrent family: only with state snapshots (backend support) and opted in
         state_cache = model.recurrent() && model.state_bytes() && model.kv_page_bytes() && env_int("BEHEMOTH_NEURON_QWEN35_PREFIX_CACHE", 0);
+        drop_finished = model.drop_finished_state();
+        if (drop_finished) // keep a done request's pages until retire() (same step, under the lock) so its first page is known
+            scheduler.set_retain_finished(true);
         if (o.prefix_cache.slots && model.recurrent() && !state_cache)
             std::cerr << "Prefix cache: off (the model keeps recurrent state that restored K/V pages do not carry"
                       << (model.state_bytes() ? "; BEHEMOTH_NEURON_QWEN35_PREFIX_CACHE=1 enables the cache with state snapshots)\n" : ")\n");
@@ -335,6 +339,13 @@ struct Engine::Impl {
     // Under the lock: a done request's sequence (prompt + generated tokens with KV) is offered to the prefix cache, the
     // pages it needs copied to the host tier now (synchronously: no step is running), then the request is erased.
     void retire(uint64_t id) {
+        // a backend that keeps per-sequence state the snapshot cache does not manage (GLM's KDA slots / host spills):
+        // the sequence is dead, free it now (its pages are still the request's, so no live sequence shares the first page)
+        if (!state_cache && drop_finished) {
+            const auto &r = scheduler.request(id);
+            if (!r.pages.empty())
+                model.state_drop(r.pages[0]);
+        }
         auto lease = leases.find(id);
         if (cache) {
             const auto &r = scheduler.request(id);

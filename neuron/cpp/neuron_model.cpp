@@ -1681,4 +1681,5 @@ void NeuronModel::state_drop(int first_page) {
     if (backend_)
         backend_->state_drop(first_page);
 }
+bool NeuronModel::drop_finished_state() const { return backend_ && backend_->drop_finished_state(); }
 } // namespace neuron

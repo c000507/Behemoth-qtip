@@ -51,6 +51,10 @@ class Backend {
     virtual void state_save(int, std::byte *) { throw std::logic_error("no state snapshots for this family"); }
     virtual void state_restore(int, const std::byte *) { throw std::logic_error("no state snapshots for this family"); }
     virtual void state_drop(int) {}
+    // true: the engine calls state_drop(first page) when a request retires even without state snapshots (the backend
+    // keeps per-sequence state that only the engine knows is dead: GLM's KDA slots and their host spills). false (the
+    // default): state_drop is only called by the state snapshot cache, as before.
+    virtual bool drop_finished_state() const { return false; }
 };
 // options.model is a GLM prepared directory (prepared.json written by neuron/glm_repack.py).
 bool is_glm_prepared(const std::filesystem::path &);
@@ -108,5 +112,7 @@ class NeuronModel {
     void state_save(int first_page, std::byte *dst);
     void state_restore(int first_page, const std::byte *src);
     void state_drop(int first_page);
+    // The backend wants state_drop(first page) for every retired request, also with the prefix cache off (GLM).
+    bool drop_finished_state() const;
 };
 } // namespace neuron

@@ -379,6 +379,41 @@ void slots_pages_spill() {
     cleanup(fx);
 }
 
+void state_drop() {
+    // finished sequences free their slot and host spill (engine: state_drop on retire, drop_finished_state() = true)
+    auto fx = make_fixture("drop", {{"kda", "dense"}, {"mla", "dense"}}, buckets({"kda", "mla", "dense"}, {1, 2}, {4}, {2, 4}), 3);
+    auto m = open(fx);
+    CHECK(m.b->drop_finished_state());
+    Seq a{{21, 4, 30}, {}}, b{{6, 27, 1}, {}}, c{{9, 2, 24}, {}};
+    for (Seq *s : {&a, &b, &c}) // 3 sequences, 2 slots: a is spilled when c arrives
+        step(m, {{s, {2, 4, 6}, {}}});
+    auto p = m.b->last_profile();
+    CHECK(p.at("kda_live") == 2 && p.at("kda_spilled") == 1 && p.at("kda_spilled_bytes").get<size_t>() > 0);
+    m.b->state_drop(a.pages[0]); // a (spilled) ends
+    p = m.b->last_profile();
+    CHECK(p.at("kda_live") == 2 && p.at("kda_spilled") == 0 && p.at("kda_spilled_bytes") == 0);
+    m.b->state_drop(b.pages[0]); // b (resident) ends: its slot is free again
+    p = m.b->last_profile();
+    CHECK(p.at("kda_live") == 1 && p.at("kda_spilled") == 0 && p.at("kda_drops") == 2);
+    const int spills = p.at("kda_spills");
+    Seq d{{a.pages[0], 13, 19}, {}}; // a new sequence on a's old first page, and c continues: no spill needed
+    auto r = step(m, {{&d, {5, 3, 1, 7}, {}}});
+    CHECK(r.size() == 1 && same(r[0], expect(m, d.history, 3), "new sequence on a dropped first page"));
+    r = step(m, {{&c, {8}, {}}, {&d, {9}, {}}});
+    CHECK(r.size() == 2 && same(r[0], expect(m, c.history, c.history.size() - 1), "c after drops") &&
+          same(r[1], expect(m, d.history, d.history.size() - 1), "d after drops"));
+    CHECK(m.b->last_profile().at("kda_spills") == spills && m.b->last_profile().at("kda_live") == 2);
+    // a dropped sequence cannot continue (its state is gone): loud error, not a silently zeroed state
+    bool threw = false;
+    try {
+        step(m, {{&b, {1}, {}}});
+    } catch (const std::exception &e) {
+        threw = std::string(e.what()).find("no KDA state") != std::string::npos;
+    }
+    CHECK(threw);
+    cleanup(fx);
+}
+
 void bucket_selection() {
     // decode R buckets 1 and 4 (no 2 or 3): 3 rows run as one R=4 launch padded with the scratch slot / page; P picks
     // the smallest table covering the longest row; a 9-token prompt with chunk buckets 4 and 8 runs as 8 + 1 (Q=4 padded)
@@ -405,7 +440,7 @@ void bucket_selection() {
 
 int main() {
     const std::vector<std::pair<const char *, void (*)()>> cases = {
-        {"sub-block mode", sub_block_mode}, {"fused NEFFs: residual parity", fused_parity}, {"slots / pages / spill", slots_pages_spill}, {"bucket selection", bucket_selection}};
+        {"sub-block mode", sub_block_mode}, {"fused NEFFs: residual parity", fused_parity}, {"slots / pages / spill", slots_pages_spill}, {"bucket selection", bucket_selection}, {"state_drop", state_drop}};
     for (const auto &[name, fn] : cases) {
         const int before = failures;
         try {

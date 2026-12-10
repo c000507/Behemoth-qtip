@@ -145,6 +145,18 @@ int main() {
         CHECK(off[1][0].cached == 0 && off[1][0].tokens == cold[0][0].tokens && m["prefix_cache"].is_null());
         off = run({{{XA}}, {{XA}}}, {{"BEHEMOTH_NEURON_QWEN35_PREFIX_CACHE", "1"}, {"BEHEMOTH_FAKE_STATE_SNAPSHOTS", "0"}}, &m);
         CHECK(off[1][0].cached == 0 && m["prefix_cache"].is_null());
+        // a recurrent family without snapshots that asks for state_drop on retire (GLM: KDA slots / host spills): every
+        // retired request's state is dropped (the last step of the second round sees only its own sequence); without the
+        // flag the engine never calls state_drop with the cache off (unchanged for the other families)
+        {
+            const Env glm{{"BEHEMOTH_FAKE_STATE_SNAPSHOTS", "0"}, {"BEHEMOTH_FAKE_DROP_FINISHED", "1"}};
+            auto g = run({{{XA}, {XB}, {S}}, {{S}}}, glm, &m);
+            CHECK(g[0][0].tokens == cold[0][0].tokens && g[0][1].tokens == cold[1][0].tokens && g[1][0].tokens == cold[3][0].tokens);
+            std::cout << "  GLM-style drop on retire: " << m["last_step"].dump() << "\n";
+            CHECK(m["last_step"]["fake_state_drops"].get<uint64_t>() == 3 && m["last_step"]["fake_live_states"].get<uint64_t>() == 1);
+            run({{{XA}, {XB}, {S}}, {{S}}}, {{"BEHEMOTH_FAKE_STATE_SNAPSHOTS", "0"}}, &m);
+            CHECK(m["last_step"]["fake_state_drops"].get<uint64_t>() == 0 && m["last_step"]["fake_live_states"].get<uint64_t>() >= 2);
+        }
         // prompt-lookup speculation stays off for a recurrent model, cache or not (a repeated prompt would draft)
         Env spec = on;
         spec["BEHEMOTH_NEURON_SPEC_TOKENS"] = "6";

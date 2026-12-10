@@ -126,7 +126,7 @@ class GlmModel final : public Backend {
     std::map<int, int> slot_of;
     std::list<int> lru; // sequences with a slot, most recent last
     std::map<int, std::vector<std::vector<char>>> spilled; // sequence -> [rank] bytes of every KDA layer's slot
-    uint64_t spills = 0, restores = 0;
+    uint64_t spills = 0, restores = 0, drops = 0;
 
   public:
     explicit GlmModel(const ModelOptions &o) : options(o), root(o.model) {
@@ -686,7 +686,30 @@ class GlmModel final : public Backend {
             if (g.attn == "mla") p = std::max(p, g.P);
         return std::min(p * PAGE, max_context_);
     }
-    json last_profile() const override { return profile; }
+    json last_profile() const override {
+        json p = profile;
+        size_t spilled_bytes = 0;
+        for (const auto &[seq, blob] : spilled)
+            for (const auto &b : blob)
+                spilled_bytes += b.size();
+        p["kda_live"] = slot_of.size();         // sequences holding a KDA state slot
+        p["kda_spilled"] = spilled.size();      // sequences whose state is on the host
+        p["kda_spilled_bytes"] = spilled_bytes;
+        p["kda_drops"] = drops;
+        return p;
+    }
+    // A finished sequence (identified by its first page): free its KDA slot and its host spill. Called by the engine
+    // when a request retires (drop_finished_state); without it a dead sequence kept its slot until LRU eviction and then
+    // its spilled state (~250 MiB on the dense model) until a new sequence started on the same first page.
+    void state_drop(int seq) override {
+        if (auto it = slot_of.find(seq); it != slot_of.end()) {
+            slot_of.erase(it);
+            lru.remove(seq);
+        }
+        spilled.erase(seq);
+        ++drops;
+    }
+    bool drop_finished_state() const override { return true; }
 
     std::span<const float> forward(const InferenceBatch &batch) override {
         const auto t0 = Clock::now();

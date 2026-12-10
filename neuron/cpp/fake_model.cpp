@@ -44,6 +44,7 @@ struct NeuronModel::Impl {
         uint64_t count = 0, hash = 0;
     };
     std::map<int, State> state; // recurrent mode: per sequence (first page)
+    uint64_t drops = 0;         // state_drop calls
     bool recurrent = false;
     int step_ms = 0;
 };
@@ -76,7 +77,12 @@ void NeuronModel::state_save(int first_page, std::byte *dst) {
     std::memcpy(dst, &it->second, sizeof(Impl::State));
 }
 void NeuronModel::state_restore(int first_page, const std::byte *src) { std::memcpy(&impl_->state[first_page], src, sizeof(Impl::State)); }
-void NeuronModel::state_drop(int first_page) { impl_->state.erase(first_page); }
+void NeuronModel::state_drop(int first_page) {
+    impl_->state.erase(first_page);
+    ++impl_->drops;
+}
+// BEHEMOTH_FAKE_DROP_FINISHED=1: like GLM, the engine drops a retired sequence's state also without snapshots
+bool NeuronModel::drop_finished_state() const { return impl_->recurrent && env("BEHEMOTH_FAKE_DROP_FINISHED", 0); }
 int NeuronModel::cache_pages() const { return impl_->pages; }
 int NeuronModel::vocab() const { return impl_->vocab; }
 int NeuronModel::max_decode_rows() const { return impl_->rows; }
@@ -84,7 +90,9 @@ int NeuronModel::decode_bucket_pages(int pages) const { return pages; }
 bool NeuronModel::has_shared_verify() const { return false; }
 const std::vector<int> &NeuronModel::eos() const { return impl_->eos; }
 int NeuronModel::max_context() const { return impl_->context; }
-nlohmann::json NeuronModel::last_profile() const { return {{"fake_steps", impl_->steps}}; }
+nlohmann::json NeuronModel::last_profile() const {
+    return {{"fake_steps", impl_->steps}, {"fake_live_states", impl_->state.size()}, {"fake_state_drops", impl_->drops}};
+}
 size_t NeuronModel::kv_page_bytes() const { return 16 * sizeof(int); }
 void NeuronModel::kv_save(std::span<const int> device, std::span<const int> host, std::byte *arena) {
     for (size_t i = 0; i < device.size(); ++i)
