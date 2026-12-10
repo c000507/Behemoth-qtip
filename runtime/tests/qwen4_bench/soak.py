@@ -201,7 +201,7 @@ def main():
                 st = {}
             rss = 0
             try:
-                pid = subprocess.run(["pgrep", "-f", "^[^ ]*_worker --model"], capture_output=True, text=True).stdout.split()
+                pid = subprocess.run(["pgrep", "-f", "^[^ ]*_worker[^ ]* --model"], capture_output=True, text=True).stdout.split()
                 if pid:
                     rss = int(open("/proc/%s/status" % pid[0]).read().split("VmRSS:")[1].split()[0]) // 1024
             except Exception:  # noqa: BLE001
