@@ -27,7 +27,7 @@
 #   Q4B_DATA   bench data (make_data.py; default /mnt/nvme/q4r2/data)    Q4B_D0  old gate data (default /mnt/nvme/q4/data)
 #   Q4B_STACK  full | safe: the switch set exported to every GPU run (full = the prod srv_full.sh set)
 #   Q4B_EXTRA_ENV  "VAR=val ..." exported after the stack (A/B of new switches)
-#   Q4B_REPS (5)  Q4B_PY (/mnt/nvme/q4/venv/bin/python)  Q4B_PORT (8031)  Q4B_SOAK_MIN (30)  Q4B_SRV_EXTRA (extra server args)
+#   Q4B_HOT  marker file: no engine / server starts once it exists    Q4B_REPS (5)  Q4B_PY (/mnt/nvme/q4/venv/bin/python)  Q4B_PORT (8031)  Q4B_SOAK_MIN (30)  Q4B_SRV_EXTRA (extra server args)
 # Writes OUT/*.log and OUT/results.md (summarize.py OUT).
 set -u
 OUT=$(realpath -m "$1"); shift
@@ -52,9 +52,10 @@ if [ "$STACK" = full ]; then export $FULL; fi
 [ -n "${Q4B_EXTRA_ENV:-}" ] && export ${Q4B_EXTRA_ENV}
 COM="--model $MODEL --gpus 0,1 --tp --kv fp8"
 QE_BIN=$QE
-if [ "${Q4B_COOL:-0}" != 0 ]; then  # Q4B_COOL: idle seconds before every engine process (power / thermal cool-down between back-to-back loads)
-  printf '#!/bin/bash\nsleep %s\nexec %s "$@"\n' "$Q4B_COOL" "$QE_BIN" > "$OUT/.qe_cool"; chmod +x "$OUT/.qe_cool"; QE=$OUT/.qe_cool
-fi
+# every engine process goes through a launcher: Q4B_COOL idle seconds first (power / thermal cool-down between back-to-back loads),
+# and nothing starts once the Q4B_HOT marker file exists (a temperature guard writes it)
+printf '#!/bin/bash\n[ -f "%s" ] && { echo "HOT marker: not starting" >&2; exit 99; }\nsleep %s\nexec %s "$@"\n' "${Q4B_HOT:-/nonexistent}" "${Q4B_COOL:-0}" "$QE_BIN" > "$OUT/.qe_launch"
+chmod +x "$OUT/.qe_launch"; QE=$OUT/.qe_launch
 log() { echo "[$(date +%T)] $*" | tee -a "$OUT/run.log"; }
 envline() { env | grep -E '^(QWEN4?_|Q4_|QBENCH)' | sort | tr '\n' ' '; }
 
@@ -69,6 +70,8 @@ gpustat() {
 
 srv_start() {  # srv_start TAG [server args...]: test server with the prod flags (+ args)
   local tag=$1; shift
+  [ -f "${Q4B_HOT:-/nonexistent}" ] && { log "HOT marker: server $tag not started"; return 1; }
+  sleep "${Q4B_COOL:-0}"
   nohup "$PY" "$TREE/runtime/tools/qwen_openai_server.py" --worker "$WK" --model "$MODEL" --gpus 0,1 --tp --host 0.0.0.0 --port "$PORT" \
     --max-context 200000 --max-seqs 16 --kv fp8 --chunk ${Q4B_SRV_CHUNK:-512} --prefix-cache 1 --prefix-cache-host-gb 64 --decode-prefill-cost 1024 --feed-max 0 \
     --name qwen4-35b-a3b --vision-threads 24 ${Q4B_SRV_EXTRA:-} "$@" > "$OUT/srv_$tag.log" 2>&1 < /dev/null &
