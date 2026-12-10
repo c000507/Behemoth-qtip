@@ -17,6 +17,7 @@
 #   server   test server (prod flags) on Q4B_PORT: e2e agent load at 1/4/8/16/32 streams (TTFT, ITL p50/p95/p99), cold
 #            prompts, mixed prefill + decode, single stream, tools / structured outputs / tool streaming / vision / needle
 #   policy   test server per MTP policy (plain, adaptive k<=2, adaptive k<=3, fixed k=1/2/3): e2e agent load 1/4/8/16
+#   e2e      perf-only server run (agent / cold / mixed load, single stream, needle 32k/100k); Q4B_SRV_CHUNK sets --chunk
 #   soak     test server, soak.py for Q4B_SOAK_MIN minutes
 #
 # The GPUs must be free (no server on them). env:
@@ -93,9 +94,9 @@ gpuinfo)
     gpustat; amd-smi metric -m 2>/dev/null | grep -E 'GPU:|USED_VRAM'
     pgrep -af '[_]worker --model|[q]wen_openai_server' || echo "no server on the GPUs"; } > "$OUT/gpuinfo.log" 2>&1 ;;
 prefill)
-  for c in 512 2048 4096; do
+  for c in ${Q4B_PF_CHUNKS:-512 2048 4096}; do
     timeout 1500 $QE $COM --chunk $c --max-context 140000 --serve-seqs 2 --mtp --mtp-seqs 2 --bench-file $DATA/pg19_40k.i32 \
-      --bench-tail 1024,4096,8192,32768,131072 512,2048 > "$OUT/prefill_c$c.log" 2>&1; log "prefill chunk $c rc $?"
+      --bench-tail 1024,4096,8192,32768,131072 $([ $c -ge 2048 ] && echo 512,2048 || echo 512) > "$OUT/prefill_c$c.log" 2>&1; log "prefill chunk $c rc $?"
   done ;;
 profile)
   P=$OUT/prof; mkdir -p "$P"
@@ -177,6 +178,15 @@ server)
   grep -h "MTP\|accept" "$OUT/srv_main.log" | tail -3 > "$OUT/s_mtp_stats.log"
   log "server tests done"
   srv_stop ;;
+e2e)  # perf-only server run (e.g. Q4B_SRV_CHUNK=2048 / switch A/B): agent load, cold prompts, mixed load, single stream
+  srv_start e2e --mtp --mtp-seqs 16 --mtp-max 0 --mtp-k 2 || continue
+  grep -h "KV pool\|serving" "$OUT/srv_e2e.log" | head -2 > "$OUT/e2e_pool.log"
+  "$PY" "$HERE/e2e_load.py" --port $PORT --scenario agent --conc 1,4,8,16,32 --prefix-tokens 8000 --max-tokens 256 --reqs 2 > "$OUT/e2e_agent.log" 2>&1
+  "$PY" "$HERE/e2e_load.py" --port $PORT --scenario cold --conc 1,4 --prefix-tokens 16000 --max-tokens 64 --reqs 2 > "$OUT/e2e_cold.log" 2>&1
+  "$PY" "$HERE/e2e_load.py" --port $PORT --scenario mixed --conc 8 --prefix-tokens 8000 --max-tokens 256 --inject-tokens 16000 --mixed-s 60 > "$OUT/e2e_mixed.log" 2>&1
+  "$PY" $TREE/runtime/tests/qwen4_structured/decode_rate.py 3 $PORT > "$OUT/s_rate.log" 2>&1
+  "$PY" "$HERE/needle.py" --port $PORT --data $DATA --tokens 32000,100000 > "$OUT/s_needle.log" 2>&1
+  srv_stop; log "e2e done" ;;
 policy)
   for pol in plain a2 a3 f1 f2 f3; do
     case $pol in plain) A="";; a2) A="--mtp --mtp-seqs 16 --mtp-max 0 --mtp-k 2";; a3) A="--mtp --mtp-seqs 16 --mtp-max 0 --mtp-k 3";;
