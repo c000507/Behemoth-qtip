@@ -38,12 +38,11 @@ __device__ __forceinline__ uint4 ld_sys16(const void *p) {
 // the 64 contiguous columns [64h, 64h+64) of the chunk = 8 WMMA k-steps of 8 columns; the k permutation is the same for the token
 // operand), B = token rows from global (TT tiles of 16 tokens; the weight fragments are reused for all of them).
 template <int TT, bool BF>
-__global__ __launch_bounds__(256) void q4_skinny_kernel(const uint16_t *__restrict__ w1, int m1, const uint16_t *__restrict__ w2, int m2, int n,
-                                                        const uint16_t *__restrict__ x, int ldx, int rows, void *__restrict__ y1, int ldy1,
-                                                        void *__restrict__ y2, int ldy2, Q4ArMirror mir) {
+__device__ __forceinline__ void skinny_body(int blk, const uint16_t *__restrict__ w1, int m1, const uint16_t *__restrict__ w2, int m2, int n,
+                                            const uint16_t *__restrict__ x, int ldx, int rows, void *__restrict__ y1, int ldy1,
+                                            void *__restrict__ y2, int ldy2, Q4ArMirror mir) {
     __shared__ __align__(16) float red[8][TT][32][8];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
-    int blk = int(blockIdx.x);
     const uint16_t *w = w1;
     void *y = y1;
     int ldy = ldy1;
@@ -104,6 +103,13 @@ __global__ __launch_bounds__(256) void q4_skinny_kernel(const uint16_t *__restri
     }
 }
 
+template <int TT, bool BF>
+__global__ __launch_bounds__(256) void q4_skinny_kernel(const uint16_t *__restrict__ w1, int m1, const uint16_t *__restrict__ w2, int m2, int n,
+                                                        const uint16_t *__restrict__ x, int ldx, int rows, void *__restrict__ y1, int ldy1,
+                                                        void *__restrict__ y2, int ldy2, Q4ArMirror mir) {
+    skinny_body<TT, BF>(int(blockIdx.x), w1, m1, w2, m2, n, x, ldx, rows, y1, ldy1, y2, ldy2, mir);
+}
+
 // ---------------------------------------------------------------- fp8 weights (128x128 block scales) x bf16 activations quantised on the fly
 typedef int v2i __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ v8f wmma8(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1, v8f c) {
@@ -120,13 +126,13 @@ __device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float 
 // arithmetic of q_act_quant) in registers and feeds them as the B fragment. Weights: A = 4 x 16 contiguous bytes per lane and chunk.
 // Q: the activations are already quantised (x8 [rows][ldx] bytes, xs [rows][n/128]) -> B fragments straight from memory (no VALU quant)
 template <int TT, bool BF, bool Q>
-__global__ __launch_bounds__(256) void q4_skinny8_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int n, const void *__restrict__ xv_,
-                                                         int ldx, int rows, void *__restrict__ y, int ldy, Q4ArMirror mir, const float *__restrict__ xs) {
+__device__ __forceinline__ void skinny8_body(int blk, const uint8_t *__restrict__ w, const float *__restrict__ ws, int n, const void *__restrict__ xv_,
+                                             int ldx, int rows, void *__restrict__ y, int ldy, Q4ArMirror mir, const float *__restrict__ xs) {
     const uint16_t *x = static_cast<const uint16_t *>(xv_);
     const uint8_t *x8 = static_cast<const uint8_t *>(xv_);
     __shared__ __align__(16) float red[8][TT][32][8];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
-    const int f0 = int(blockIdx.x) * 16;
+    const int f0 = blk * 16;
     const int nch = n / 128;
     const uint8_t *wr = w + size_t(f0 + c) * n + 64 * h;
     const float *wsr = ws + size_t(f0 / 128) * nch;
@@ -230,6 +236,21 @@ __global__ __launch_bounds__(256) void q4_skinny8_kernel(const uint8_t *__restri
         }
     }
 }
+template <int TT, bool BF, bool Q>
+__global__ __launch_bounds__(256) void q4_skinny8_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int n, const void *__restrict__ xv_,
+                                                         int ldx, int rows, void *__restrict__ y, int ldy, Q4ArMirror mir, const float *__restrict__ xs) {
+    skinny8_body<TT, BF, Q>(int(blockIdx.x), w, ws, n, xv_, ldx, rows, y, ldy, mir, xs);
+}
+// fp8 linear (pre-quantised activations, f32 out) + a small bf16 linear on the bf16 rows of the same input in one launch
+// (DeltaNet in_proj_qkvz + in_proj_b|a): blocks [0, m/16) the fp8 kernel's, the rest the bf16 kernel's (same arithmetic each)
+__global__ __launch_bounds__(256) void q4_skinny8_bf16_kernel(const uint8_t *__restrict__ w, const float *__restrict__ ws, int m, int n,
+                                                              const uint8_t *__restrict__ x8, const float *__restrict__ xs, int ldx, int rows,
+                                                              float *__restrict__ y, int ldy, const uint16_t *__restrict__ w2, int m2,
+                                                              const uint16_t *__restrict__ x, float *__restrict__ y2, int ldy2) {
+    const int b = int(blockIdx.x), nb = m / 16;
+    if (b < nb) skinny8_body<1, false, true>(b, w, ws, n, x8, ldx, rows, y, ldy, Q4ArMirror{}, xs);
+    else skinny_body<1, false>(b - nb, w2, m2, nullptr, 0, n, x, ldx, rows, y2, ldy2, nullptr, 0, Q4ArMirror{});
+}
 }  // namespace
 
 void q4_gemm_bf16(const uint16_t *w, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
@@ -259,6 +280,12 @@ static void gemm8_launch(const uint8_t *w8, const float *ws, int m, int n, const
 void q4_gemm_fp8(const uint8_t *w8, const float *ws, int m, int n, const uint16_t *x, int ldx, int rows, void *y, int ldy, bool out_bf16, hipStream_t st,
                  const Q4ArMirror *mirror) {
     gemm8_launch(w8, ws, m, n, x, ldx, rows, y, ldy, out_bf16, st, mirror, nullptr);
+}
+void q4_gemm_fp8q_bf16(const uint8_t *w8, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int ldx, int rows, float *y, int ldy,
+                       const uint16_t *w2, int m2, const uint16_t *x, float *y2, int ldy2, hipStream_t st) {
+    if (n % 128 || ldx % 8 || m % 128 || m2 % 16 || rows < 1 || rows > 16) throw std::runtime_error("q4_gemm_fp8q_bf16: n % 128, m % 128, m2 % 16, rows 1..16");
+    q4_skinny8_bf16_kernel<<<unsigned(m / 16 + m2 / 16), 256, 0, st>>>(w8, ws, m, n, x8, xs, ldx, rows, y, ldy, w2, m2, x, y2, ldy2);
+    HIP_CHECK(hipGetLastError());
 }
 void q4_gemm_fp8q(const uint8_t *w8, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int ldx, int rows, void *y, int ldy, bool out_bf16,
                   hipStream_t st, const Q4ArMirror *mirror) {

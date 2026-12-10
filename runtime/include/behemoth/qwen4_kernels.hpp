@@ -203,6 +203,9 @@ void q4_gemm_fp8(const uint8_t *w8, const float *ws, int m, int n, const uint16_
                  const Q4ArMirror *mirror = nullptr);
 
 // same with activations already quantised (q_act_quant layout: x8 [rows][ldx] e4m3, xs [rows][n/128] f32): no per-block quantisation work
+// q4_gemm_fp8q (f32 out) of w8 [m][n] and q4_gemm_bf16 (f32 out) of w2 [m2][n] on the bf16 rows x of the same input, one launch (rows <= 16)
+void q4_gemm_fp8q_bf16(const uint8_t *w8, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int ldx, int rows, float *y, int ldy,
+                       const uint16_t *w2, int m2, const uint16_t *x, float *y2, int ldy2, hipStream_t st);
 void q4_gemm_fp8q(const uint8_t *w8, const float *ws, int m, int n, const uint8_t *x8, const float *xs, int ldx, int rows, void *y, int ldy, bool out_bf16,
                   hipStream_t st, const Q4ArMirror *mirror = nullptr);
 

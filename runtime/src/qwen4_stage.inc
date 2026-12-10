@@ -847,9 +847,15 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         } else {
             const int Wq = c.conv_dim(), nv = c.lin_nv, Wz = Wq + V + 2 * nv;
             if (B <= 64 && w.f_qkvz.fp8) {
+                static const bool qkvz_ba = std::getenv("QWEN4_QKVZ_BA") != nullptr;  // in_proj_b|a in the qkvz launch (B <= 16)
+                if (hq && qkvz_ba && B <= 16)
+                    q4_gemm_fp8q_bf16(w.f_qkvz.w8.data(), w.f_qkvz.ws.data(), w.f_qkvz.m, w.f_qkvz.n, q4_x8.data(), q4_xs.data(), H, B, z.data(), Wz,
+                                      w.w_ba.data(), 2 * nv, q4_mixed.data(), z.data() + Wq + V, Wz, stream);
+                else {
                 if (hq) q4_gemm_fp8q(w.f_qkvz.w8.data(), w.f_qkvz.ws.data(), w.f_qkvz.m, w.f_qkvz.n, q4_x8.data(), q4_xs.data(), H, B, z.data(), Wz, false, stream);
                 else q4_gemm_fp8(w.f_qkvz.w8.data(), w.f_qkvz.ws.data(), w.f_qkvz.m, w.f_qkvz.n, q4_mixed.data(), H, B, z.data(), Wz, false, stream);
                 q4_gemm_bf16(w.w_ba.data(), 2 * nv, H, q4_mixed.data(), H, B, z.data() + Wq + V, Wz, false, stream);
+                }
             } else if (B <= 64)
                 q4_gemm_bf16(w.f_qkvz.w.data(), w.f_qkvz.m, w.f_qkvz.n, q4_mixed.data(), H, B, z.data(), Wz, false, stream, w.w_ba.data(), 2 * nv, z.data() + Wq + V, Wz);
             else {
