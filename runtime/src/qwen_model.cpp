@@ -302,6 +302,13 @@ struct QwenStage {
     DeviceBuffer<uint8_t> xq8;    // W8A8: fp8 activations [chunk][max in] + per-128 scales
     DeviceBuffer<float> xqs, gpart;
     Linear lm8;                   // fp8 lm_head (block-quantised at load) unless QWEN_LMHEAD_BF16
+    // qwen4 MTP drafts over the vocabulary prefix [0, 2 * dlm_n) only (QWEN4_DRAFT_VOCAB = dlm_n): rank 0 its own lm8 rows [0, dlm_n),
+    // rank 1 a copy of rows [dlm_n, 2 * dlm_n) (from rank 0's shard). Drafts only: verification uses the full head.
+    int dlm_n = 0, dlm_voff = 0;
+    const uint8_t *dlm_p = nullptr;
+    const float *dlm_s = nullptr;
+    DeviceBuffer<uint8_t> dlm_w8;
+    DeviceBuffer<float> dlm_ws;
     // ---- MTP speculative decoding (mtp.* weights; loaded when want_mtp)
     bool want_mtp = false, has_mtp = false, mtp_prefill = false;
     LayerW mtpw;                  // the MTP decoder layer (gated full attention + dense MLP, own KV pages)
@@ -884,7 +891,7 @@ struct QwenStage {
     void decode_layer(LayerW &w, int B, const int *meta, int T, bool grp = false);
     void decode_enqueue(int B, int pass, int T);
     void decode_launch(int B, int pass = PLAIN, int T = 1);  // graph per (pass, T, bucket) unless QWEN_NO_GRAPH
-    void topk_rows(int nrows);  // logits_d rows -> cand (device) -> host
+    void topk_rows(int nrows, int n = 0, int vo = -1);  // logits_d rows ([nrows][n], default the vocab shard) -> cand (device) -> host
     // candidates of the given state rows (gathered into eX): final norm, lm_head, top-k -> host
     void cand_rows(const std::vector<int> &rows) {
         const int H = cfg.hidden;
@@ -2546,8 +2553,8 @@ void QwenStage::alloc_batch(int bm) {
     HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&cand_ih), size_t(bm) * TOPK * 4, hipHostMallocDefault));
 }
 
-void QwenStage::topk_rows(int nrows) {
-    q_topk(logits_d.data(), nrows, cfg.vocab, TOPK, voff, cand_v.data(), cand_i.data(), TOPK, topk_sv.data(),
+void QwenStage::topk_rows(int nrows, int n, int vo) {
+    q_topk(logits_d.data(), nrows, n > 0 ? n : cfg.vocab, TOPK, vo >= 0 ? vo : voff, cand_v.data(), cand_i.data(), TOPK, topk_sv.data(),
            topk_si.data(), stream);
     HIP_CHECK(hipMemcpyAsync(cand_vh, cand_v.data(), size_t(nrows) * TOPK * 4, hipMemcpyDeviceToHost, stream));
     HIP_CHECK(hipMemcpyAsync(cand_ih, cand_i.data(), size_t(nrows) * TOPK * 4, hipMemcpyDeviceToHost, stream));

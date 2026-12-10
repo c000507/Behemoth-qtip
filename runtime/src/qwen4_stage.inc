@@ -173,6 +173,21 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
         lm8.ws.resize(size_t(cfg.vocab / 128) * size_t(H / 128));
         q_quant_weight_bf16(lm_head_w.data(), cfg.vocab, H, lm8.w8.data(), lm8.ws.data(), stream);
         HIP_CHECK(hipStreamSynchronize(stream));
+        const int dn = std::getenv("QWEN4_DRAFT_VOCAB") ? std::atoi(std::getenv("QWEN4_DRAFT_VOCAB")) : 0;
+        if (dn > 0 && tp == 2 && dn % 128 == 0 && 2 * dn <= cfg.vocab && voff == r * cfg.vocab) {
+            dlm_n = dn;
+            if (r == 0) {
+                dlm_p = lm8.w8.data(), dlm_s = lm8.ws.data(), dlm_voff = 0;
+            } else {  // rows [dn, 2 dn) of rank 0's shard, quantised exactly like rank 0's lm8 (same 128-row blocks)
+                std::vector<uint8_t> b = q4::extract(ck, *ex.at("lm_head.weight"), qc, 0, tp);
+                std::vector<uint16_t> rows(size_t(dn) * H);
+                std::memcpy(rows.data(), b.data() + size_t(dn) * H * 2, rows.size() * 2);
+                dlm_w8.resize(size_t(dn) * H);
+                dlm_ws.resize(size_t(dn / 128) * (H / 128));
+                quant_fp8(dlm_w8.data(), dlm_ws.data(), rows, dn, H);
+                dlm_p = dlm_w8.data(), dlm_s = dlm_ws.data(), dlm_voff = dn;
+            }
+        }
     }
     up16(q4_fg, "model.language_model.hyper_connection_mixer.hc_norm.weight");
     up16(q4_fd, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight");
@@ -752,6 +767,11 @@ void QwenStage::decode_enqueue_q4(int B, int pass, int T) {
         q_rows_scatter(q4_mr.data(), 4 * H, meta2_d.data() + 6 * bmax, mchain.data(), B, stream);  // chain input
         // draft logits: the fp8 lm_head of the main path when it is loaded (QWEN4_FP8_LIN lm / all); drafts only (verification is exact)
         static const bool draft_bf16 = std::getenv("QWEN4_DRAFT_LM_BF16") != nullptr;
+        if (!draft_bf16 && B <= 64 && dlm_n > 0) {  // vocabulary prefix [0, 2 dlm_n), half per rank
+            q4_gemm_fp8(dlm_p, dlm_s, dlm_n, H, state.data(), H, B, logits_d.data(), dlm_n, false, stream);
+            topk_rows(B, dlm_n, dlm_voff);
+            return;
+        }
         if (!draft_bf16 && B <= 64 && lm8.fp8) q4_gemm_fp8(lm8.w8.data(), lm8.ws.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, false, stream);
         else q_bf16_gemv_any(lm_head_w.data(), c.vocab, H, state.data(), H, B, logits_d.data(), c.vocab, stream);
         topk_rows(B);

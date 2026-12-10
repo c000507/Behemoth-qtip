@@ -2499,9 +2499,13 @@ __global__ __launch_bounds__(1024) void topk_kernel(const float *__restrict__ lo
     const long base = long(row) * rstride + long(seg) * CL;
     const float *x = logits + base;
     const int V = min(CL, Vrow - seg * CL);
+    // per-wave histograms (the keys of a row pile into a few bins: one shared histogram serialises on LDS atomics), summed per bin,
+    // then wave 0 finds the bin of the K-th largest key with a lane-parallel suffix scan (same selection as a serial scan from bin 255)
+    __shared__ unsigned whist[32][256];
     __shared__ unsigned hist[256];
     __shared__ uint32_t s_prefix, s_mask;
     __shared__ int s_need, cgt, ceq;
+    const int wv = threadIdx.x >> 5, ln = threadIdx.x & 31;
     if (threadIdx.x == 0) {
         s_prefix = 0;
         s_mask = 0;
@@ -2509,27 +2513,50 @@ __global__ __launch_bounds__(1024) void topk_kernel(const float *__restrict__ lo
     }
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - 8 * pass;
-        if (threadIdx.x < 256) hist[threadIdx.x] = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) whist[wv][ln + 32 * j] = 0;
         __syncthreads();
         const uint32_t prefix = s_prefix, mask = s_mask;
         for (int i = threadIdx.x; i < V; i += 1024) {
             const uint32_t k = fkey(x[i]);
-            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+            if ((k & mask) == prefix) atomicAdd(&whist[wv][(k >> shift) & 255u], 1u);
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            int need = s_need, cum = 0, sel = 0;
-            for (int bin = 255; bin >= 0; --bin) {
-                if (cum + int(hist[bin]) >= need) {
-                    sel = bin;
-                    need -= cum;
-                    break;
-                }
-                cum += int(hist[bin]);
+        if (threadIdx.x < 256) {
+            unsigned t = 0;
+#pragma unroll 8
+            for (int w = 0; w < 32; ++w) t += whist[w][threadIdx.x];
+            hist[threadIdx.x] = t;
+        }
+        __syncthreads();
+        if (wv == 0) {
+            // lane l owns bins 255 - 8l .. 248 - 8l (descending)
+            int c[8], tot = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) tot += (c[i] = int(hist[255 - 8 * ln - i]));
+            int inc = tot;  // inclusive prefix over lanes 0..l
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int o = __shfl_up(inc, off, 32);
+                if (ln >= off) inc += o;
             }
-            s_need = need;
-            s_prefix = prefix | (uint32_t(sel) << shift);
-            s_mask = mask | (255u << shift);
+            const int need0 = s_need;
+            const unsigned long long hit = __ballot(inc >= need0);
+            const int first = hit ? __ffsll(hit) - 1 : 31;
+            if (ln == first) {
+                int need = need0, cum = inc - tot, sel = 0;
+                for (int i = 0; i < 8; ++i) {
+                    if (cum + c[i] >= need) {
+                        sel = 255 - 8 * ln - i;
+                        need -= cum;
+                        break;
+                    }
+                    cum += c[i];
+                }
+                s_need = need;
+                s_prefix = prefix | (uint32_t(sel) << shift);
+                s_mask = mask | (255u << shift);
+            }
         }
         __syncthreads();
     }
