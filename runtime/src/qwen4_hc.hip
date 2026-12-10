@@ -140,6 +140,7 @@ __global__ __launch_bounds__(1024) void q4_hc_write_kernel(uint16_t *__restrict_
     float rv[8], ov[8], pv[8];
     const size_t ri = size_t(t) * W + s * D + d;
     unpack8(*reinterpret_cast<const uint4 *>(r + ri), rv);
+    const uint4 gv = *reinterpret_cast<const uint4 *>(gain + s * D + d);  // before the exchange wait (one round trip less after it)
     const float ij = inj[size_t(t) * HC + s];
     unsigned rnd = 0;
     if (cy) {
@@ -221,7 +222,13 @@ __global__ __launch_bounds__(1024) void q4_hc_write_kernel(uint16_t *__restrict_
     }
     *reinterpret_cast<uint4 *>(r + ri) = pack8(nv);
     const float inv = stream_inv(ss);
-    store_xn(nv, inv, gain, s * D + d, xn + ri);
+    {
+        float g[8], o[8];
+        unpack8(gv, g);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = nv[i] * inv * (1.0f + g[i]);  // store_xn arithmetic
+        *reinterpret_cast<uint4 *>(xn + ri) = pack8(o);
+    }
     if (peer_hbase || peer_ll) {
         __threadfence();
         __syncthreads();
@@ -491,6 +498,16 @@ __global__ __launch_bounds__(512) void q4_hc_mix8_kernel(const uint16_t *__restr
 #pragma unroll
         for (int j = 0; j < 4; ++j) a[s][j] = *reinterpret_cast<const u4v *>(ur + 16 * j);
     }
+    // operands that do not depend on this kernel's work, loaded before the barriers (one memory round trip less each)
+    float uscv[HC];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) uscv[s] = usc[((s * D + d0) / 128) * 2 + kh];
+    uint4 xnv[HC];
+    {
+        const int tok0 = min(int(blockIdx.y) * 16 + c, T - 1);
+#pragma unroll
+        for (int s = 0; s < HC; ++s) xnv[s] = kh == 0 ? *reinterpret_cast<const uint4 *>(xn + size_t(tok0) * W + s * D + d0 + 8 * h) : make_uint4(0, 0, 0, 0);
+    }
     if constexpr (FA) {
         if (threadIdx.x < LR)
             for (int i = 0; i < T; ++i) {
@@ -521,7 +538,7 @@ __global__ __launch_bounds__(512) void q4_hc_mix8_kernel(const uint16_t *__restr
                 tmp = wmma8(a[s][j][0], a[s][j][1], qd[4 * j], qd[4 * j + 1], tmp);
                 tmp = wmma8(a[s][j][2], a[s][j][3], qd[4 * j + 2], qd[4 * j + 3], tmp);
             }
-            const float k = usc[((s * D + d0) / 128) * 2 + kh] * scq;
+            const float k = uscv[s] * scq;
             acc[s] = zero8();
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc[s][i] = tmp[i] * k;
@@ -541,7 +558,7 @@ __global__ __launch_bounds__(512) void q4_hc_mix8_kernel(const uint16_t *__restr
 #pragma unroll
             for (int s = 0; s < HC; ++s) {
                 float xv[8];
-                unpack8(*reinterpret_cast<const uint4 *>(xn + size_t(tok) * W + s * D + d0 + 8 * h), xv);
+                unpack8(xnv[s], xv);  // MTT == 1: tok == the row loaded above
 #pragma unroll
                 for (int i = 0; i < 8; ++i) mix[i] += sigm(acc[s][i] + red[dg][s][lane][i]) * xv[i];
             }
