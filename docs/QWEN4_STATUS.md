@@ -231,3 +231,84 @@ at 24 threads, 38 s at 8 pinned cores. TTFT of a cold image request = encode + p
 sizes above); a repeated image costs 0.06-0.3 s. Decode while images encode back to back: 185 -> 177 tok/s (-4%) at 24 niced
 threads (baseline 186). Attention is quadratic (a 12k-patch image is 2/3 attention); a GPU tower would be much faster but is out
 of scope by request.
+
+## Decode speed (2026-12-10, branch qwen4-speed)
+
+### Roofline (measured, per GPU, TP2, FULL stack)
+- R9700 HBM: 640 GB/s streaming read (1 GB, = nominal), copy 550 GB/s r+w; hot re-read from the 64 MB MALL 1.55-1.7 TB/s (16-32 MB);
+  one HIP graph node costs 2.35 us even for an empty kernel; a graph of 4 MB read kernels reaches 470 GB/s per kernel. GPU clocks under decode
+  (auto DPM): sclk ~3.35 GHz, mclk 1258 MHz; forcing `high` is slower (sclk capped at 2.3 GHz) - leave auto. (`/mnt/nvme/q4speed/bw.hip`)
+- Bytes per decode token per GPU at B=1: DeltaNet layer 42.7 MB (qkvz 12.6, out 4.2, fp32 state 2 MB r+w, MoE 15.2 = router 1 + 8 experts
+  x 1.57 + shared 1.6, two HC modules 8.5), QSA layer ~39 MB; 40 layers 1.67 GB + lm_head vocab shard (fp8) 254 MB + PLE 21 + MTP K/V-only 23
+  = ~1.98 GB = 3.09 ms at 640 GB/s. Measured 6.84 ms -> 45 % of the roofline. B=4 (distinct rows, ~27 experts touched per layer):
+  ~3.4 GB = 5.3 ms vs 9.57 (55 %); B=16 (~73 experts): ~7.1 GB = 11.1 ms vs 16.6 (67 %, expert bytes dominate, MoE GEMMs at ~640 GB/s).
+- So B=1 is latency-bound (614 graph nodes, each a 3-20 us latency chain: load -> quant -> WMMA -> reduce -> store), B=16 is close to
+  bandwidth-bound. NOTE: earlier B=4/16 numbers in this file forked identical rows (all rows route to the same 8 experts); `QBENCH_DISTINCT=64`
+  (qwen_eval --bench-ks) gives every row its own tail. Old vs distinct: B=4 7.77 vs 9.57 ms, B=16 10.87 vs 16.61 ms.
+
+### Per-kernel profile, B=1 (rocprofv3, rank 1, us per token; profiled step 8.1 ms vs 6.84 ms unprofiled)
+| kernel class | us/token | count | achieved |
+|---|---|---|---|
+| fp8 qkvz / qkv GEMV | 837 | 40 | 565 GB/s |
+| MoE gate/up (8 experts + shared) | 767 | 40 | 494 GB/s |
+| HC mix (fp8 up, act fused) | 705 | 80 | 240 GB/s (16 blocks) |
+| exchange + residual write (hc_write) | 662-1114 | 80 | latency |
+| HC down (fp8) | 565 | 80 | 300 GB/s |
+| lm_head + PLE + MTP fc | 512 | 7 | ~600 GB/s (lm_head) |
+| router (fused route/plan) | 431 | 40 | ~100 GB/s (latency) |
+| MoE down | 409 | 40 | 461 GB/s |
+| attn / DeltaNet out-proj | 403 | 40 | 420 GB/s |
+| DeltaNet recurrence | 197 | 30 | 320 GB/s (fp32 state) |
+| attention + indexer + rope | ~250 | | |
+| launch gaps | ~800 | 614 nodes | |
+B=16: MoE gate/up 4727 + down 2591 (near peak), exchange 2117, DeltaNet state 1483 (~680 GB/s), HC 1160 us.
+Exchange trace (`QWEN4_ARTRACE=1`, s_memrealtime stamps in the exchange kernel): B=1 per exchange 1.1 / 3.5 us before the poll (attn / MoE:
+mirror + flag), 1.1-1.5 us poll, 3.5-4 us after (peer read over PCIe + residual/norm); B=16 4-6 / 4-10 / 12-13 us.
+MTP draft pass: 63 % of it was a bf16 lm_head GEMV (806 us).
+
+### Changes (all bit-identical in the verified path unless noted; switches default off in the library, on in srv_full.sh)
+1. Drafts use the fp8 lm_head (default when lm8 exists; `QWEN4_DRAFT_LM_BF16=1` restores bf16): draft pass 1.29 -> ~0.85 ms. Draft bits only.
+2. `QWEN4_AR_LL=1`: LL (flag-in-data) exchange words - every 8-byte word is {2 bf16, round+1}, written with one 64-bit system-scope store by
+   the producer (GEMM epilogue mirror / MoE combine), the peer polls the words themselves: no separate flag, fence, push counter or second
+   PCIe read. Separate host slots (`ar_ll`, 4 x 512 KB, reader's NUMA node). Exchange B=1 7.3 -> 4.1 us; B=16 ~29 -> ~13 us.
+3. top-k (`q_topk`): per-wave radix histograms + lane-parallel bin search (the single LDS histogram serialised on atomics; same selection).
+4. `QWEN4_DRAFT_VOCAB=61440`: drafts over the vocabulary prefix [0, 122880) (99.9 % of tokens in our data; ids are BPE-merge ordered), half per
+   rank (rank 1 holds a 126 MB fp8 copy of rows [61440, 122880) of rank 0's shard). Draft lm_head 254 -> 126 MB per rank. Draft bits only;
+   acceptance unchanged within noise (32768 lost acceptance, not used).
+5. `QWEN4_QKVZ_BA=1`: DeltaNet in_proj_qkvz (fp8) and in_proj_b|a (bf16) in one launch (B <= 16).
+6. HC mix / exchange kernels load their independent operands (xn row, up scales, norm gain) before the barriers / the exchange wait.
+Tried, no gain (kept default off or dropped): L2/MALL prefetch blocks inside the exchange kernel (`QWEN4_PF`, the HC/GEMV kernels are latency
+not bandwidth bound: hot weights did not shorten them), one-launch HC read with a device-counter handoff (`QWEN4_HC_ONE`, 17.4 vs 15.9 us),
+router + route/plan inside the MLP HC mix (bit-exact, dropped: the work moved, the chain did not shrink), DPM `high`.
+
+### Results (deployed to 8031 2026-12-10; prod config: FULL + QWEN4_AR_LL + QWEN4_DRAFT_VOCAB=61440 + QWEN4_QKVZ_BA, mtp2 weights; qwen_eval --bench-ks with QBENCH_DISTINCT=64)
+Step ms before (prod binary b6c5cca0) -> after:
+
+| ctx | B | k=0 | k=1 | k=2 |
+|---|---|---|---|---|
+| 1k | 1 | 6.84 -> 6.56 | 8.96 -> 7.99 | 11.12 -> 9.33 |
+| 1k | 4 | 9.57 -> 9.19 | 12.81 -> 11.50 | 15.64 -> 13.30 |
+| 1k | 16 | 16.61 -> 15.52 | 26.96 -> 22.59 | 39.35 -> 32.83 |
+| 32k | 1 | 7.01 -> 6.70 | 9.17 -> 8.19 | 11.41 -> 9.61 |
+| 32k | 4 | 9.78 -> 9.37 | 13.25 -> 11.91 | 16.73 -> 14.16 |
+| 32k | 16 | 16.81 -> 15.71 | 28.06 -> 23.63 | 44.61 -> 37.23 |
+
+Plain decode -4 % (B=1) to -7 % (B=16); MTP steps -11 % to -17 % (the draft passes). Prefill unchanged (32k cold 4.66 s both).
+End to end on 8031 (prod flags, MTP k=2, vision on): single-stream `decode_rate.py` 175 -> 209 tok/s (+19 %); `loadtest.py` 256 tokens
+n=1 183 -> 215, n=4 470 -> 548, n=16 885 -> 1039 tok/s aggregate (+17 %); TTFT unchanged.
+Quality: serve ppl identical to the old binary (short 8.5090, 4007+254 2.1795, 16+1500 4.6280: the trunk is bit-identical); MTP greedy ==
+plain (k=1, k=2, alone: 8/8 lp, 3/3 agent, 3/3 code; batched k=2 lp 1/8 identical = same as the old binary, pre-existing); prefix tests
+1500/700 and 3000/2100 with MTP all PASS; batch test 8/8; qwen4_kernel_tests pass; server: tools 16/16, tool_stream FAILS 0, vision mm_test
+FAILS 0, structured outputs 167/168 + 168/168 (the miss is a temperature-0.8 "person" name running to max_tokens; the old binary does the same:
+finish=length 7/192 old, 4/192 new, 8/192 new without the draft vocab).
+
+### What is left (honest)
+- B=1 is a latency problem, not a bandwidth one: ~600 kernels x (2-4 us launch + DRAM-latency chain). Prefetching weights into L2/MALL did not
+  help (kernels already finish one-shot loads quickly; the chain is load -> quantise -> WMMA -> reduce -> store), node fusion that only moves
+  work (router into the HC mix) did not help either. The remaining lever is a persistent / megakernel decode layer (cross-kernel overlap of the
+  weight loads with the previous op's tail), weeks of work.
+- HC read (down + mix) is ~1.2 ms/token at B=1 for 336 MB; the mix kernel has only 16 blocks (the 128-feature fp8 activation scale) - a
+  split with a cross-block amax could double its parallelism.
+- B=16: MoE experts already stream at ~640 GB/s; the DeltaNet fp32 state (33 MB r+w per layer at B=16, 1.5 ms/step) would halve in bf16
+  (numerics change, needs a long-context quality gate).
+- Batched MTP k=2 greedy differs from plain for some prompts (pre-existing, also with the old binary).
