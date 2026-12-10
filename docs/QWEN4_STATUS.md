@@ -312,3 +312,85 @@ finish=length 7/192 old, 4/192 new, 8/192 new without the draft vocab).
 - B=16: MoE experts already stream at ~640 GB/s; the DeltaNet fp32 state (33 MB r+w per layer at B=16, 1.5 ms/step) would halve in bf16
   (numerics change, needs a long-context quality gate).
 - Batched MTP k=2 greedy differs from plain for some prompts (pre-existing, also with the old binary).
+
+## Round 2: test harness, batched-MTP identity fix, prefill / decode (2026-12-11, branch qwen4-round2)
+
+### Harness
+`runtime/tests/qwen4_bench/run.sh OUT [phase ...]` (one entry point; phases gpuinfo prefill profile decode accept mtpid quality kld server
+e2e policy soak; results in OUT/*.log + OUT/results.md via summarize.py; data from make_data.py; env Q4B_STACK=full|safe, Q4B_EXTRA_ENV for
+A/B switches, Q4B_REPS, Q4B_SRV_CHUNK, Q4B_COOL). e2e_load.py: code-agent load (shared ~8k-token prefix + short tail) at N streams, TTFT /
+ITL p50/p95/p99, cold-prefix and mixed prefill+decode scenarios. soak.py: mixed load incl. cancels, json_schema, tools, images, /stats + RSS
+monitor, probe identity before/after. kld.py / ref_dump.py: KLD / top-1 vs a CPU fp32 reference (qwen4_ref.py) per position bucket.
+
+### Batched MTP greedy != plain greedy (root cause, fix)
+Decode-shaped kernels used a different fp32 reduction order above 16 rows: the fused router (QWEN4_MOE_FUSE, T <= 16: 16 K-split waves
+summed in wave order) vs the T > 16 router GEMM (4 waves, pairwise), and Q4_GU16 (16-wave gate/up only for mt == 1, 8 waves for mt 2/4).
+An MTP verify pass of B x (k+1) > 16 rows therefore routed / computed gate-up with bits different from the same row decoded alone (plain
+decode B <= 16), and greedy outputs diverged after a few tokens. Fix: `QWEN4_ROWINV=1` - the 16-wave router arithmetic (shared device
+function) for every T and the 16-wave gate/up for mt 2/4. Baseline FULL (mtpid phase, 16 distinct 1.5k-6k prompts, 96 tokens): batched
+MTP == plain k=1 B=16 1/16, k=2 B=8 0/8, B=16 1/16, k=3 B=8 3/8, B=16 1/16; plain batch B=24 0/24. FULL + ROWINV: every group identical
+(k=1/2/3 x B=2/4/8/16), plain B=24 23/24 (the remaining prompt: a packed prefill pass above 1024 rows uses the big MoE kernel, alone the
+small one - known noise-level prefill difference, as unaligned cuts).
+ROWINV cost (w4, 250 W cap): for every T it cost 1-3 % prefill (16-wave router at 2048 rows, 16-wave gate/up at 512-row tails), so
+`QWEN4_ROWINV=1` now covers decode-shaped passes only (T <= 64), `=2` every T. Decode with ROWINV: B=16 plain 15.54 -> 15.78 ms, B=16 k=1
+23.26 -> 20.97, k=2 35.78 -> 30.91, B=8 k=3 28.22 -> 25.47 (the 16-wave gate/up is faster at 2 / 4 token tiles).
+
+### Quality baseline (FULL vs safe stack vs CPU fp32 reference, KLD on the reference's top-64, `kld` phase)
+| text (tokens) | FULL vs safe KLD / top-1 | safe vs fp32 KLD / top-1 | FULL vs fp32 KLD / top-1 | ppl safe / FULL |
+|---|---|---|---|---|
+| prose0 (179) | 0.064 / 0.871 | 0.058 / 0.888 | 0.075 / 0.893 | 10.209 / 10.377 (fp32 9.955) |
+| wiki (16k; fp32 first 2k) | 0.033 / 0.921 | 0.025 / 0.946 | 0.030 / 0.931 | 7.673 / 7.708 |
+| code (16k; fp32 2k) | 0.019 / 0.964 | 0.012 / 0.972 | 0.021 / 0.966 | 1.813 / 1.818 |
+| pg19 (41k; fp32 4k) | 0.036 / 0.913 | 0.029 / 0.934 | 0.041 / 0.908 | 7.449 / 7.469 |
+FULL vs safe by position (pg19): 0-2k 0.044, 2-8k 0.043, 8-16k 0.038, 16-32k 0.034, 32-41k 0.033: no growth with context. FULL costs
++0.3 % (code) to +0.5 % (wiki) ppl on long text, +1.6 % on the short passage.
+
+### Negative / no-gain this round (kept default off)
+- `QWEN4_PF_AR2` (two copy streams, exchange cut in pieces): 2048-row tail 202 -> 307 ms (much slower; the slot-reuse waits throttle the
+  pipelined rounds with 4 host slots). `QWEN4_PF_AR_PIECES=4` worse still.
+- `QWEN4_HC_MIXS=2|4` (decode HC mix over 32 / 64 blocks, last-block quantisation, bit-identical): B=1 6.55 -> 6.48 ms, B=4 equal, B=16 +2.5 %.
+
+### Prefill (round 2)
+Profile, one 2048-row pass at ctx 0 (rocprofv3, rank 0, span ~216 ms profiled / ~201-213 ms unprofiled):
+| class | ms | share | bound |
+|---|---|---|---|
+| GPU idle (exposed PCIe exchange, host-staged DMA) | 48.4 | 22 % | PCIe (8 MB / exchange, D2H + H2D serial) |
+| MoE gate/up (q4_big<4,true>, 256 MB weights / call) | 17.0 | 8 % | HBM, ~600 GB/s (at roofline) |
+| MoE down (q4_big<4,false>, 128 MB weights + 75 MB y write) | 18.7 | 9 % | ~440 GB/s incl. the y round trip |
+| MoE combine + router + top-k/plan | 9.8 | 5 % | combine reads y (75 MB) at ~500 GB/s |
+| HC down / mix / write / act | 15.4 / 12.2 / 13.9 / 1.4 | 20 % | down + mix L2-bound (xn / up re-read per tile), write ~HBM |
+| fp8 linears (w8a8_big: qkvz, out, qkv, o, idx) | 15.3 | 7 % | compute (small share) |
+| attention (dense at ctx 0) | 14.1 | 6.5 % | 28 ms at 32k (sparse 2051 keys + indexer) |
+| DeltaNet (chunk A/B, norm, conv, prep, b|a) | 17.8 | 8 % | latency / compute |
+| act-quant, casts, rope, PLE, idx, flags | ~10 | 5 % | |
+Cold prefill (qwen_eval --bench-tail, pg19, MTP head loaded; 300 W before the cap): chunk 512 5.7-6.0k tok/s at 1k-131k, chunk 2048
+8.2k (1k) / 10.5k (4k) / 10.2k (8k) / 10.0k (32k) / 9.7k (131k), chunk 4096 8.2k / 11.9k / 11.6k / 11.3k / 10.9k. Tails: 512 rows 73-85 ms,
+2048 rows 201-231 ms (1k..131k): long context costs only ~+15 % per pass at 131k (sparse attention).
+Changes (default off in the library, bits identical, verified by wiki16k QWEN_DUMP_TOP md5 + split-test parts 1/2/4 + 32 decode steps):
+- `QWEN4_PF_PIPE=1`: per-part MoE exchange rounds (the next layer's part 0 waits only for its own rows) + per-part hc_read in phase B.
+  250 W cap: 2048-row tail 213 -> 202 ms (8k) / 228 -> 206 ms (32k); cold 32k 9.6k -> 10.2k tok/s (chunk 2048), 10.8k -> 10.6k (chunk 4096).
+- `QWEN4_HC_PF=1|2`: prefill HC down with 2 feature tiles per block (xn read once per 2 tiles), =2 also 8 token tiles per mix block: ~1 %.
+- MoE down / combine (y round trip of 75 MB per 2048 rows) and the PCIe exchange are the remaining structural costs; a deterministic fused
+  combine needs a sorted / atomic-free reduction (not done).
+Prefix-cache contract at chunk >= 1024 (found this round, prod build): passes of >= 1024 rows use the big grouped MoE GEMM, smaller passes the
+small kernel (different fp32 order), so "cold split at 64-aligned points == chunk split" is no longer bit-exact at --chunk 2048 (3000/2100 and
+20000/13000 FAIL; chunk 512 PASS). GPU / host restore + tail == cold split at P (bits) and MTP-after-restore == plain still PASS. A cache hit vs a
+cold prefill can differ at noise level (same class as unaligned cuts). `Q4_MOE_BIG_MIN=4097` (small kernel up to 4096 rows) would restore it at
+some prefill cost - not measured (window lost to a host reset).
+
+### Decode (round 2)
+Baseline step ms (FULL, QBENCH_DISTINCT=64, 5 process reps, spread < 1 %, 300 W): see the round-2 table in the NOTES / bench results; ctx 8k:
+B=1 6.69 / 8.22 / 9.72 / 11.16 (k 0..3), B=2 7.70 / 9.68 / 11.44 / 13.15, B=4 9.39 / 11.99 / 14.64 / 17.15, B=8 12.04 / 16.13 / 21.88 / 29.86,
+B=16 16.34 / 25.20 / 39.26 / 60.68. ctx 1k..100k within ~5 % (B=1 6.58 -> 6.89). Plain decode marginal cost is ~0.45-0.55 ms per distinct
+row at B >= 8 (expert bytes): verify passes of 48-64 rows are bandwidth bound, so k >= 2 does not pay at B=16.
+MTP acceptance per draft depth (greedy, k=3, conditional): code 0.82 / 0.79 / 0.75, prose 0.70 / 0.54 / 0.45, JSON 0.93 / 0.89 / 0.90,
+tool / agent 0.72 / 0.78 / 0.81, 32k chat 0.56 / 0.78 / 0.58. Expected tok/s (bench steps x acceptance): best k = 3 at B <= 4 for code / JSON /
+tools, 2 for prose / long chat; B=8 k=1-2; B=16 k=1. Adaptive-k now starts from a Qwen4 step table (qwen_worker, selected for qwen4 model dirs;
+QWEN_STEP_TABLE=27b|q4 forces one) instead of the 27B table (which picked k=2 at B=8 / 16). Server policy comparison not run (host reset).
+Decode profile B=1 (584 graph nodes, gaps 26 % of the span): gate/up 20.3 us x 40, qkvz+ba 22 us x 30 (~90 % of HBM), HC mix 8.7 + down 7.0 us
+x 80, exchange 6-12 us x 80, router 10.6 us x 40, lm_head 72 us.
+
+### Host resets during the round
+.229 hard-reset three times (00:20, 00:52, 03:04), every time within seconds of both GPUs stepping from idle to full load together (profiler
+start, split-test start, first load-test burst on a fresh server); the third with the 250 W cap (1 s sampler: 211-289 W per GPU, junction
+91 C). No kernel log / pstore / SEL. Not thermal. GPU work stopped after the third (lead's instruction); prod restored each time.
