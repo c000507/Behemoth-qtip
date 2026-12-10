@@ -199,8 +199,21 @@ def ties():
     check(torch.allclose(w.sum(-1), torch.full((3,), g.rscale)), 'routing weights still sum to routed_scaling_factor')
 
 
+def fp8_scale_modes():
+    """--fp8-scale mse keeps the graphs' contract (E4M3 codes <= 224, f32 per-row scale) and lowers the row error."""
+    torch.manual_seed(3)
+    w = torch.randn(2, 64, 300) * torch.exp(torch.randn(2, 64, 1))
+    ca, sa = RP.to_fp8_rows(w)
+    cm, sm = RP.to_fp8_rows_mse(w)
+    ok = cm.dtype == G.F8 and cm.shape == w.shape and sm.shape == w.shape[:-1] and bool(torch.isfinite(cm.float()).all())
+    ok = ok and float(cm.float().abs().max()) <= 224 and bool((sm > 0).all())
+    err = lambda c, s: float(((c.float() * s.unsqueeze(-1) - w) ** 2).sum())
+    check(ok and err(cm, sm) <= err(ca, sa), f'mse row scales: contract kept, squared error {err(cm, sm):.4g} <= amax {err(ca, sa):.4g}')
+    check(RP.FP8_SCALE == 'amax' and float(ca.float().abs().max()) == 224, 'default stays amax / 224')
+
+
 def main():
-    for fn in (unsupported_features, dense_tp, constants, block128, ties):
+    for fn in (unsupported_features, dense_tp, constants, block128, ties, fp8_scale_modes):
         print(f'-- {fn.__name__}')
         fn()
     if failures:

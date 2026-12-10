@@ -101,10 +101,40 @@ class Checkpoint:
         return w
 
 
+FP8_SCALE = 'amax'  # --fp8-scale: 'amax' (default) or 'mse' (see to_fp8_rows_mse)
+
+
 def to_fp8_rows(w):
-    """f32 [..., out, in] -> (E4M3 codes, f32 scale [..., out]) with max |code| 224."""
+    """f32 [..., out, in] -> (E4M3 codes, f32 scale [..., out]) with max |code| 224.
+
+    224, not 448: trn1 runs IEEE-style E4M3 (the HLO is retargeted from e4m3fn, tools_patch_fp8_hlo.py), whose largest
+    finite value is 240; the e4m3fn codes above it are Inf / NaN there. 224 is the Neuron FP8 path's convention (one code
+    of headroom); 240 gives no consistent gain (per projection 2.66 -> 2.63 % weight error on gaussian weights,
+neuron/tests/glm_requant_study.py)."""
+    if FP8_SCALE == 'mse':
+        return to_fp8_rows_mse(w)
     s = torch.amax(torch.abs(w), dim=-1).clamp(min=1e-30) / 224.0
     return (w / s.unsqueeze(-1)).to(G.F8), s.float()
+
+
+def to_fp8_rows_mse(w, grid=31, lo=0.70):
+    """Same contract (codes <= 224, f32 row scale), the scale chosen per row from clip factors lo .. 1 of amax / 224 to
+    minimise the row's squared error (clipping vs max-abs). Opt-in (--fp8-scale mse): ~5 % lower requantisation error
+    of block-FP8 checkpoints per projection, not validated on the device or a real checkpoint (GLM53.md)."""
+    shape = w.shape
+    w2 = w.reshape(-1, shape[-1]).float()
+    amax = w2.abs().amax(-1).clamp(min=1e-30)
+    best_s, best_e = None, None
+    for a in torch.linspace(lo, 1.0, grid):
+        s = amax * a / 224.0
+        e = (((w2 / s.unsqueeze(-1)).clamp(-224, 224).to(G.F8).float() * s.unsqueeze(-1) - w2) ** 2).sum(-1)
+        if best_s is None:
+            best_s, best_e = s.clone(), e
+        else:
+            b = e < best_e
+            best_s[b], best_e[b] = s[b], e[b]
+    codes = (w2 / best_s.unsqueeze(-1)).clamp(-224, 224).to(G.F8)
+    return codes.reshape(shape), best_s.reshape(shape[:-1]).float()
 
 
 def bf16(w):
@@ -244,7 +274,11 @@ def main():
     ap.add_argument('--ep', type=int, default=None)
     ap.add_argument('--weights', default='fp8', choices=['fp8', 'bf16'])
     ap.add_argument('--layers', type=int, default=None, help='keep only the first N layers (reduced-size validation)')
+    ap.add_argument('--fp8-scale', default='amax', choices=['amax', 'mse'],
+                    help='row scale of the E4M3 weights: amax / 224 (default) or the per-row MSE-optimal clip (experimental)')
     a = ap.parse_args()
+    global FP8_SCALE
+    FP8_SCALE = a.fp8_scale
     cfg = json.loads((Path(a.model) / 'config.json').read_text())
     if a.layers:
         cfg = truncate_config(cfg, a.layers)
@@ -263,7 +297,7 @@ def main():
             files[f'r{r}/L{l:03d}.bin'] = write_file(out / f'r{r}/L{l:03d}.bin', pk.layer(l, r))
         print(f'layer {l} ({g.attn[l]}, {g.mlp[l]}) packed', flush=True)
     kinds = [{'attn': 'kda' if g.attn[l] == 'linear_attention' else 'mla', 'mlp': g.mlp[l]} for l in range(g.L)]
-    manifest = {'format': 'glm53-neuron-prepared', 'version': 1, 'geometry': g.meta(), 'weights': a.weights,
+    manifest = {'format': 'glm53-neuron-prepared', 'version': 1, 'geometry': g.meta(), 'weights': a.weights, 'fp8_scale': a.fp8_scale,
                 'layers': kinds, 'eos': g.eos, 'max_context': g.max_context, 'files': files, 'source': str(Path(a.model).resolve()),
                 'config': cfg}
     (out / 'prepared.json').write_text(json.dumps(manifest))
