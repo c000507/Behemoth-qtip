@@ -49,7 +49,7 @@ def probe(a):
     return json.loads(d)["choices"][0]["message"]["content"] if st == 200 else "HTTP %d" % st
 
 
-GARBAGE = re.compile(r"(�{3,})|(.{1,4})\2{12,}", re.S)
+GARBAGE = re.compile("(\ufffd{3,})|([^\\s\\-=|_*#.]{1,4})\\2{15,}", re.S)  # replacement chars, or a short non-formatting token looping
 
 
 def png_bytes(seed):
@@ -121,7 +121,9 @@ def main():
                     got += 1
                     if got >= want:
                         break
-            c.sock.close()  # abort mid-stream
+            if c.sock is not None:
+                c.sock.close()  # abort mid-stream (a response that already ended needs nothing)
+            c.close()
             note("cancel")
             return
         if kind == "json":
@@ -213,8 +215,11 @@ def main():
                 vram = " ".join(re.findall(r"USED_VRAM: (\d+ MB)", vram))
             except Exception:  # noqa: BLE001
                 pass
-            s = {"t": time.time(), "running": st.get("running"), "waiting": st.get("waiting"), "kv_free": st.get("kv_pages_free"),
-                 "cached": st.get("cached_tokens"), "rss_mb": rss}
+            act = st.get("active") or {}
+            pc = st.get("prefix_cache") or {}
+            thr = (st.get("throughput") or {}).get("60s") or {}
+            s = {"t": time.time(), "running": act.get("decode_streams"), "prefilling": act.get("prefill_streams"), "waiting": act.get("queued"),
+                 "kv_free": pc.get("kv_pages_free"), "cached": pc.get("cached_tokens"), "gen_tok_s": thr.get("gen_tok_s"), "rss_mb": rss}
             samples.append(s)
             with lock:
                 print("mon %s jobs %d ok %d err %d cancel %d | %s" % (time.strftime("%H:%M:%S"), stats["jobs"], stats["ok"], stats["err"], stats["cancel"],
@@ -229,10 +234,12 @@ def main():
         t.join()
     time.sleep(10)  # let cancelled requests drain
     st = get(a, "/stats")
-    if st.get("running", 0) or st.get("waiting", 0):
-        fails.append("after soak: running %s waiting %s (leaked requests?)" % (st.get("running"), st.get("waiting")))
-    if samples and samples[0]["kv_free"] is not None and st.get("kv_pages_free") is not None:
-        print("kv_pages_free start %s end %s (cached tokens %s)" % (samples[0]["kv_free"], st.get("kv_pages_free"), st.get("cached_tokens")),
+    act = st.get("active") or {}
+    pc = st.get("prefix_cache") or {}
+    if act.get("decode_streams", 0) or act.get("prefill_streams", 0) or act.get("queued", 0):
+        fails.append("after soak: active %s (leaked requests?)" % act)
+    if samples and samples[0]["kv_free"] is not None and pc.get("kv_pages_free") is not None:
+        print("kv_pages_free start %s end %s (cached tokens %s)" % (samples[0]["kv_free"], pc.get("kv_pages_free"), pc.get("cached_tokens")),
               file=logf, flush=True)
     rss = [s["rss_mb"] for s in samples if s["rss_mb"]]
     p1 = probe(a)
