@@ -807,8 +807,8 @@ void q4_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8,
     if (p.tm != 16 * mt) throw std::runtime_error("q4_gateup_small: plan tm must be 16 * mt");
     const dim3 grid(unsigned(r.Il / 16), unsigned(p.maxtiles));
     static const bool gu16 = std::getenv("Q4_GU16") != nullptr;  // 16 K-split waves (one K block each) for single-tile decode
-    static const bool rowinv = std::getenv("QWEN4_ROWINV") != nullptr;  // ... and for 2 / 4 token tiles (row-count invariant arithmetic)
-    if (gu16 && (mt == 1 || rowinv)) {
+    static const int rowinv = std::getenv("QWEN4_ROWINV") ? std::atoi(std::getenv("QWEN4_ROWINV")) : 0;  // ... and for 2 / 4 token tiles
+    if (gu16 && (mt == 1 || rowinv >= 2 || (rowinv == 1 && p.T <= 64))) {                                // (row-count invariant arithmetic)
 #define L16(M) q4_gu_small_kernel<M, 16><<<grid, 512, 0, st>>>(r.wgu, r.sgu, r.Il, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h)
         if (mt == 1) L16(1);
         else if (mt == 2) L16(2);
@@ -927,12 +927,14 @@ void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *works
     static const bool fuse_router = std::getenv("QWEN4_MOE_FUSE") != nullptr;  // item 4: router GEMM + route + plan in one launch (T <= 16)
     if (!x8_in) q_act_quant(x, H, T, H, reinterpret_cast<uint8_t *>(ws + L.x8), reinterpret_cast<float *>(ws + L.xs), st);
     const int ep_n = w.routed.E == w.E_global ? 0 : w.routed.E;
-    // QWEN4_ROWINV: passes of more than 16 rows (MTP verify, plain decode B > 16, prefill) use the fused router's arithmetic too, so a
-    // token's routing does not depend on the pass's row count (batched MTP greedy == plain greedy, packed prefill == alone below 1024 rows)
-    static const bool rowinv = std::getenv("QWEN4_ROWINV") != nullptr;
+    // QWEN4_ROWINV: passes of more than 16 rows use the fused router's arithmetic too, so a token's routing does not depend on the pass's
+    // row count (batched MTP greedy == plain greedy; =2 also packed prefill == alone below 1024 rows)
+    // QWEN4_ROWINV=1: decode-shaped passes (T <= 64: verify, plain decode B > 16, short prefill pieces); =2: every T (packed prefill too,
+    // ~1-3 % slower prefill; passes >= 1024 rows still take the big MoE GEMM, so packed == alone is not complete there anyway)
+    static const int rowinv = std::getenv("QWEN4_ROWINV") ? std::atoi(std::getenv("QWEN4_ROWINV")) : 0;
     if (fuse_router && T <= 16 && P <= 4096) {
         q4_router_fused(x, H, w.router, w.router_rows, logits, w.E_global, slots, w.ep_base, ep_n, idx, wgt, pl, st);
-    } else if (fuse_router && rowinv) {
+    } else if (fuse_router && (rowinv >= 2 || (rowinv == 1 && T <= 64))) {
         q4_router_logits16(x, H, T, w.router, w.router_rows, logits, st);
         q4_route_plan(logits, w.router_rows, w.E_global, slots, w.ep_base, ep_n, idx, wgt, pl, st);
     } else {
