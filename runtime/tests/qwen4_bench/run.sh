@@ -51,6 +51,10 @@ for v in $(env | grep -oE '^(QWEN4?_[A-Z0-9_]+|Q4_[A-Z0-9_]+)='); do unset "${v%
 if [ "$STACK" = full ]; then export $FULL; fi
 [ -n "${Q4B_EXTRA_ENV:-}" ] && export ${Q4B_EXTRA_ENV}
 COM="--model $MODEL --gpus 0,1 --tp --kv fp8"
+QE_BIN=$QE
+if [ "${Q4B_COOL:-0}" != 0 ]; then  # Q4B_COOL: idle seconds before every engine process (power / thermal cool-down between back-to-back loads)
+  printf '#!/bin/bash\nsleep %s\nexec %s "$@"\n' "$Q4B_COOL" "$QE_BIN" > "$OUT/.qe_cool"; chmod +x "$OUT/.qe_cool"; QE=$OUT/.qe_cool
+fi
 log() { echo "[$(date +%T)] $*" | tee -a "$OUT/run.log"; }
 envline() { env | grep -E '^(QWEN4?_|Q4_|QBENCH)' | sort | tr '\n' ' '; }
 
@@ -91,7 +95,7 @@ log "phase $ph (stack $STACK; $(envline))"
 case $ph in
 gpuinfo)
   { echo "date $(date)"; echo "host $(hostname)"; echo "tree $TREE"; (cd "$TREE" && git rev-parse HEAD 2>/dev/null; git -C "$TREE" status --short 2>/dev/null | head -5)
-    echo "qwen_eval md5 $(md5sum < $QE | cut -c1-8) qwen_worker md5 $(md5sum < $WK | cut -c1-8)"; echo "stack $STACK: $(envline)"
+    echo "qwen_eval md5 $(md5sum < $QE_BIN | cut -c1-8) qwen_worker md5 $(md5sum < $WK | cut -c1-8)"; echo "stack $STACK: $(envline)"
     gpustat; amd-smi metric -m 2>/dev/null | grep -E 'GPU:|USED_VRAM'
     pgrep -af '[_]worker --model|[q]wen_openai_server' || echo "no server on the GPUs"; } > "$OUT/gpuinfo.log" 2>&1 ;;
 prefill)
