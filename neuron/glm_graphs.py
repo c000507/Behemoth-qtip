@@ -196,6 +196,32 @@ def lin(h, t, name):
     return bf(y).reshape(*shape[:-1], w.shape[0])
 
 
+def topk_mask(score, k, valid=None):
+    """Boolean mask of the k largest entries along the last dim, ties broken towards the LOWEST index (the oracle's
+    order: std::partial_sort / std::sort with `a < b` on equal scores), exactly k entries (fewer when fewer are valid).
+
+    Device top-k primitives leave the order of equal values unspecified, so only top-k *values* are used here (they are
+    the same whatever the tie order) plus comparisons: kth = the k-th largest value; every entry above it is selected;
+    of the entries equal to it, the `need = k - #above` lowest indices, found by a second top-k over (n - index) of the
+    tied entries. Cost over a plain topk(...) >= kth mask: one more top-k of the same size and ~8 elementwise / reduction
+    ops on the score tensor (no gather / scatter: one-hot sums, as elsewhere in these graphs)."""
+    n = score.shape[-1]
+    if valid is not None:
+        score = torch.where(valid, score, torch.full_like(score, -3e38))
+    kth = torch.topk(score, k, dim=-1)[0][..., -1:]
+    above = score > kth
+    tie = score == kth
+    if valid is not None:
+        tie = tie & valid
+    need = k - above.sum(dim=-1, keepdim=True)                                         # >= 1 whenever tie is non-empty
+    rev = (n - torch.arange(n, device=score.device)).to(score.dtype)                   # larger = lower index (exact < 2^24)
+    order = torch.where(tie, rev.expand_as(score), torch.zeros_like(score))
+    vals = torch.topk(order, k, dim=-1)[0]                                             # tied entries, lowest index first
+    pick = (torch.arange(k, device=score.device) == (need - 1)).to(score.dtype)        # one-hot of position need-1
+    t2 = (vals * pick).sum(dim=-1, keepdim=True)
+    return above | (tie & (order >= t2) & (order > 0))
+
+
 def silu_limited(gate, up, limit):
     gate = torch.clamp(gate, max=limit)
     up = torch.clamp(up, -limit, limit)
@@ -329,10 +355,7 @@ def mla_block(n, t, g, R, Q, P, allreduce, kv8=False):
         complete = torch.div(qpos + 1, pool, rounding_mode='floor')                     # [R, Q, 1] complete pools
         pidx = torch.arange(NP, dtype=torch.int64, device=n.device).reshape(1, 1, NP)
         valid = pidx < complete
-        score = score - pidx.float() * 1e-30                                            # ties (relu zeros) -> lower pool first, as the oracle
-        score = torch.where(valid, score, torch.full_like(score, -3e38))
-        kth = torch.topk(score, g.topk // pool, dim=-1)[0][..., -1:]                    # k-th best pool score
-        chosen = (score >= kth) & valid                                                 # (scores are distinct: tie-break above)
+        chosen = topk_mask(score, g.topk // pool, valid)                                # ties (relu zeros) -> lower pool first, as the oracle
         tail = kpos.reshape(1, 1, keys) >= complete * pool
         visible = visible & (chosen.unsqueeze(-1).expand(R, Q, NP, pool).reshape(R, Q, keys) | tail)
     kvb = t['kvb'].reshape(hl, g.qdim + g.vdim, KR).float()
@@ -357,21 +380,20 @@ def route(n, t, g):
     scores = torch.sigmoid(torch.matmul(n.float(), t['rw'].T))                         # [T, E] f32 router
     choice = scores + t['rb']
     T = n.shape[0]
-    experts = torch.arange(g.E, device=n.device)
-    # one-hot masks instead of scatter / gather: torch scatter into [T, E] gave wrong rows on trn1 for T = 16
-    # (tests/test_glm_device.py), the comparisons are exact and cheap at E <= 288
+    # masks instead of scatter / gather: torch scatter into [T, E] gave wrong rows on trn1 for T = 16
+    # (tests/test_glm_device.py), the comparisons are exact and cheap at E <= 288. Ties: lowest group / expert first,
+    # as the oracle (topk_mask).
+    allowed = None
     if g.groups > 1:
         per = g.E // g.groups
         top2 = torch.topk(choice.reshape(T, g.groups, per), 2, dim=-1)[0].sum(-1)      # [T, groups]
-        gsel = torch.topk(top2, g.top_groups, dim=-1)[1]                               # [T, top_groups]
-        allowed = (gsel.unsqueeze(-1) == (experts // per).reshape(1, 1, g.E)).any(dim=1)
-        choice = torch.where(allowed, choice, torch.full_like(choice, -3e38))
-    top = torch.topk(choice, g.K, dim=-1)[1]                                           # [T, K]
-    onehot = (top.unsqueeze(-1) == experts.reshape(1, 1, g.E)).float()                 # [T, K, E]
-    w = torch.einsum('tke,te->tk', onehot, scores)
+        gmask = topk_mask(top2, g.top_groups)                                          # [T, groups]
+        allowed = gmask.unsqueeze(-1).expand(T, g.groups, per).reshape(T, g.E)
+    sel = topk_mask(choice, g.K, allowed).float()                                      # [T, E], K ones per row
+    w = sel * scores
     if g.norm_topk:
         w = w / (w.sum(dim=-1, keepdim=True) + 1e-20)
-    return torch.einsum('tke,tk->te', onehot, w * g.rscale)
+    return w * g.rscale
 
 
 def moe_block(n, t, g, allreduce, mode='all'):

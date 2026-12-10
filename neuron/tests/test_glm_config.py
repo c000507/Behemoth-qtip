@@ -148,8 +148,59 @@ def block128():
         check(ok, 'a scale tensor of the wrong shape is refused')
 
 
+def reference_topk(score, k, valid=None):
+    """The oracle's selection: sort by (score descending, index ascending), first k valid entries."""
+    out = np.zeros(score.shape, bool)
+    for idx in np.ndindex(score.shape[:-1]):
+        s = score[idx]
+        cand = [i for i in range(len(s)) if valid is None or valid[idx][i]]
+        for i in sorted(cand, key=lambda i: (-s[i], i))[:k]:
+            out[idx][i] = True
+    return out
+
+
+def ties():
+    rng = np.random.default_rng(5)
+    ok_all = True
+    for trial in range(200):
+        n = int(rng.integers(3, 40))
+        k = int(rng.integers(1, n + 1))
+        score = rng.integers(-3, 4, (2, 3, n)).astype(np.float32) * float(rng.choice([1.0, 0.37, 1e-3]))  # many exact ties
+        valid = rng.random((2, 3, n)) < 0.8 if trial % 2 else None
+        got = G.topk_mask(torch.from_numpy(score), k, None if valid is None else torch.from_numpy(valid)).numpy()
+        want = reference_topk(score, k, valid)
+        if not np.array_equal(got, want):
+            ok_all = False
+            print('    mismatch', score, k, valid, got, want)
+            break
+    check(ok_all, 'topk_mask = oracle order (score desc, index asc) on 200 random tie-heavy cases, with / without a valid mask')
+    # equal non-zero pool scores: exactly k pools, the lowest ones (the old score - pidx * 1e-30 tie-break selected all
+    # of them: 1e-30 is below the resolution of a non-zero f32 score)
+    score = torch.tensor([[[0.5, 0.25, 0.5, 0.5, 0.5, 0.1]]])
+    old = score - torch.arange(6).float() * 1e-30
+    old_count = int((old >= torch.topk(old, 2, dim=-1)[0][..., -1:]).sum())
+    got = G.topk_mask(score, 2)
+    check(got.tolist() == [[[True, False, True, False, False, False]]] and old_count == 4, 'equal non-zero pool scores: k pools, lowest first (old rule: 4 of k=2)')
+    # MoE routing with tied router choices and tied groups: the oracle's experts (lowest index on ties)
+    cfg = tiny_config(moe=True, n_routed_experts=8, num_experts_per_tok=2, n_group=4, topk_group=2)
+    g = G.Geo(cfg, 1)
+    H = g.H
+    n = torch.randn(3, H)
+    t = {'rw': torch.zeros(8, H), 'rb': torch.tensor([0.1, 0.1, 0.3, 0.1, 0.1, 0.1, 0.3, 0.1])}
+    comb = G.route(n, t, g)
+    # sigmoid(0) = 0.5: choice = 0.5 + rb. Group sums (top 2 of 2): [1.2, 1.4, 1.2, 1.4] -> groups 1 and 3; experts in them
+    # {2: .8, 3: .6, 6: .8, 7: .6} -> 2 and 6
+    sel = (comb > 0).numpy()
+    check(all(np.flatnonzero(r).tolist() == [2, 6] for r in sel), 'routing ties -> oracle experts [2, 6]')
+    t['rb'] = torch.full((8,), 0.2)          # everything tied: groups 0 and 1, experts 0 and 1
+    sel = (G.route(n, t, g) > 0).numpy()
+    check(all(np.flatnonzero(r).tolist() == [0, 1] for r in sel), 'all-tied routing -> experts [0, 1]')
+    w = G.route(n, t, g)
+    check(torch.allclose(w.sum(-1), torch.full((3,), g.rscale)), 'routing weights still sum to routed_scaling_factor')
+
+
 def main():
-    for fn in (unsupported_features, dense_tp, constants, block128):
+    for fn in (unsupported_features, dense_tp, constants, block128, ties):
         print(f'-- {fn.__name__}')
         fn()
     if failures:
