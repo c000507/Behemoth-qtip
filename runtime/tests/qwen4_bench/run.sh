@@ -16,6 +16,7 @@
 #            split test, batch test, kernel unit tests
 #   server   test server (prod flags) on Q4B_PORT: e2e agent load at 1/4/8/16/32 streams (TTFT, ITL p50/p95/p99), cold
 #            prompts, mixed prefill + decode, single stream, tools / structured outputs / tool streaming / vision / needle
+#   kld      the ppl + KLD part of quality alone
 #   policy   test server per MTP policy (plain, adaptive k<=2, adaptive k<=3, fixed k=1/2/3): e2e agent load 1/4/8/16
 #   e2e      perf-only server run (agent / cold / mixed load, single stream, needle 32k/100k); Q4B_SRV_CHUNK sets --chunk
 #   soak     test server, soak.py for Q4B_SOAK_MIN minutes
@@ -145,7 +146,7 @@ quality)
       if [ $st = full ]; then E="$FULL ${Q4B_EXTRA_ENV:-}"; else E="${Q4B_SAFE_ENV:-}"; fi
       env -u QWEN4_AR_FUSED -u QWEN4_HC_FUSE -u QWEN4_MOE_FUSE -u QWEN4_COMB_FUSE -u Q4_GU16 -u QWEN4_FP8_LIN -u QWEN4_HC_QUANT -u QWEN4_HC_FP8 \
         -u QWEN4_AR_LL -u QWEN4_DRAFT_VOCAB -u QWEN4_QKVZ_BA $E QWEN_DUMP_TOP=$OUT/dump_${st}_$n.bin \
-        timeout 1200 $QE $COM --chunk 2048 --max-context 42000 --serve-seqs 1 --ppl $f.i32 > "$OUT/q_ppl_${st}_$n.log" 2>&1
+        timeout 1200 $QE $COM --chunk 2048 --max-context 42000 --ppl $f.i32 > "$OUT/q_ppl_${st}_$n.log" 2>&1
       log "ppl $st $n rc $?"
     done
   done
@@ -187,6 +188,25 @@ e2e)  # perf-only server run (e.g. Q4B_SRV_CHUNK=2048 / switch A/B): agent load,
   "$PY" $TREE/runtime/tests/qwen4_structured/decode_rate.py 3 $PORT > "$OUT/s_rate.log" 2>&1
   "$PY" "$HERE/needle.py" --port $PORT --data $DATA --tokens 32000,100000 > "$OUT/s_needle.log" 2>&1
   srv_stop; log "e2e done" ;;
+kld)  # ppl + KLD / top-1 (FULL vs safe, both vs the CPU fp32 reference where present)
+  for st in full safe; do
+    for f in $D0/prose0 $DATA/wiki16k $DATA/code16k $DATA/pg19_40k; do
+      n=$(basename $f)
+      if [ $st = full ]; then E="$FULL ${Q4B_EXTRA_ENV:-}"; else E="${Q4B_SAFE_ENV:-}"; fi
+      env -u QWEN4_AR_FUSED -u QWEN4_HC_FUSE -u QWEN4_MOE_FUSE -u QWEN4_COMB_FUSE -u Q4_GU16 -u QWEN4_FP8_LIN -u QWEN4_HC_QUANT -u QWEN4_HC_FP8 \
+        -u QWEN4_AR_LL -u QWEN4_DRAFT_VOCAB -u QWEN4_QKVZ_BA $E QWEN_DUMP_TOP=$OUT/dump_${st}_$n.bin \
+        timeout 1200 $QE $COM --chunk 2048 --max-context 42000 --ppl $f.i32 > "$OUT/q_ppl_${st}_$n.log" 2>&1
+      log "ppl $st $n rc $?"
+    done
+  done
+  for f in prose0 wiki16k code16k pg19_40k; do
+    [ -f $OUT/dump_safe_$f.bin ] && [ -f $OUT/dump_full_$f.bin ] && "$PY" "$HERE/kld.py" $OUT/dump_safe_$f.bin $OUT/dump_full_$f.bin "full-vs-safe $f" >> "$OUT/q_kld.log" 2>&1
+    for st in safe full; do
+      [ -f $DATA/ref_$f.bin ] && [ -f $OUT/dump_${st}_$f.bin ] && "$PY" "$HERE/kld.py" $DATA/ref_$f.bin $OUT/dump_${st}_$f.bin "$st-vs-fp32ref $f" >> "$OUT/q_kld.log" 2>&1
+    done
+  done
+  rm -f $OUT/dump_*.bin
+  ;;
 policy)
   for pol in plain a2 a3 f1 f2 f3; do
     case $pol in plain) A="";; a2) A="--mtp --mtp-seqs 16 --mtp-max 0 --mtp-k 2";; a3) A="--mtp --mtp-seqs 16 --mtp-max 0 --mtp-k 3";;

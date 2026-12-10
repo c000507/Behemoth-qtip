@@ -37,6 +37,37 @@ void QwenStage::q4_round_start(ArRnd &r, int r0, int nr) {
         r.r0 = r0; r.nr = nr; r.pend = true;
         return;
     }
+    // QWEN4_PF_AR2=1: two copy streams (ar_cs: [slot free?] D2H + flag, ar_cs2: peer flag wait + H2D + consumed flag) and the round cut into
+    // QWEN4_PF_AR_PIECES (default 2) sub-rounds, so the H2D of one piece overlaps the D2H of the next (PCIe is full duplex) and the D2H of
+    // the next round does not queue behind this round's H2D. A slot is rewritten only after the peer consumed its previous round of this pass.
+    static const bool ar2 = std::getenv("QWEN4_PF_AR2") && std::atoi(std::getenv("QWEN4_PF_AR2")) != 0;
+    if (ar2) {
+        static const int npc = std::max(1, std::getenv("QWEN4_PF_AR_PIECES") ? std::atoi(std::getenv("QWEN4_PF_AR_PIECES")) : 2);
+        if (!ar_cs2) HIP_CHECK(hipStreamCreateWithFlags(&ar_cs2, hipStreamNonBlocking));
+        HIP_CHECK(hipEventRecord(r.ready, stream));
+        HIP_CHECK(hipStreamWaitEvent(ar_cs, r.ready, 0));
+        HIP_CHECK(hipStreamWaitEvent(ar_cs2, r.ready, 0));  // the H2D overwrites q4_peer rows the compute stream consumed before `ready`
+        const int pr = ((nr + npc - 1) / npc + 15) / 16 * 16;
+        for (int a = r0; a < r0 + nr; a += pr) {
+            const int b = std::min(r0 + nr, a + pr);
+            const long pn = long(b - a) * H, poff = long(a) * H * 2;
+            const unsigned sp = ar_hseq++;
+            const long slot = long(sp % unsigned(AR_SLOTS));
+            if (sp >= ar_pass0 + unsigned(AR_SLOTS)) q_ar_wait_s(tp_peer->ar_cons, sp - unsigned(AR_SLOTS), AR_SLOTS, ar_cs);
+            HIP_CHECK(hipMemcpyAsync(ar_host + slot * ar_slot_bytes + poff, reinterpret_cast<const char *>(q4_own.data()) + poff, size_t(pn) * 2,
+                                     hipMemcpyDeviceToHost, ar_cs));
+            q_ar_flag_s(ar_flags, sp, AR_SLOTS, ar_cs);
+            q_ar_wait_s(tp_peer->ar_flags, sp, AR_SLOTS, ar_cs2);
+            HIP_CHECK(hipMemcpyAsync(reinterpret_cast<char *>(q4_peer.data()) + poff, tp_peer->ar_host + slot * ar_slot_bytes + poff, size_t(pn) * 2,
+                                     hipMemcpyHostToDevice, ar_cs2));
+            q_ar_flag_s(ar_cons, sp, AR_SLOTS, ar_cs2);
+        }
+        HIP_CHECK(hipEventRecord(r.done, ar_cs2));
+        r.r0 = r0;
+        r.nr = nr;
+        r.pend = true;
+        return;
+    }
     const long n = long(nr) * H, off = long(r0) * H * 2;
     const unsigned s = ar_hseq++;
     const long slot = long(s % unsigned(AR_SLOTS));
@@ -101,8 +132,15 @@ void QwenStage::forward_layers_q4_split(const int *tokens_h, int rows, const std
     };
     auto grow0 = [&](int g) { return pt[size_t(gfirst[size_t(g)])].r0; };
     auto grow1 = [&](int g) { return pt[size_t(gfirst[size_t(g) + 1] - 1)].r0 + pt[size_t(gfirst[size_t(g) + 1] - 1)].nr; };
-    if (arr.size() < size_t(np + ng)) arr.resize(size_t(np + ng));
+    // QWEN4_PF_PIPE=1 (default off until validated): the MoE result of a group is exchanged in one round PER PART, so the next layer's
+    // phase A of part h waits only for its own rows (the later parts' rounds overlap its compute), and phase B reads (hc_read) each part as soon
+    // as its attention round is written instead of after the last one. Same kernels on the same rows (row-wise arithmetic): bit-identical.
+    static const bool pipe = std::getenv("QWEN4_PF_PIPE") && std::atoi(std::getenv("QWEN4_PF_PIPE")) != 0;
+    const int nmr = pipe ? np : ng;  // MoE rounds per layer
+    if (arr.size() < size_t(np + nmr)) arr.resize(size_t(np + nmr));
+    auto moe_rnd = [&](int h) -> ArRnd & { return arr[size_t(np + (pipe ? h : group_of(h)))]; };
     const unsigned h_start = ar_hseq;
+    ar_pass0 = h_start;
     uint16_t *R4 = q4_r.data(), *XN = q4_xn.data(), *OWN = q4_own.data(), *PEER = q4_peer.data(), *MIX = q4_mixed.data();
     float *INJ = q4_inj.data();
     const int Wq = c.nq * 2 * c.hd, Wk = c.nkv * c.hd, Wf = Wq + 2 * Wk;
@@ -166,26 +204,40 @@ void QwenStage::forward_layers_q4_split(const int *tokens_h, int rows, const std
         LayerW &w = layers[size_t(L)];
         const uint16_t *gain_cur = w.hca_g.data();  // the previous layer's MoE write normalises for this layer's attention read
         if (ple_on && L == c.ple_layer) {
-            for (int g = 0; g < ng; ++g) finish_write(arr[size_t(np + g)], gain_cur);
+            for (int g = 0; g < nmr; ++g) finish_write(arr[size_t(np + g)], gain_cur);
             q4_ple_apply(tokens_h, rows, sv);
         }
         // ---- phase A: token mixers of all parts
         for (int h = 0; h < np; ++h) {
-            finish_write(arr[size_t(np + group_of(h))], gain_cur);  // (no-op when the group was already written)
+            finish_write(moe_rnd(h), gain_cur);  // (no-op when the round was already written)
             attn_half(w, pt[size_t(h)]);
             q4_round_start(arr[size_t(h)], pt[size_t(h)].r0, pt[size_t(h)].nr);
         }
         // ---- phase B: MoE per group
         Q4Hc hcm{w.hcm_g.data(), w.hcm_d.data(), w.hcm_u.data(), w.hcm_i.data()};
         for (int g = 0; g < ng; ++g) {
-            for (int h = gfirst[size_t(g)]; h < gfirst[size_t(g) + 1]; ++h) finish_write(arr[size_t(h)], w.hcm_g.data());
             const int r0 = grow0(g), nr = grow1(g) - r0;
-            q4_hc_read(hcm, XN + size_t(r0) * 4 * H, nr, q4_hc_ws.data(), MIX + size_t(r0) * H, INJ + size_t(r0) * 4, stream);
+            if (pipe) {
+                for (int h = gfirst[size_t(g)]; h < gfirst[size_t(g) + 1]; ++h) {
+                    const Part &pp = pt[size_t(h)];
+                    finish_write(arr[size_t(h)], w.hcm_g.data());
+                    q4_hc_read(hcm, XN + size_t(pp.r0) * 4 * H, pp.nr, q4_hc_ws.data(), MIX + size_t(pp.r0) * H, INJ + size_t(pp.r0) * 4, stream);
+                }
+            } else {
+                for (int h = gfirst[size_t(g)]; h < gfirst[size_t(g) + 1]; ++h) finish_write(arr[size_t(h)], w.hcm_g.data());
+                q4_hc_read(hcm, XN + size_t(r0) * 4 * H, nr, q4_hc_ws.data(), MIX + size_t(r0) * H, INJ + size_t(r0) * 4, stream);
+            }
             q4_moe_forward(w.q4_moe, MIX + size_t(r0) * H, nr, q4_moe_ws.data(), OWN + size_t(r0) * H, 0, stream);
-            q4_round_start(arr[size_t(np + g)], r0, nr);
+            if (pipe)
+                for (int h = gfirst[size_t(g)]; h < gfirst[size_t(g) + 1]; ++h) q4_round_start(arr[size_t(np + h)], pt[size_t(h)].r0, pt[size_t(h)].nr);
+            else
+                q4_round_start(arr[size_t(np + g)], r0, nr);
         }
         // the MoE rounds of the layer are written when the next layer's phase A (or the end) reaches them
     }
-    for (int g = 0; g < ng; ++g) finish_write(arr[size_t(np + g)], q4_hc_final.gain);
+    for (int g = 0; g < nmr; ++g) finish_write(arr[size_t(np + g)], q4_hc_final.gain);
+    static const bool ar2 = std::getenv("QWEN4_PF_AR2") && std::atoi(std::getenv("QWEN4_PF_AR2")) != 0;
+    if (ar2 && ar_hseq > h_start && !std::getenv("QWEN4_ABL_NOAR"))  // the peer consumed every slot of this pass before decode / the next pass reuses them
+        q_ar_wait_s(tp_peer->ar_cons, ar_hseq - 1, AR_SLOTS, stream);
     q_ar_seq_add(ar_ctr.data(), ar_hseq - h_start, stream);  // the rounds did not advance the device exchange counter
 }

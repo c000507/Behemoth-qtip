@@ -814,15 +814,26 @@ int main(int argc, char **argv) {
             e = e > 0 ? 0.9 * e + 0.1 * dt : dt;
         };
         // spec(k) / plain step-time ratio: measured (both seen at n) or the TP2 R9700 table
-        // (qwen_eval --bench-batch --mtp-k k, ctx 1k / 8k mean)
+        // (Qwen4-35B-A3B, qwen4_bench decode phase: qwen_eval --bench-ks, QBENCH_DISTINCT=64, ctx 8k medians;
+        // QWEN_STEP_TABLE=27b restores the 27B table)
         auto step_ratio = [&](int n, int k) -> double {
             const auto &ts = t_step[size_t(n)];
             if (ts[0] > 0 && ts[size_t(k)] > 0) return ts[size_t(k)] / ts[0];
-            static const int bn[] = {1, 4, 8, 16, 24, 32};
-            static const double br[4][6] = {{1, 1, 1, 1, 1, 1},
-                                            {1.10, 1.155, 1.215, 1.305, 1.52, 1.58},
-                                            {1.19, 1.315, 1.43, 1.785, 1e9, 1e9},
-                                            {1.29, 1.45, 1.63, 2.2, 1e9, 1e9}};  // k 3: verify_max 10
+            // the Qwen4 table for a qwen4_moe checkpoint (config.json model_type), the 27B table otherwise; QWEN_STEP_TABLE=27b|q4 forces one
+            static const bool t27 = std::getenv("QWEN_STEP_TABLE") ? std::string(std::getenv("QWEN_STEP_TABLE")) == "27b"
+                                                                   : model.find("Qwen4") == std::string::npos && model.find("qwen4") == std::string::npos;
+            static const int bn27[] = {1, 4, 8, 16, 24, 32};
+            static const double br27[4][6] = {{1, 1, 1, 1, 1, 1},
+                                              {1.10, 1.155, 1.215, 1.305, 1.52, 1.58},
+                                              {1.19, 1.315, 1.43, 1.785, 1e9, 1e9},
+                                              {1.29, 1.45, 1.63, 2.2, 1e9, 1e9}};  // k 3: verify_max 10
+            static const int bnq4[] = {1, 2, 4, 8, 16, 32};
+            static const double brq4[4][6] = {{1, 1, 1, 1, 1, 1},
+                                              {1.229, 1.257, 1.277, 1.340, 1.542, 1.70},
+                                              {1.453, 1.486, 1.559, 1.817, 2.403, 1e9},
+                                              {1.668, 1.708, 1.826, 2.480, 3.714, 1e9}};
+            const int *bn = t27 ? bn27 : bnq4;
+            const double (*br)[6] = t27 ? br27 : brq4;
             if (n <= 1) return br[k][0];
             for (int i = 1; i < 6; ++i)
                 if (n <= bn[i])

@@ -328,6 +328,7 @@ struct QwenStage {
     // device-flag all-reduce (q_ar_push / q_ar_pull_add)
     char *ar_host = nullptr;      // [AR_SLOTS][ar_slot_bytes] pinned
     unsigned *ar_flags = nullptr; // [AR_SLOTS][16] pinned
+    unsigned *ar_cons = nullptr;  // [AR_SLOTS][16] pinned: round s + 1 once this rank's H2D consumed the peer's slot of round s (QWEN4_PF_AR2)
     DeviceBuffer<unsigned> ar_ctr;  // [0] seq, [1] push ctr, [2] pull ctr
     long ar_slot_bytes = 0;
     unsigned ar_hseq = 0;         // host mirror of the device exchange counter (slot of DMA pulls)
@@ -548,6 +549,8 @@ struct QwenStage {
     DeviceBuffer<float> zsend[2], zrecv;
     hipEvent_t send_ev[2]{}, pulled_ev[2]{};
     hipStream_t ar_cs{};                  // pipelined prefill all-reduce: piece waits + DMA pulls
+    hipStream_t ar_cs2{};                 // QWEN4_PF_AR2: peer-flag waits + H2D pulls (ar_cs: D2H pushes + flags)
+    unsigned ar_pass0 = 0;                // first exchange round of the current split pass
     hipEvent_t ar_ev_go{}, ar_ev_done{};  // main -> copy stream (round start), copy stream -> main (pulled)
     unsigned ar_round = 0;
     int voff = 0;  // first vocab row of this rank's lm_head shard
@@ -561,6 +564,9 @@ struct QwenStage {
         HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&ar_flags), AR_SLOTS * 16 * sizeof(unsigned),
                                 hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));
         std::memset(ar_flags, 0, AR_SLOTS * 16 * sizeof(unsigned));
+        HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&ar_cons), AR_SLOTS * 16 * sizeof(unsigned),
+                                hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));
+        std::memset(ar_cons, 0, AR_SLOTS * 16 * sizeof(unsigned));
         if (cfg.q4) {  // LL (flag-in-data) decode slots, QWEN4_AR_LL: <= 64 rows x 2048 x 4 bytes each
             HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&ar_ll), size_t(AR_LL_SLOT) * AR_SLOTS,
                                     hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));

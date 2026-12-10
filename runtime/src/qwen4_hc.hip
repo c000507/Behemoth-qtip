@@ -247,36 +247,53 @@ __global__ __launch_bounds__(1024) void q4_hc_write_kernel(uint16_t *__restrict_
 // pre-activations [lo 256 | inject 4 (+12 pad)] = xn . [down; inject]^T, split-K partials. grid (17 | 16 tiles, KS, token tile groups),
 // block 4 waves: wave = 256 consecutive K (16 WMMA k-steps, the weight fragments stay in registers over the TTB token tiles of the
 // block), partials of the 4 waves summed in LDS.
-template <int TTB>
+// NF feature tiles per block (tile = blockIdx.x * NF + f; tiles past the last are skipped): the xn rows of a block are loaded once for NF
+// tiles (L2 traffic of the prefill-sized call / NF); per output the same per-wave K range, WMMA chain and 4-wave sum (bit-identical).
+template <int TTB, int NF = 1>
 __global__ __launch_bounds__(128) void q4_hc_down_kernel(const uint16_t *__restrict__ xn, const uint16_t *__restrict__ down,
-                                                         const uint16_t *__restrict__ inject, int T, float *__restrict__ part) {
-    __shared__ float red[4][32][8];
+                                                         const uint16_t *__restrict__ inject, int T, float *__restrict__ part, int ntl = 17) {
+    __shared__ float red[4][NF][32][8];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
-    const int tile = int(blockIdx.x), ks = int(blockIdx.y);
+    const int ks = int(blockIdx.y);
     const int kbase = ks * 1024 + wave * 256;
-    const uint16_t *wr = tile < 16 ? down + size_t(tile * 16 + c) * W + kbase + 8 * h : inject + size_t(min(c, HC - 1)) * W + kbase + 8 * h;
-    u4v a[16];
+    u4v a[NF][16];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) a[i] = *reinterpret_cast<const u4v *>(wr + 16 * i);
+    for (int f = 0; f < NF; ++f) {
+        const int tile = min(int(blockIdx.x) * NF + f, ntl - 1);
+        const uint16_t *wr = tile < 16 ? down + size_t(tile * 16 + c) * W + kbase + 8 * h : inject + size_t(min(c, HC - 1)) * W + kbase + 8 * h;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) a[f][i] = *reinterpret_cast<const u4v *>(wr + 16 * i);
+    }
 #pragma unroll
     for (int q = 0; q < TTB; ++q) {
         const int t0 = (int(blockIdx.z) * TTB + q) * 16;
         if (t0 >= T) break;
         const uint16_t *xr = xn + size_t(min(t0 + c, T - 1)) * W + kbase + 8 * h;
-        v8f acc = zero8();
+        v8f acc[NF];
 #pragma unroll
-        for (int i = 0; i < 16; ++i) acc = wmma_bf(a[i], *reinterpret_cast<const u4v *>(xr + 16 * i), acc);
+        for (int f = 0; f < NF; ++f) acc[f] = zero8();
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const u4v b = *reinterpret_cast<const u4v *>(xr + 16 * i);
+#pragma unroll
+            for (int f = 0; f < NF; ++f) acc[f] = wmma_bf(a[f][i], b, acc[f]);
+        }
         __syncthreads();
 #pragma unroll
-        for (int i = 0; i < 8; ++i) red[wave][lane][i] = acc[i];
-        __syncthreads();
-        if (wave == 0 && t0 + c < T) {
-            float v[8];
+        for (int f = 0; f < NF; ++f)
 #pragma unroll
-            for (int i = 0; i < 8; ++i) v[i] = (red[0][lane][i] + red[1][lane][i]) + (red[2][lane][i] + red[3][lane][i]);
-            float4 *o = reinterpret_cast<float4 *>(part + (size_t(ks) * T + t0 + c) * 272 + tile * 16 + 8 * h);
-            o[0] = make_float4(v[0], v[1], v[2], v[3]);
-            o[1] = make_float4(v[4], v[5], v[6], v[7]);
+            for (int i = 0; i < 8; ++i) red[wave][f][lane][i] = acc[f][i];
+        __syncthreads();
+        if (wave < NF && t0 + c < T) {
+            const int f = wave, tile = int(blockIdx.x) * NF + f;
+            if (tile < ntl) {
+                float v[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) v[i] = (red[0][f][lane][i] + red[1][f][lane][i]) + (red[2][f][lane][i] + red[3][f][lane][i]);
+                float4 *o = reinterpret_cast<float4 *>(part + (size_t(ks) * T + t0 + c) * 272 + tile * 16 + 8 * h);
+                o[0] = make_float4(v[0], v[1], v[2], v[3]);
+                o[1] = make_float4(v[4], v[5], v[6], v[7]);
+            }
         }
     }
 }
@@ -593,6 +610,121 @@ __global__ __launch_bounds__(512) void q4_hc_mix8_kernel(const uint16_t *__restr
     }
 }
 
+// q4_hc_mix8_kernel split over more blocks (QWEN4_HC_MIXS = NDG feature groups of 16 per block, 2 or 4; 8 = the original): a block covers
+// NDG * 16 output features, so one 128-feature activation-quantisation block spans 8 / NDG blocks. Every block writes its bf16 mixed rows;
+// the LAST block of a (128-feature group, token tile) to finish (device counter, self-resetting) reads the group's mixed rows back and
+// quantises them (amax over the same bf16 values, the same division): bit-identical x8 / xs, 2-4x the blocks for the latency-bound decode.
+__device__ unsigned g_mixs_ctr[16 * 4];
+template <bool FA, int NDG>
+__global__ __launch_bounds__(NDG * 64) void q4_hc_mix8s_kernel(const uint16_t *__restrict__ xn, const uint8_t *__restrict__ up8, const float *__restrict__ usc,
+                                                              const uint16_t *__restrict__ lo, int T, uint16_t *__restrict__ mixed,
+                                                              const float *__restrict__ part, float *__restrict__ inj, uint8_t *__restrict__ x8,
+                                                              float *__restrict__ xs) {
+    constexpr int NSUB = 8 / NDG, NT = NDG * 64;
+    __shared__ float red[NDG][HC][32][8];
+    __shared__ __align__(16) uint16_t lo_s[FA ? 16 : 1][FA ? LR + 8 : 1];
+    __shared__ int is_last;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+    const int dg = wave % NDG, kh = wave / NDG;
+    const int d0 = int(blockIdx.x) * (NDG * 16) + dg * 16;
+    const int grp = int(blockIdx.x) / NSUB;
+    u4v a[HC][4];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        const uint8_t *ur = up8 + size_t(s * D + d0 + c) * LR + kh * 128 + 64 * h;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) a[s][j] = *reinterpret_cast<const u4v *>(ur + 16 * j);
+    }
+    float uscv[HC];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) uscv[s] = usc[((s * D + d0) / 128) * 2 + kh];
+    const int t0 = int(blockIdx.y) * 16;
+    const int tok = min(t0 + c, T - 1);
+    uint4 xnv[HC];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) xnv[s] = kh == 0 ? *reinterpret_cast<const uint4 *>(xn + size_t(tok) * W + s * D + d0 + 8 * h) : make_uint4(0, 0, 0, 0);
+    if constexpr (FA) {
+        for (int j = int(threadIdx.x); j < LR; j += NT)
+            for (int i = 0; i < T; ++i) {
+                float v = 0.f, b = 0.f;
+                for (int ks = 0; ks < Q4_HC_SPLITK; ++ks) {
+                    v += part[(size_t(ks) * T + i) * 272 + j];
+                    if (inj && blockIdx.x == 0 && j < HC) b += part[(size_t(ks) * T + i) * 272 + LR + j];
+                }
+                lo_s[i][j] = f2bf(silu_f(v * 0.25f));
+                if (inj && blockIdx.x == 0 && j < HC) inj[size_t(i) * HC + j] = 2.0f * sigm(b * 0.25f);
+            }
+        __syncthreads();
+    }
+    const uint16_t *lr = FA ? &lo_s[min(c, T - 1)][kh * 128 + 64 * h] : lo + size_t(tok) * LR + kh * 128 + 64 * h;
+    v8f acc[HC];
+    uint32_t qd[16];
+    const float scq = quant_chunk(lr, qd);
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        v8f tmp = zero8();
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            tmp = wmma8(a[s][j][0], a[s][j][1], qd[4 * j], qd[4 * j + 1], tmp);
+            tmp = wmma8(a[s][j][2], a[s][j][3], qd[4 * j + 2], qd[4 * j + 3], tmp);
+        }
+        const float k = uscv[s] * scq;
+        acc[s] = zero8();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[s][i] = tmp[i] * k;
+    }
+    if (kh == 1) {
+#pragma unroll
+        for (int s = 0; s < HC; ++s)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) red[dg][s][lane][i] = acc[s][i];
+    }
+    __syncthreads();
+    if (kh == 0) {
+        float mix[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) mix[i] = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            float xv[8];
+            unpack8(xnv[s], xv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) mix[i] += sigm(acc[s][i] + red[dg][s][lane][i]) * xv[i];
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) mix[i] = bf2f(f2bf(mix[i] * 0.25f));
+        if (t0 + c < T) *reinterpret_cast<uint4 *>(mixed + size_t(tok) * D + d0 + 8 * h) = pack8(mix);
+    }
+    // the last block of the 128-feature group quantises the group's 128 columns of the tile's rows
+    __threadfence();
+    __syncthreads();
+    unsigned *ctr = g_mixs_ctr + grp * 4 + int(blockIdx.y);
+    if (threadIdx.x == 0) is_last = atomicAdd(ctr, 1u) == unsigned(NSUB - 1);
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+    if (threadIdx.x == 0) *ctr = 0;
+    for (int it = int(threadIdx.x); it < 256; it += NT) {  // item = (row t of the tile, 8-column piece p)
+        const int t = it >> 4, p = it & 15, row = t0 + t;
+        float v[8];
+        float am = 0.f;
+        if (row < T) {
+            unpack8(*reinterpret_cast<const uint4 *>(mixed + size_t(row) * D + grp * 128 + 8 * p), v);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(v[i]));
+        }
+        for (int off = 8; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
+        if (row < T) {
+            const float sc = am > 0.f ? am / 448.0f : 1.0f;
+            float o[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[i] = fminf(448.f, fmaxf(-448.f, v[i] / sc));
+            *reinterpret_cast<uint2 *>(x8 + size_t(row) * D + grp * 128 + 8 * p) = make_uint2(pack_fp8x4(o[0], o[1], o[2], o[3]), pack_fp8x4(o[4], o[5], o[6], o[7]));
+            if (p == 0) xs[size_t(row) * 16 + grp] = sc;
+        }
+    }
+}
+
 // ONE launch for the fp8 HC read (T <= 16, QWEN4_HC_ONE): blocks [0, ndb) = the down8 work (4 groups of 4 waves per block, group = one
 // (tile, ks) block of q4_hc_down8_kernel with the same per-wave arithmetic and the same 4-wave reduction), blocks [ndb, ndb + 16) = the
 // q4_hc_mix8_kernel<true> blocks: they load their `up` fragments first, then wait for the down blocks (device counter), then reduce the
@@ -810,7 +942,12 @@ void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint
         if (T <= 64) {
             q4_hc_down_kernel<1><<<dim3(has_inj ? 17u : 16u, Q4_HC_SPLITK, unsigned(tt)), 128, 0, st>>>(xn, hc.down, hc.inject, T, part);
         } else {
-            q4_hc_down_kernel<4><<<dim3(has_inj ? 17u : 16u, Q4_HC_SPLITK, unsigned((tt + 3) / 4)), 128, 0, st>>>(xn, hc.down, hc.inject, T, part);
+            static const int pfm = std::getenv("QWEN4_HC_PF") ? std::atoi(std::getenv("QWEN4_HC_PF")) : 0;  // prefill HC kernels: 1 = 2 feature tiles per down block
+            const int ntl = has_inj ? 17 : 16;
+            if (pfm >= 1)
+                q4_hc_down_kernel<4, 2><<<dim3(unsigned((ntl + 1) / 2), Q4_HC_SPLITK, unsigned((tt + 3) / 4)), 128, 0, st>>>(xn, hc.down, hc.inject, T, part, ntl);
+            else
+                q4_hc_down_kernel<4><<<dim3(unsigned(ntl), Q4_HC_SPLITK, unsigned((tt + 3) / 4)), 128, 0, st>>>(xn, hc.down, hc.inject, T, part, ntl);
         }
     }
     static const bool hc8 = std::getenv("QWEN4_HC_FP8") != nullptr;  // fp8 down / up weights (decode, T <= 64, needs x8 / xs and hc.down8 / hc.up8)
@@ -824,6 +961,17 @@ void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint
     }
     if (hc8 && hc.down8 && hc.up8 && x8 && T <= 64) {
         q4_hc_down8_kernel<<<dim3(has_inj ? 17u : 16u, Q4_HC_SPLITK, unsigned(tt)), 128, 0, st>>>(xn, hc.down8, hc.down_s, hc.inject, T, part);
+        static const int mixs = std::getenv("QWEN4_HC_MIXS") ? std::atoi(std::getenv("QWEN4_HC_MIXS")) : 8;  // feature groups per mix block (2, 4; 8 = original)
+        if (mixs == 2 || mixs == 4) {
+            if (!fa) q4_hc_act_kernel<<<unsigned(T), 256, 0, st>>>(part, T, lo, has_inj ? inj : nullptr);
+            const dim3 g(unsigned(D / (16 * mixs)), unsigned(tt));
+#define LS(F, N) q4_hc_mix8s_kernel<F, N><<<g, N * 64, 0, st>>>(xn, hc.up8, hc.up_s, lo, T, mixed, F ? part : nullptr, F && has_inj ? inj : nullptr, x8, xs)
+            if (fa) { if (mixs == 2) LS(true, 2); else LS(true, 4); }
+            else { if (mixs == 2) LS(false, 2); else LS(false, 4); }
+#undef LS
+            HIP_CHECK(hipGetLastError());
+            return;
+        }
         if (fa) q4_hc_mix8_kernel<true><<<dim3(D / 128, 1u), 512, 0, st>>>(xn, hc.up8, hc.up_s, lo, T, mixed, part, has_inj ? inj : nullptr, x8, xs);
         else {
             q4_hc_act_kernel<<<unsigned(T), 256, 0, st>>>(part, T, lo, has_inj ? inj : nullptr);
@@ -850,7 +998,11 @@ void q4_hc_read(const Q4Hc &hc, const uint16_t *xn, int T, void *workspace, uint
     if (T <= 64) {
         q4_hc_mix_kernel<1, false, false><<<dim3(D / 64, unsigned(tt)), 256, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr, nullptr, nullptr);
     } else {
-        q4_hc_mix_kernel<4, false, false><<<dim3(D / 64, unsigned((tt + 3) / 4)), 256, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr, nullptr, nullptr);
+        static const int pfm = std::getenv("QWEN4_HC_PF") ? std::atoi(std::getenv("QWEN4_HC_PF")) : 0;  // 2: also 8 token tiles per mix block
+        if (pfm >= 2)
+            q4_hc_mix_kernel<8, false, false><<<dim3(D / 64, unsigned((tt + 7) / 8)), 256, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr, nullptr, nullptr);
+        else
+            q4_hc_mix_kernel<4, false, false><<<dim3(D / 64, unsigned((tt + 3) / 4)), 256, 0, st>>>(xn, hc.up, lo, T, mixed, nullptr, nullptr, nullptr, nullptr);
     }
     HIP_CHECK(hipGetLastError());
 }
