@@ -1,6 +1,7 @@
 """Tiny random GLM-5.3 (glm5_next) checkpoints and the glm53 C++ oracle, for the Neuron GLM graph tests.
 
-    make_checkpoint(dir, cfg)               writes config.json + model.safetensors(.index.json), F32, seeded
+    make_checkpoint(dir, cfg, fp8=None)     writes config.json + model.safetensors(.index.json), F32, seeded; fp8='block':
+                                            projections as block-128 E4M3 + weight_scale_inv (the original checkpoint's format)
     oracle_logits(binary, dir, tokens, positions, arithmetic='bf16')  -> [len(positions), vocab] via `glm53 trace`
     tiny_config(moe=True, **overrides)      a reduced geometry with every GLM feature active at short contexts
                                             (index_topk 16 -> the sparse top-k selection engages past 16 keys)
@@ -38,11 +39,15 @@ def tiny_config(moe=True, **o):
 
 
 def write_safetensors(path, tensors):
+    """tensors: name -> f32 array, or (safetensors dtype, shape, bytes) for raw entries (F8_E4M3 codes)."""
     header, off, blobs = {}, 0, []
     for name, a in tensors.items():
-        a = np.ascontiguousarray(a, dtype=np.float32)
-        b = a.tobytes()
-        header[name] = {'dtype': 'F32', 'shape': list(a.shape), 'data_offsets': [off, off + len(b)]}
+        if isinstance(a, tuple):
+            dtype, shape, b = a
+        else:
+            a = np.ascontiguousarray(a, dtype=np.float32)
+            dtype, shape, b = 'F32', list(a.shape), a.tobytes()
+        header[name] = {'dtype': dtype, 'shape': list(shape), 'data_offsets': [off, off + len(b)]}
         blobs.append(b)
         off += len(b)
     h = json.dumps(header).encode()
@@ -54,7 +59,25 @@ def write_safetensors(path, tensors):
             f.write(b)
 
 
-def make_checkpoint(path, cfg, seed=7):
+FP8_PROJECTIONS = ('_proj.weight',)  # q/k/v/o, f/g a/b, b, q_a/q_b, kv_a/kv_b, gate/up/down (dense, shared, experts)
+
+
+def block_fp8(w, block=128):
+    """f32 [out, in] -> (E4M3 code bytes, f32 weight_scale_inv [ceil(out/128), ceil(in/128)]): the original GLM / DeepSeek
+    checkpoint format (scale = block amax / 448, codes = round(w / scale) in e4m3fn)."""
+    import torch
+    o, i = w.shape
+    ro, ri = -(-o // block), -(-i // block)
+    s = np.zeros((ro, ri), np.float32)
+    for a in range(ro):
+        for b in range(ri):
+            s[a, b] = max(float(np.abs(w[a * block:(a + 1) * block, b * block:(b + 1) * block]).max()), 1e-30) / 448.0
+    full = np.repeat(np.repeat(s, block, 0), block, 1)[:o, :i]
+    codes = torch.from_numpy(w / full).to(torch.float8_e4m3fn).view(torch.uint8).numpy()
+    return codes.tobytes(), s
+
+
+def make_checkpoint(path, cfg, seed=7, fp8=None):
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     (path / 'config.json').write_text(json.dumps(cfg))
@@ -130,6 +153,11 @@ def make_checkpoint(path, cfg, seed=7):
             mlp(m + 'shared_experts.', c['moe_intermediate_size'] * c['n_shared_experts'])
             for e in range(c['n_routed_experts']):
                 mlp(m + f'experts.{e}.', c['moe_intermediate_size'])
+    if fp8 == 'block':
+        for name in [n for n in T if n.endswith(FP8_PROJECTIONS) and T[n].ndim == 2]:
+            codes, s = block_fp8(T[name])
+            T[name] = ('F8_E4M3', T[name].shape, codes)
+            T[name[:-len('.weight')] + '.weight_scale_inv'] = s
     write_safetensors(path / 'model.safetensors', T)
     (path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {k: 'model.safetensors' for k in T}}))
     return path

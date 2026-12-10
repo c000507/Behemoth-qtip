@@ -74,10 +74,43 @@ class Geo:
             raise ValueError('shared indexer layers are not implemented on Neuron (both GLM-5.3 checkpoints use full indexers)')
         if c.get('qk_rope_head_dim', 0) or not c.get('mla_use_nope', True):
             raise ValueError('only NoPE MLA is supported')
+        # `indexer_rope_interleave` is not read: with qk_rope_head_dim 0 (required above) the indexer has no rotary part
+        # (transformers Glm5NextTextIndexer applies no RoPE at all; the flag would only order the rotary dims)
+        self.validate(c)
         eos = c['eos_token_id']
         self.eos = eos if isinstance(eos, list) else [eos]
         self.max_context = c['max_position_embeddings']
         self.set_parallel(tp, ep)
+
+    def validate(self, c):
+        """Reject what the graphs do not implement (they would compute something else silently); the same set as the
+        glm53 oracle's Config (glm53/src/config.cpp)."""
+        def need(ok, what):
+            if not ok:
+                raise ValueError(f'GLM-5.3 config not supported on Neuron: {what}')
+        need(c.get('model_type', 'glm5_next_text') == 'glm5_next_text', f"model_type {c.get('model_type')!r} (expected glm5_next_text)")
+        need(c.get('num_key_value_heads', self.heads) == self.heads,
+             f"num_key_value_heads {c.get('num_key_value_heads')} != num_attention_heads {self.heads} (MLA expands one KV head per query head)")
+        need(bool(c.get('mhc', False)), 'mhc must be true (hyper-connections are always applied)')
+        need(c.get('hidden_act', 'silu') == 'silu', f"hidden_act {c.get('hidden_act')!r} (only silu)")
+        need(not c.get('attention_bias', False), 'attention_bias (projections are bias-free)')
+        need(c.get('index_kpool_compress', True), 'index_kpool_compress false (only the pooled-key indexer)')
+        need(c.get('index_kpool_always_select_tail', True), 'index_kpool_always_select_tail false (the tail pool is always visible)')
+        need(self.pool > 0 and self.topk >= self.pool and self.topk % self.pool == 0,
+             f'index_topk {self.topk} must be a positive multiple of index_kpool {self.pool}')
+        for name in ('hidden_size', 'intermediate_size', 'num_hidden_layers', 'vocab_size', 'num_attention_heads', 'q_lora_rank',
+                     'kv_lora_rank', 'qk_nope_head_dim', 'v_head_dim', 'hc_mult', 'hc_sinkhorn_iters', 'index_n_heads', 'index_head_dim'):
+            need(c[name] > 0, f'{name} must be positive')
+        need(self.glow < 0 and self.eps > 0 and self.hc_eps > 0, 'gate_lower_bound < 0, rms_norm_eps > 0, hc_eps > 0')
+        need(len(self.attn) == self.L and len(self.mlp) == self.L, 'layer lists must match num_hidden_layers')
+        need(all(a in ('linear_attention', 'deepseek_sparse_attention') for a in self.attn), 'unknown attention layer type')
+        if 'moe' in self.mlp:
+            need(c.get('scoring_func', 'sigmoid') == 'sigmoid', f"scoring_func {c.get('scoring_func')!r} (only sigmoid)")
+            need(c.get('topk_method', 'noaux_tc') == 'noaux_tc', f"topk_method {c.get('topk_method')!r} (only noaux_tc)")
+            need(self.E > 0 and 0 < self.K <= self.E and self.EI > 0 and self.nshared > 0, 'MoE sizes (experts, top-k, shared expert)')
+            need(self.groups > 0 and self.E % self.groups == 0 and self.E // self.groups >= 2 and 0 < self.top_groups <= self.groups,
+                 f'expert groups: n_group {self.groups}, topk_group {self.top_groups} for {self.E} experts')
+            need(self.rscale > 0, 'routed_scaling_factor must be positive')
 
     def set_parallel(self, tp, ep=None):
         self.TP = tp
@@ -86,7 +119,9 @@ class Geo:
             raise ValueError(f'EP={self.EP} must divide TP={tp}')
         self.ETP = tp // self.EP
         bad = [n for n, v in (('linear heads', self.lheads), ('MLA heads', self.heads), ('intermediate', self.FF)) if v % tp]
-        if self.E:
+        # an all-dense model (the 80-layer conversion still lists n_routed_experts 288) has no expert sharding to check
+        self.has_moe = bool(self.E) and 'moe' in self.mlp
+        if self.has_moe:
             if self.E % self.EP: bad.append('routed experts / EP')
             if self.EI % self.ETP: bad.append('expert intermediate / ETP')
             if (self.EI * self.nshared) % tp: bad.append('shared expert intermediate / TP')
@@ -95,9 +130,9 @@ class Geo:
         self.hl, self.wl = self.lheads // tp, self.lheads * self.ldim // tp    # KDA heads / width per rank
         self.ml = self.heads // tp                                             # MLA heads per rank
         self.ffl = self.FF // tp
-        self.El = self.E // self.EP if self.E else 0                           # routed experts per EP group
-        self.EIl = self.EI // self.ETP if self.E else 0                        # expert intermediate per rank
-        self.SIl = self.EI * self.nshared // tp if self.E else 0               # shared expert intermediate per rank
+        self.El = self.E // self.EP if self.has_moe else 0                     # routed experts per EP group
+        self.EIl = self.EI // self.ETP if self.has_moe else 0                  # expert intermediate per rank
+        self.SIl = self.EI * self.nshared // tp if self.has_moe else 0         # shared expert intermediate per rank
         self.VP = (self.V + tp - 1) // tp * tp
         self.NC = self.S * (self.S + 2)
 

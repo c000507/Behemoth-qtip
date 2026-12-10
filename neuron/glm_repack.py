@@ -31,6 +31,7 @@ import glm_graphs as G
 DT = {'F32': (np.float32, 4), 'BF16': (np.uint16, 2), 'F16': (np.float16, 2), 'F8_E4M3': (np.uint8, 1), 'U8': (np.uint8, 1),
       'I64': (np.int64, 8)}
 NAMES = {torch.float32: 'f32', torch.bfloat16: 'bf16', G.F8: 'f8e4m3', torch.int64: 'i64'}
+BLOCK = 128  # block size of the checkpoint's block-FP8 weight_scale_inv (fixed, as the glm53 oracle reads it)
 
 
 class Checkpoint:
@@ -77,6 +78,15 @@ class Checkpoint:
             t = torch.from_numpy(np.array(arr, dtype=np.float32))
         return t.reshape(shape)
 
+    def block_scales(self, base, shape):
+        """weight_scale_inv of a block-FP8 linear expanded to [out, in]: element (i, j) uses scale (i // 128, j // 128),
+        as the glm53 oracle (weights.cpp); the scale tensor must be exactly [ceil(out / 128), ceil(in / 128)]."""
+        s = self.tensor(base + '.weight_scale_inv')
+        want = (-(-shape[0] // BLOCK), -(-shape[1] // BLOCK))
+        if tuple(s.shape) != want:
+            raise SystemExit(f'{base}: weight_scale_inv is {list(s.shape)}, block-{BLOCK} FP8 of a {list(shape)} weight needs {list(want)}')
+        return s.repeat_interleave(BLOCK, 0)[:shape[0]].repeat_interleave(BLOCK, 1)[:, :shape[1]]
+
     def linear(self, base):
         """Dense f32 [out, in] of a linear (base without .weight; plain tensors such as the indexer gate also accepted)."""
         if self.has(base) and not self.has(base + '.weight'):
@@ -85,9 +95,7 @@ class Checkpoint:
             raise SystemExit(f'{base}: NVFP4-packed checkpoints are not supported by the Neuron repacker; use the source checkpoint')
         w = self.tensor(base + '.weight')
         if self.has(base + '.weight_scale_inv'):                          # block-128 FP8 (original GLM checkpoint)
-            s = self.tensor(base + '.weight_scale_inv')
-            bo, bi = -(-w.shape[0] // s.shape[0]), -(-w.shape[1] // s.shape[1])
-            w = w * s.repeat_interleave(bo, 0)[:w.shape[0]].repeat_interleave(bi, 1)[:, :w.shape[1]]
+            w = w * self.block_scales(base, w.shape)
         elif self.has(base + '.weight_scale'):                            # per-output-channel FP8
             w = w * self.tensor(base + '.weight_scale').reshape(-1, 1)
         return w
