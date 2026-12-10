@@ -222,6 +222,17 @@ def run_mixed(a, conc):
             with lock:
                 inj.append(r)
             stop.wait(a.inject_every)
+    shorts = []
+
+    def shorter():  # short cold prompts (~300 tokens, 16 out) every 2 s: their TTFT while long prefills and decodes share the GPUs
+        k = 0
+        while not stop.is_set():
+            msgs = [{"role": "user", "content": "[s%d.%d] " % (a.salt, k) + " ".join(QUESTIONS) + " Answer the first question briefly."}]
+            r = stream_req(a.host, a.port, a.model, msgs, 16, a.temperature, kind="short")
+            k += 1
+            with lock:
+                shorts.append(r)
+            stop.wait(2.0)
     t0 = time.time()
     th = [threading.Thread(target=dstream, args=(i,)) for i in range(conc)]
     for t in th:
@@ -229,9 +240,11 @@ def run_mixed(a, conc):
     time.sleep(3)
     ti = threading.Thread(target=injector)
     ti.start()
+    tsh = threading.Thread(target=shorter)
+    tsh.start()
     time.sleep(a.mixed_s)
     stop.set()
-    for t in th + [ti]:
+    for t in th + [ti, tsh]:
         t.join()
     wall = time.time() - t0
     # decode ITL inside injected prefill windows (t_send .. t_first of an injected request) vs outside
@@ -248,7 +261,8 @@ def run_mixed(a, conc):
     s["itl_in_prefill_p99_ms"] = 1e3 * pct(inside, 99)
     s["itl_outside_p50_ms"] = 1e3 * pct(outside, 50)
     s["itl_outside_p99_ms"] = 1e3 * pct(outside, 99)
-    return s, si
+    ss = summarize(shorts, wall, "e2e mixed conc %d short prompts" % conc)
+    return s, si, ss
 
 
 def main():
@@ -273,11 +287,12 @@ def main():
         stream_req(a.host, a.port, a.model, agent_messages(a.prefix_tokens, 0, "Say OK."), 4, 0.0, tools=TOOLS)
     for conc in [int(x) for x in a.conc.split(",")]:
         if a.scenario == "mixed":
-            s, si = run_mixed(a, conc)
+            s, si, ss = run_mixed(a, conc)
             print(fmt(s) + "; decode ITL inside prefill p50 %.1f p99 %.1f ms, outside p50 %.1f p99 %.1f ms" % (
                 s["itl_in_prefill_p50_ms"], s["itl_in_prefill_p99_ms"], s["itl_outside_p50_ms"], s["itl_outside_p99_ms"]), flush=True)
             print(fmt(si), flush=True)
-            res += [s, si]
+            print(fmt(ss), flush=True)
+            res += [s, si, ss]
             continue
         reqs, wall = run_level(a, conc, a.scenario)
         s = summarize(reqs, wall, "e2e %s conc %d" % (a.scenario, conc))
