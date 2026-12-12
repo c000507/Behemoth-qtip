@@ -1,0 +1,31 @@
+--- a/runtime/tools/qwen_eval.cpp
++++ b/runtime/tools/qwen_eval.cpp
+@@ -569,8 +569,12 @@
+                 std::vector<int> slots(static_cast<size_t>(n)), cur(static_cast<size_t>(n));
+                 double nll = 0;
+                 long cnt = 0, miss = 0;
++                FILE *sdump = std::getenv("QWEN_SPPL_DUMP") ? std::fopen(std::getenv("QWEN_SPPL_DUMP"), "ab") : nullptr;  // parity harness: per prediction [b i32][t i32][target i32][K x (id i32, logit f32)]
++                int cur_t = 0;
+                 auto score = [&](int b, int target) {
+                     const behemoth::QwenCand *c = cand.data() + size_t(b) * K;
++                    if (sdump) { std::fwrite(&b, 4, 1, sdump); std::fwrite(&cur_t, 4, 1, sdump); std::fwrite(&target, 4, 1, sdump);
++                        for (int i = 0; i < K; ++i) { std::fwrite(&c[i].id, 4, 1, sdump); std::fwrite(&c[i].logit, 4, 1, sdump); } }
+                     double mx = c[0].logit, se = 0, lt = c[K - 1].logit;
+                     for (int i = 0; i < K; ++i) se += std::exp(double(c[i].logit) - mx);
+                     bool hit = false;
+@@ -587,6 +591,7 @@
+                     m.seq_prefill(b, toks.data() + size_t(b) * stride, size_t(P), cand.data() + size_t(b) * K);
+                 }
+                 for (int t = 0; t < N; ++t) {
++                    cur_t = t;
+                     for (int b = 0; b < n; ++b) {
+                         const size_t o = size_t(b) * stride + size_t(P) + size_t(t);
+                         score(b, toks[o]);
+@@ -597,6 +602,7 @@
+                 std::printf("serve ppl (top-%d) %zu-token prefill + %d decode steps x %d seqs: %.4f (%ld predictions, %ld outside top-%d, %.1f s)\n",
+                             K, size_t(P), N, n, std::exp(nll / double(cnt)), cnt, miss, K, behemoth_now() - t0);
+                 for (int b = 0; b < n; ++b) m.seq_free(b);
++                if (sdump) std::fclose(sdump);
+             }
+             // greedy through the serving path (B = 1); --prompt a,b,c: one line per file
+             for (size_t p0 = 0; greedy > 0 && p0 < prompt_file.size();) {

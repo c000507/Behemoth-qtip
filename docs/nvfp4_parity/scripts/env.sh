@@ -1,0 +1,8 @@
+export NMOE_NO_GRAPH=1
+export QWEN4_AR_FUSED=1 QWEN4_HC_FUSE=1 QWEN4_MOE_FUSE=1 QWEN4_COMB_FUSE=1 Q4_GU16=1 QWEN4_FP8_LIN=all QWEN4_HC_QUANT=1 QWEN4_HC_FP8=1
+export QWEN4_DRAFT_VOCAB=61440 QWEN4_QKVZ_BA=1
+export OMP_NUM_THREADS=8
+B=/mnt/nvme/nvfp4_test/build
+FP8=/mnt/nvme/models/Qwen4-35B-A3B-FP8-mtp2
+NV=/mnt/nvme/models/Qwen4-35B-A3B-NVFP4-mtp2
+D=/mnt/nvme/q4/data
