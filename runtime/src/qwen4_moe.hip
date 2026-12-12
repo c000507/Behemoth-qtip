@@ -786,6 +786,7 @@ static void check_experts(const Q4Experts &w) {
 }
 void q4_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots, int mt,
                      uint16_t *h, hipStream_t st) {
+    if (r.fmt == Q4_FMT_NVFP4) return q4n_gateup_small(r, sh, x8, xs, p, slots, mt, h, st);
     check_experts(r);
     if (p.tm != 16 * mt) throw std::runtime_error("q4_gateup_small: plan tm must be 16 * mt");
     const dim3 grid(unsigned(r.Il / 16), unsigned(p.maxtiles));
@@ -805,6 +806,7 @@ void q4_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8,
 }
 void q4_gateup_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots, uint16_t *h,
                    hipStream_t st) {
+    if (r.fmt == Q4_FMT_NVFP4) return q4n_gateup_big(r, sh, x8, xs, p, slots, h, st);
     check_experts(r);
     if (p.tm != 128 || r.Il % 64) throw std::runtime_error("q4_gateup_big: plan tm must be 128");
     q4_big_kernel<4, true><<<dim3(unsigned(p.maxtiles), unsigned(r.Il / 64)), 256, 0, st>>>(
@@ -813,6 +815,7 @@ void q4_gateup_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, c
 }
 void q4_down_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, int mt, uint16_t *y,
                    hipStream_t st) {
+    if (r.fmt == Q4_FMT_NVFP4) return q4n_down_small(r, sh, h8, hs, p, mt, y, st);
     check_experts(r);
     if (p.tm != 16 * mt) throw std::runtime_error("q4_down_small: plan tm must be 16 * mt");
     const dim3 grid(unsigned(H / 128), unsigned(p.maxtiles));
@@ -825,6 +828,7 @@ void q4_down_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, c
     HIP_CHECK(hipGetLastError());
 }
 void q4_down_small_fq(const Q4Experts &r, const Q4Experts &sh, const uint16_t *h, const Q4MoePlan &p, int mt, uint16_t *y, hipStream_t st) {
+    if (r.fmt == Q4_FMT_NVFP4) return q4n_down_small_fq(r, sh, h, p, mt, y, st);
     check_experts(r);
     if (p.tm != 16 * mt) throw std::runtime_error("q4_down_small_fq: plan tm must be 16 * mt");
     const dim3 grid(unsigned(H / 128), unsigned(p.maxtiles));
@@ -838,6 +842,7 @@ void q4_down_small_fq(const Q4Experts &r, const Q4Experts &sh, const uint16_t *h
 }
 void q4_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, uint16_t *y,
                  hipStream_t st) {
+    if (r.fmt == Q4_FMT_NVFP4) return q4n_down_big(r, sh, h8, hs, p, y, st);
     check_experts(r);
     if (p.tm != 128) throw std::runtime_error("q4_down_big: plan tm must be 128");
     q4_big_kernel<4, false><<<dim3(unsigned(p.maxtiles), unsigned(H / 128)), 256, 0, st>>>(

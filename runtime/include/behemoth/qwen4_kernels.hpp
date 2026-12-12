@@ -92,10 +92,22 @@ void q4_router_fused(const uint16_t *x, int ldx, const uint16_t *w, int m, float
 // Il % 128 == 0, Il <= 512. TP2 shards Il 512 -> 256 (gate/up: rows [r*256, +256) of each, down: columns [r*256, +256) ->
 // the 128x128 scale blocks stay whole); the down output is a partial sum. The shared expert has the same layout with E = 1
 // (bf16 weights re-quantised to fp8 at load); expert id Er of a plan selects it.
+//
+// NVFP4 routed experts (fmt == Q4_FMT_NVFP4, src/qwen4_moe_nvfp4.hip; the shared expert stays FP8): w = e2m1 * e4m3 scale (per 16
+// columns along K) * f32 global scale (per expert and matrix). Device layouts ("q4n", made by q4::nvfp4_repack_* on the host):
+//   wgu [E][2*Il][1024] / wd [E][2048][Il/2]  e2m1 nibbles; row r, K block kb (128 columns), lane half hh, window q: the 4 bytes at
+//        r * (K/2) + kb * 64 + hh * 32 + q * 4; byte j = column kb*128 + 16q + 8hh + j (low nibble) | column + 4 (high nibble)
+//   cgu [E][2*Il/16][16][128] / cd [E][128][Il/128][128]  e4m3 window scales; 16-row tile t, K block kb, hh, q, i: the scale of row
+//        16t + 8hh + i, window 8kb + q  (the 8 scales a WMMA lane needs for its 8 D rows are one 8-byte load)
+//   sgu [E][2] f32 = {gate, up} global scales, sd [E] f32 = down global scale
+// Same sharding rules as FP8 (Il % 128 == 0: 16-column windows and 16-row tiles stay whole).
+constexpr int Q4_FMT_FP8 = 0, Q4_FMT_NVFP4 = 1;
 struct Q4Experts {
     const uint8_t *wgu = nullptr, *wd = nullptr;
     const float *sgu = nullptr, *sd = nullptr;
     int E = 256, Il = 256;
+    int fmt = Q4_FMT_FP8;
+    const uint8_t *cgu = nullptr, *cd = nullptr;  // NVFP4 only
 };
 // h[pos][Il] = bf16(silu(bf16(gate)) * bf16(up)), x8 / xs: q_act_quant rows of the tokens (row = perm[pos] / slots).
 // small: decode-shaped (tile rows tm = 16 * MT, MT in {1,2,4}; plan with tm = 16 * MT), weights streamed by 8 K-split
@@ -111,6 +123,23 @@ void q4_down_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, c
 void q4_down_small_fq(const Q4Experts &r, const Q4Experts &sh, const uint16_t *h, const Q4MoePlan &p, int mt, uint16_t *y, hipStream_t st);
 void q4_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, uint16_t *y,
                  hipStream_t st);
+// NVFP4 routed experts + FP8 shared expert in one launch (same plans / outputs as the functions above, which dispatch here when
+// r.fmt == Q4_FMT_NVFP4). Arithmetic of a routed row: fp8 WMMA of one 16-column window (activation e4m3 x e2m1-as-e4m3, exact
+// operands), fp32 * e4m3 window scale, fp32 * (activation block scale * global scale) per 128-column block. Shared-expert rows
+// are bit-identical to the FP8 kernels. Big kernels, QWEN4_NVFP4_PRE=1 (or pre): the window scale is folded into the weight
+// bytes at staging (e4m3(code * scale / 8), the "v2" rule of q_w4a8_big: not exact, rms 2.1% of |w|) and the FP8 main loop runs.
+void q4n_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots, int mt,
+                      uint16_t *h, hipStream_t st);
+void q4n_gateup_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots,
+                    uint16_t *h, hipStream_t st, int pre = -1);  // pre: -1 env QWEN4_NVFP4_PRE, 0 exact, 1 prescaled
+void q4n_down_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, int mt, uint16_t *y,
+                    hipStream_t st);
+void q4n_down_small_fq(const Q4Experts &r, const Q4Experts &sh, const uint16_t *h, const Q4MoePlan &p, int mt, uint16_t *y, hipStream_t st);
+void q4n_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, uint16_t *y,
+                  hipStream_t st, int pre = -1);
+// out[r][k] f32 of one q4n matrix (rows % 16 == 0, n % 128 == 0): order 0: (level * scale) * g, order 1: level * (scale * g)
+// (the arithmetic of nmoe-tp/tools/nvfp4_ref.py dequant). Tests / debugging.
+void q4n_dequant(const uint8_t *w, const uint8_t *c, float g, int rows, int n, float *out, int order, hipStream_t st);
 // out[t] = sum_k wgt[t * slots + k] * y[t * slots + k]   (fixed k order, fp32 sums, one bf16 rounding)
 void q4_moe_combine(const uint16_t *y, const float *wgt, int slots, int T, uint16_t *out, hipStream_t st, const Q4ArMirror *mirror = nullptr);
 

@@ -129,7 +129,21 @@ void QwenStage::load_q4(const std::filesystem::path &dir) {
             rt.resize(size_t(rr) * H, 0);
             w.q4_router.upload(rt);
         }
-        {  // routed experts (FP8, one blob per layer and rank)
+        if (q4::expert_format(ck, L, is_mtp) == q4::ExpertFormat::NVFP4) {  // routed experts in NVFP4 (q4n layouts; the shared expert stays FP8)
+            q4::ExpertPackNvfp4 pk = q4::pack_experts_nvfp4(ck, qc, L, is_mtp, r, tp, 8);
+            if (pk.w13_stride != size_t(2 * Il) * (H / 2) || pk.w2_stride != size_t(H) * (Il / 2))
+                throw std::runtime_error("qwen4: NVFP4 expert pack strides do not match the kernel layout");
+            w.q4_ex.upload(pk.blob);
+            uint8_t *b = w.q4_ex.data();
+            Q4Experts q{b + pk.w13_off, b + pk.w2_off, reinterpret_cast<const float *>(b + pk.g13_off), reinterpret_cast<const float *>(b + pk.g2_off),
+                        qc.experts, Il};
+            q.fmt = Q4_FMT_NVFP4;
+            q.cgu = b + pk.c13_off;
+            q.cd = b + pk.c2_off;
+            w.q4_moe.routed = q;
+            static bool said = false;
+            if (!said && tp_rank == 0) said = true, std::fprintf(stderr, "qwen4: routed experts are NVFP4 (first: layer %d%s)\n", L, is_mtp ? " mtp" : "");
+        } else {  // routed experts (FP8, one blob per layer and rank)
             q4::ExpertPack pk = q4::pack_experts(ck, qc, L, is_mtp, r, tp, 8);
             if (pk.w13_stride != size_t(2 * Il) * H || pk.w2_stride != size_t(H) * Il)
                 throw std::runtime_error("qwen4: expert pack strides do not match the kernel layout");
