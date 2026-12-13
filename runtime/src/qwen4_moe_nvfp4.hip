@@ -385,6 +385,264 @@ __global__ __launch_bounds__(256) void q4n_dn_small_kernel(const uint8_t *__rest
     }
 }
 
+// ------------------------------------------------------------------- prefill arithmetic, register-direct weights ("mid")
+// Same per-token arithmetic as q4n_big_kernel (bit-identical outputs for every token), for passes whose experts get few tokens: no
+// LDS staging of the weights (a lane loads and widens exactly its WMMA A fragment, as the decode kernels do), every wave owns 16
+// output features (gate|up: 16 gate + the 16 matching up rows; down: 2 x 16 rows) and runs the K blocks in order, the next K block's
+// weights in flight. Tile rows 16 * MT. Grid: gate|up (tiles, Il / 128), down (tiles, 2048 / 256).
+//   exact: tmp = fmaf chain over windows q of WMMA(window) * e4m3 window scale; acc = fmaf(tmp, global * xscale_kb, acc)
+//   PRE  : A bytes e4m3(code * scale / 8) (w4_lut), WMMA chain over j = 0..3 (cols 32j + 16h + 0..7, then + 8..15); acc scale 8 * global
+//   FP8 shared expert: WMMA chain over j (bytes 32j + 16h .. + 15), acc scale = weight block scale * xscale_kb
+template <int MT, bool GU, bool PRE>
+__global__ __launch_bounds__(256) void q4n_mid_kernel(const uint8_t *__restrict__ w, const uint8_t *__restrict__ wc,
+                                                      const float *__restrict__ wg, int m, int n, int Er,
+                                                      const uint8_t *__restrict__ w2, const float *__restrict__ ws2,
+                                                      const uint8_t *__restrict__ x, const float *__restrict__ xs,
+                                                      const int *__restrict__ perm, int tokdiv, const int *__restrict__ tile_e,
+                                                      const int *__restrict__ tile_s, const int *__restrict__ tile_n,
+                                                      const int *__restrict__ ntiles, uint16_t *__restrict__ out, int ldo) {
+    const int ti = int(blockIdx.x);
+    if (ti >= ntiles[0]) return;
+    const int e = tile_e[ti], s0 = tile_s[ti], nr = tile_n[ti];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, hh = lane >> 4;
+    const int nkb = n / 128;
+    // A rows of the two operands (a = 0, 1) of this lane
+    int R[2];
+    if (GU) {
+        const int f = int(blockIdx.y) * 128 + wave * 16;
+        R[0] = f + c, R[1] = m / 2 + f + c;
+    } else {
+        const int f = int(blockIdx.y) * 256 + wave * 32;
+        R[0] = f + c, R[1] = f + 16 + c;
+    }
+    const uint8_t *xr[MT];
+    const float *xsr[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const int pos = s0 + min(16 * t + c, nr - 1);
+        const int row = GU ? perm[pos] / tokdiv : pos;
+        xr[t] = x + size_t(row) * n;
+        xsr[t] = xs + size_t(row) * nkb;
+    }
+    v8f acc[2][MT];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int t = 0; t < MT; ++t) acc[a][t] = zero8();
+    if (e < Er) {
+        const uint8_t *wb = w + size_t(e) * size_t(m) * (n / 2);
+        const uint8_t *cb = wc + size_t(e) * size_t(m / 16) * size_t(nkb * 128);
+        float gsc[2];
+        gsc[0] = GU ? wg[2 * e] : wg[e];
+        gsc[1] = GU ? wg[2 * e + 1] : gsc[0];
+        if constexpr (PRE) gsc[0] *= 8.f, gsc[1] *= 8.f;
+        if constexpr (!PRE) {
+            // lane: nibble words of its half hh (32 B) and the 8 D-row scales of every window (64 B) per operand and K block
+            const uint8_t *wp[2], *sp[2];
+#pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                wp[a] = wb + size_t(R[a]) * (n / 2) + 32 * hh;
+                sp[a] = cb + size_t((R[a] - c) / 16) * size_t(nkb * 128) + 64 * hh;
+            }
+            u4v wn[2][2], sn[2][4];
+            auto load = [&](int kb) {
+#pragma unroll
+                for (int a = 0; a < 2; ++a) {
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) wn[a][j] = *reinterpret_cast<const u4v *>(wp[a] + size_t(kb) * 64 + 16 * j);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) sn[a][j] = *reinterpret_cast<const u4v *>(sp[a] + size_t(kb) * 128 + 16 * j);
+                }
+            };
+            load(0);
+            for (int kb = 0; kb < nkb; ++kb) {
+                u4v cn[2][2], cs[2][4];
+#pragma unroll
+                for (int a = 0; a < 2; ++a) {
+                    cn[a][0] = wn[a][0], cn[a][1] = wn[a][1];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) cs[a][j] = sn[a][j];
+                }
+                if (kb + 1 < nkb) load(kb + 1);
+                v8f tmp[2][MT];
+#pragma unroll
+                for (int a = 0; a < 2; ++a)
+#pragma unroll
+                    for (int t = 0; t < MT; ++t) tmp[a][t] = zero8();
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    uint2 bv[MT];
+#pragma unroll
+                    for (int t = 0; t < MT; ++t) bv[t] = *reinterpret_cast<const uint2 *>(xr[t] + size_t(kb) * 128 + 16 * q + 8 * hh);
+#pragma unroll
+                    for (int a = 0; a < 2; ++a) {
+                        uint32_t a0, a1;
+                        fp4x8_to_fp8(cn[a][q >> 2][q & 3], a0, a1);
+                        float sf[8];
+                        e4m3x8_to_f32(cs[a][q >> 1][2 * (q & 1)], cs[a][q >> 1][2 * (q & 1) + 1], sf);
+#pragma unroll
+                        for (int t = 0; t < MT; ++t) {
+                            const v8f d = wmma8(a0, a1, bv[t].x, bv[t].y, zero8());
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) tmp[a][t][i] = fmaf(d[i], sf[i], tmp[a][t][i]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    const float xv = xsr[t][kb];
+#pragma unroll
+                    for (int a = 0; a < 2; ++a) {
+                        const float sc = gsc[a] * xv;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc[a][t][i] = fmaf(tmp[a][t][i], sc, acc[a][t][i]);
+                    }
+                }
+            }
+        } else {
+            // lane half h, group j: window q = 2j + h, both nibble halves (the row's 64 B per K block), the A row's scale of q
+            const uint8_t *wp[2], *sp[2];
+#pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                wp[a] = wb + size_t(R[a]) * (n / 2);
+                sp[a] = cb + size_t(R[a] >> 4) * size_t(nkb * 128) + ((R[a] >> 3) & 1) * 64 + (R[a] & 7) + 8 * hh;
+            }
+            u4v wn[2][4];
+            uint8_t sb[2][4];
+            auto load = [&](int kb) {
+#pragma unroll
+                for (int a = 0; a < 2; ++a) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) wn[a][j] = *reinterpret_cast<const u4v *>(wp[a] + size_t(kb) * 64 + 16 * j);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) sb[a][j] = sp[a][size_t(kb) * 128 + 16 * j];
+                }
+            };
+            load(0);
+            for (int kb = 0; kb < nkb; ++kb) {
+                u4v cn[2][4];
+                uint8_t cs[2][4];
+#pragma unroll
+                for (int a = 0; a < 2; ++a)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) cn[a][j] = wn[a][j], cs[a][j] = sb[a][j];
+                if (kb + 1 < nkb) load(kb + 1);
+                v8f tmp[2][MT];
+#pragma unroll
+                for (int a = 0; a < 2; ++a)
+#pragma unroll
+                    for (int t = 0; t < MT; ++t) tmp[a][t] = zero8();
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    u4v bv[MT];
+#pragma unroll
+                    for (int t = 0; t < MT; ++t) bv[t] = *reinterpret_cast<const u4v *>(xr[t] + size_t(kb) * 128 + 32 * j + 16 * hh);
+#pragma unroll
+                    for (int a = 0; a < 2; ++a) {
+                        const int q = 2 * j + hh;  // nibble word of half 0 at byte 4q (word q of chunk 0/1), half 1 at 32 + 4q
+                        const uint32_t w0 = cn[a][q >> 2][q & 3], w1 = cn[a][2 + (q >> 2)][q & 3];
+                        uint32_t lo, hi, a0, a1, b0, b1;
+                        w4_lut(__builtin_amdgcn_cvt_f32_fp8(int(cs[a][j]), 0), lo, hi);
+                        w4_deq8(w0, lo, hi, a0, a1);
+                        w4_deq8(w1, lo, hi, b0, b1);
+#pragma unroll
+                        for (int t = 0; t < MT; ++t) {
+                            tmp[a][t] = wmma8(a0, a1, bv[t].x, bv[t].y, tmp[a][t]);
+                            tmp[a][t] = wmma8(b0, b1, bv[t].z, bv[t].w, tmp[a][t]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    const float xv = xsr[t][kb];
+#pragma unroll
+                    for (int a = 0; a < 2; ++a) {
+                        const float sc = gsc[a] * xv;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc[a][t][i] = fmaf(tmp[a][t][i], sc, acc[a][t][i]);
+                    }
+                }
+            }
+        }
+    } else {  // ---- FP8 shared expert (q4_big_kernel arithmetic)
+        const uint8_t *wp[2];
+        const float *wsr[2];
+#pragma unroll
+        for (int a = 0; a < 2; ++a) {
+            wp[a] = w2 + size_t(R[a]) * n + 16 * hh;
+            wsr[a] = ws2 + size_t((R[a] - c) / 128) * nkb;
+        }
+        u4v wn[2][4];
+        auto load = [&](int kb) {
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) wn[a][j] = *reinterpret_cast<const u4v *>(wp[a] + size_t(kb) * 128 + 32 * j);
+        };
+        load(0);
+        for (int kb = 0; kb < nkb; ++kb) {
+            u4v cn[2][4];
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) cn[a][j] = wn[a][j];
+            if (kb + 1 < nkb) load(kb + 1);
+            v8f tmp[2][MT];
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int t = 0; t < MT; ++t) tmp[a][t] = zero8();
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                u4v bv[MT];
+#pragma unroll
+                for (int t = 0; t < MT; ++t) bv[t] = *reinterpret_cast<const u4v *>(xr[t] + size_t(kb) * 128 + 32 * j + 16 * hh);
+#pragma unroll
+                for (int a = 0; a < 2; ++a)
+#pragma unroll
+                    for (int t = 0; t < MT; ++t) {
+                        tmp[a][t] = wmma8(cn[a][j].x, cn[a][j].y, bv[t].x, bv[t].y, tmp[a][t]);
+                        tmp[a][t] = wmma8(cn[a][j].z, cn[a][j].w, bv[t].z, bv[t].w, tmp[a][t]);
+                    }
+            }
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                const float xv = xsr[t][kb];
+#pragma unroll
+                for (int a = 0; a < 2; ++a) {
+                    const float sc = wsr[a][kb] * xv;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[a][t][i] = fmaf(tmp[a][t][i], sc, acc[a][t][i]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const int rr = 16 * t + c;
+        if (rr >= nr) continue;
+        if (GU) {
+            uint32_t o[4];
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                const float ga = bf2f(f2bf(acc[0][t][i])), ua = bf2f(f2bf(acc[1][t][i]));
+                const float gb = bf2f(f2bf(acc[0][t][i + 1])), ub = bf2f(f2bf(acc[1][t][i + 1]));
+                o[i / 2] = uint32_t(f2bf(silu_f(ga) * ua)) | (uint32_t(f2bf(silu_f(gb) * ub)) << 16);
+            }
+            *reinterpret_cast<uint4 *>(out + size_t(s0 + rr) * ldo + (R[0] - c) + 8 * hh) = make_uint4(o[0], o[1], o[2], o[3]);
+            continue;
+        }
+        const size_t orow = size_t(perm[s0 + rr]) * ldo;
+#pragma unroll
+        for (int a = 0; a < 2; ++a) {
+            uint32_t o[4];
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) o[i / 2] = uint32_t(f2bf(acc[a][t][i])) | (uint32_t(f2bf(acc[a][t][i + 1])) << 16);
+            *reinterpret_cast<uint4 *>(out + orow + (R[a] - c) + 8 * hh) = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------- prefill-shaped grouped GEMM
 // q4_big_kernel with NVFP4 routed tiles: block tile 128 features x 32*TT tokens; the staging thread of a (row, 16-column window)
 // widens its 8 B of nibbles to 16 e4m3 bytes in LDS. Exact (PRE false): window scales staged as f32 [window][row], main loop one
@@ -586,11 +844,29 @@ void check_experts(const Q4Experts &r, const Q4Experts &sh) {
     if (r.Il % 128 || r.Il > 512 || sh.Il != r.Il) throw std::runtime_error("q4n experts: Il must be a multiple of 128 and <= 512");
     if (!r.wgu || !r.wd || !r.cgu || !r.cd || !r.sgu || !r.sd) throw std::runtime_error("q4n experts: missing NVFP4 buffers");
 }
+int mid_max_tm() {  // largest tile (rows) that runs the register-direct prefill kernel (QWEN4_NVFP4_MID, default 32)
+    static const int v = std::getenv("QWEN4_NVFP4_MID") ? std::atoi(std::getenv("QWEN4_NVFP4_MID")) : 32;
+    return v;
+}
 bool pre_mode(int pre) {
     static const bool env = std::getenv("QWEN4_NVFP4_PRE") && std::getenv("QWEN4_NVFP4_PRE")[0] == '1';
     return pre < 0 ? env : pre != 0;
 }
 }  // namespace
+
+int q4n_big_tm(int T, int slots, int E_local) {
+    static const int env = std::getenv("QWEN4_NVFP4_TM") ? std::atoi(std::getenv("QWEN4_NVFP4_TM")) : 0;
+    if (env == 16 || env == 32 || env == 64 || env == 128) return env;
+    // measured (qwen4_nvfp4_bench, Il 512, uniform routing, T 1 .. 4096, exact and prescaled): the register-direct kernel with 32-row
+    // tiles is the fastest from ~1 routed pair per expert up (T = 2048: exact gate|up + down 1.74 ms vs 2.54 / 3.20 ms for the LDS
+    // kernel at 64 / 128 rows); 16-row tiles below that
+    const long pairs = long(T) * (slots - 1);
+    return pairs < long(std::max(1, E_local)) ? 16 : 32;
+}
+int q4n_big_min_prefill() {
+    static const int v = std::getenv("QWEN4_NVFP4_BIG_MIN") ? std::atoi(std::getenv("QWEN4_NVFP4_BIG_MIN")) : 1;
+    return v;
+}
 
 void q4n_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots, int mt,
                       uint16_t *h, hipStream_t st) {
@@ -608,14 +884,29 @@ void q4n_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8
 void q4n_gateup_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots, uint16_t *h,
                     hipStream_t st, int pre) {
     check_experts(r, sh);
-    if (p.tm != 128 || r.Il % 64) throw std::runtime_error("q4n_gateup_big: plan tm must be 128");
+    if ((p.tm != 16 && p.tm != 32 && p.tm != 64 && p.tm != 128) || r.Il % 128) throw std::runtime_error("q4n_gateup_big: plan tm must be 16, 32, 64 or 128");
+    const bool pr = pre_mode(pre);
+    if (p.tm <= mid_max_tm()) {
+        const dim3 g2(unsigned(p.maxtiles), unsigned(r.Il / 128));
+#define M(MT, PR)                                                                                                                          \
+    q4n_mid_kernel<MT, true, PR><<<g2, 256, 0, st>>>(r.wgu, r.cgu, r.sgu, 2 * r.Il, H, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e,   \
+                                                     p.tile_s, p.tile_n, p.ntiles, h, r.Il)
+        if (p.tm == 16) pr ? M(1, true) : M(1, false);
+        else if (p.tm == 32) pr ? M(2, true) : M(2, false);
+        else pr ? M(4, true) : M(4, false);
+#undef M
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
+    if (p.tm == 16) throw std::runtime_error("q4n_gateup_big: 16-row tiles need the register-direct kernel");
     const dim3 grid(unsigned(p.maxtiles), unsigned(r.Il / 64));
-    if (pre_mode(pre))
-        q4n_big_kernel<4, true, true><<<grid, 256, 0, st>>>(r.wgu, r.cgu, r.sgu, 2 * r.Il, H, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e,
-                                                           p.tile_s, p.tile_n, p.ntiles, h, r.Il);
-    else
-        q4n_big_kernel<4, true, false><<<grid, 256, 0, st>>>(r.wgu, r.cgu, r.sgu, 2 * r.Il, H, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e,
-                                                            p.tile_s, p.tile_n, p.ntiles, h, r.Il);
+#define L(TT, PR)                                                                                                                          \
+    q4n_big_kernel<TT, true, PR><<<grid, 256, 0, st>>>(r.wgu, r.cgu, r.sgu, 2 * r.Il, H, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, \
+                                                       p.tile_s, p.tile_n, p.ntiles, h, r.Il)
+    if (p.tm == 32) pr ? L(1, true) : L(1, false);
+    else if (p.tm == 64) pr ? L(2, true) : L(2, false);
+    else pr ? L(4, true) : L(4, false);
+#undef L
     HIP_CHECK(hipGetLastError());
 }
 void q4n_down_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, int mt, uint16_t *y,
@@ -646,14 +937,29 @@ void q4n_down_small_fq(const Q4Experts &r, const Q4Experts &sh, const uint16_t *
 void q4n_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, uint16_t *y, hipStream_t st,
                   int pre) {
     check_experts(r, sh);
-    if (p.tm != 128) throw std::runtime_error("q4n_down_big: plan tm must be 128");
+    if (p.tm != 16 && p.tm != 32 && p.tm != 64 && p.tm != 128) throw std::runtime_error("q4n_down_big: plan tm must be 16, 32, 64 or 128");
+    const bool pr = pre_mode(pre);
+    if (p.tm <= mid_max_tm()) {
+        const dim3 g2(unsigned(p.maxtiles), unsigned(H / 256));
+#define M(MT, PR)                                                                                                                          \
+    q4n_mid_kernel<MT, false, PR><<<g2, 256, 0, st>>>(r.wd, r.cd, r.sd, H, r.Il, r.E, sh.wd, sh.sd, h8, hs, p.perm, 1, p.tile_e, p.tile_s,     \
+                                                      p.tile_n, p.ntiles, y, H)
+        if (p.tm == 16) pr ? M(1, true) : M(1, false);
+        else if (p.tm == 32) pr ? M(2, true) : M(2, false);
+        else pr ? M(4, true) : M(4, false);
+#undef M
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
+    if (p.tm == 16) throw std::runtime_error("q4n_down_big: 16-row tiles need the register-direct kernel");
     const dim3 grid(unsigned(p.maxtiles), unsigned(H / 128));
-    if (pre_mode(pre))
-        q4n_big_kernel<4, false, true><<<grid, 256, 0, st>>>(r.wd, r.cd, r.sd, H, r.Il, r.E, sh.wd, sh.sd, h8, hs, p.perm, 1, p.tile_e, p.tile_s,
-                                                            p.tile_n, p.ntiles, y, H);
-    else
-        q4n_big_kernel<4, false, false><<<grid, 256, 0, st>>>(r.wd, r.cd, r.sd, H, r.Il, r.E, sh.wd, sh.sd, h8, hs, p.perm, 1, p.tile_e, p.tile_s,
-                                                             p.tile_n, p.ntiles, y, H);
+#define L(TT, PR)                                                                                                                          \
+    q4n_big_kernel<TT, false, PR><<<grid, 256, 0, st>>>(r.wd, r.cd, r.sd, H, r.Il, r.E, sh.wd, sh.sd, h8, hs, p.perm, 1, p.tile_e, p.tile_s, \
+                                                        p.tile_n, p.ntiles, y, H)
+    if (p.tm == 32) pr ? L(1, true) : L(1, false);
+    else if (p.tm == 64) pr ? L(2, true) : L(2, false);
+    else pr ? L(4, true) : L(4, false);
+#undef L
     HIP_CHECK(hipGetLastError());
 }
 void q4n_dequant(const uint8_t *w, const uint8_t *c, float g, int rows, int n, float *out, int order, hipStream_t st) {

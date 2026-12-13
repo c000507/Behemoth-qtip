@@ -9,6 +9,10 @@ inline int q4_moe_path() {  // QWEN4_MOE_PATH: 0 auto, 1 small kernels, 2 big ke
     static const int p = std::getenv("QWEN4_MOE_PATH") ? std::atoi(std::getenv("QWEN4_MOE_PATH")) : 0;
     return p;
 }
+inline int q4_moe_path_pf() {  // prefill passes: QWEN4_MOE_PATH if set, else 3 (NVFP4: big kernels whatever the pass size -> packing-invariant)
+    static const int p = std::getenv("QWEN4_MOE_PATH") ? std::atoi(std::getenv("QWEN4_MOE_PATH")) : 3;
+    return p;
+}
 inline float bf16_to_f(uint16_t b) {
     uint32_t u = uint32_t(b) << 16;
     float f;
@@ -547,7 +551,7 @@ void QwenStage::forward_chunk_q4(const int *tokens_h, int rows, int slot, int po
         q4_chk(stream, tp_rank, L, "mlp-hc xn", q4_xn.data(), size_t(rows) * 4 * H, false);
         q4_chk(stream, tp_rank, L, "mlp-hc mixed", q4_mixed.data(), size_t(rows) * H, false);
         q4_chk(stream, tp_rank, L, "mlp-hc inj", q4_inj.data(), size_t(rows) * 4, true);
-        q4_moe_forward(w.q4_moe, q4_mixed.data(), rows, q4_moe_ws.data(), q4_own.data(), q4_moe_path(), stream);
+        q4_moe_forward(w.q4_moe, q4_mixed.data(), rows, q4_moe_ws.data(), q4_own.data(), q4_moe_path_pf(), stream);
         q4_chk(stream, tp_rank, L, "moe out", q4_own.data(), size_t(rows) * H, false);
         exch_write(q4_inj.data(), L + 1 < l_end ? layers[size_t(L) + 1].hca_g.data() : q4_hc_final.gain);
         q4_chk(stream, tp_rank, L, "r after mlp write", q4_r.data(), size_t(rows) * 4 * H, false);

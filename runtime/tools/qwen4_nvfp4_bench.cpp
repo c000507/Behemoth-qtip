@@ -48,6 +48,7 @@ int main(int argc, char **argv) {
     int Il = 256, E = 256, layers = 8, iters = 200;
     std::vector<int> Ts = {1, 8, 16, 32, 64, 1024, 4096};
     bool dense = true, moe = true;
+    int big_min = 1024;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&] { return i + 1 < argc ? argv[++i] : "0"; };
@@ -57,6 +58,7 @@ int main(int argc, char **argv) {
         else if (a == "--iters") iters = std::atoi(next());
         else if (a == "--no-dense") dense = false;
         else if (a == "--no-moe") moe = false;
+        else if (a == "--big-min") big_min = std::atoi(next());
         else if (a == "--ts") {
             Ts.clear();
             std::stringstream ss(next());
@@ -171,9 +173,9 @@ int main(int argc, char **argv) {
     std::printf("%5s %-14s | %9s %10s | %9s %9s %8s | %9s\n", "T", "format", "layer ms", "tok/s", "gu ms", "down ms", "GB/s", "vs fp8");
     for (int T : Ts) {
         const int slots = 9, P = T * slots, NX = 4;
-        const bool big = T >= 1024;
-        const int mt = T <= 16 ? 1 : (T <= 32 ? 2 : 4), tm = big ? 128 : 16 * mt;
-        const int it_n = big ? std::max(3, iters / (T / 64)) : iters;
+        const bool big = T >= big_min;
+        const int mt = T <= 16 ? 1 : (T <= 32 ? 2 : 4), tm = big ? 128 : 16 * mt, tm4 = big ? q4n_big_tm(T, slots, E) : tm;
+        const int it_n = big ? std::max(3, iters / std::max(1, T / 64)) : iters;
         std::vector<DeviceBuffer<uint16_t>> dx(NX);
         for (auto &d : dx) {
             std::vector<uint16_t> x(size_t(T) * 2048);
@@ -188,12 +190,16 @@ int main(int argc, char **argv) {
         DeviceBuffer<int> idx{size_t(P)};
         DeviceBuffer<uint16_t> h{size_t(P) * Il}, y{size_t(P) * 2048};
         DeviceBuffer<char> pw{q4_moe_plan_bytes(T, slots, E + 1, tm)};
-        Q4MoePlan pl;
-        q4_moe_plan_layout(pl, pw.data(), T, slots, E + 1, tm);
+        DeviceBuffer<char> pw4{q4_moe_plan_bytes(T, slots, E + 1, 16)};
+        Q4MoePlan pl8, pl4;
+        q4_moe_plan_layout(pl8, pw.data(), T, slots, E + 1, tm);
+        q4_moe_plan_layout(pl4, pw4.data(), T, slots, E + 1, tm4);
+        Q4MoePlan &pl = pl8;
         q_act_quant(dx[0].data(), 2048, T, 2048, x8.data(), xs.data(), nullptr);
         q4_router_logits(dx[0].data(), 2048, T, drw.data(), 272, logits.data(), nullptr);
         q4_router_topk(logits.data(), 272, E, T, slots, 0, 0, idx.data(), wgt.data(), nullptr);
-        q4_moe_plan(idx.data(), pl, nullptr);
+        q4_moe_plan(idx.data(), pl8, nullptr);
+        q4_moe_plan(idx.data(), pl4, nullptr);
         HIP_CHECK(hipDeviceSynchronize());
         std::vector<int> counts(size_t(E) + 1);
         HIP_CHECK(hipMemcpy(counts.data(), pl.counts, size_t(E + 1) * 4, hipMemcpyDeviceToHost));
@@ -211,7 +217,7 @@ int main(int argc, char **argv) {
                 for (int it = 0; it < it_n; ++it) {
                     mw.routed = view(fmt, it % layers);
                     if (mode == 2) {  // q4_moe_forward reads QWEN4_NVFP4_PRE once: the same launches by hand
-                        Q4MoePlan p2 = pl;
+                        Q4MoePlan p2 = pl4;
                         const uint16_t *xv = dx[size_t(it % NX)].data();
                         q_act_quant(xv, 2048, T, 2048, x8.data(), xs.data(), nullptr);
                         q4_router_logits(xv, 2048, T, drw.data(), 272, logits.data(), nullptr);
@@ -230,6 +236,7 @@ int main(int argc, char **argv) {
                 t0 = Clock::now();
                 for (int it = 0; it < it_n; ++it) {
                     const Q4Experts qr = view(fmt, it % layers);
+                    const Q4MoePlan &pl = fmt ? pl4 : pl8;
                     if (big) fmt ? q4n_gateup_big(qr, qs, x8.data(), xs.data(), pl, slots, h.data(), nullptr, pre) : q4_gateup_big(qr, qs, x8.data(), xs.data(), pl, slots, h.data(), nullptr);
                     else q4_gateup_small(qr, qs, x8.data(), xs.data(), pl, slots, mt, h.data(), nullptr);
                 }
@@ -240,6 +247,7 @@ int main(int argc, char **argv) {
                 t0 = Clock::now();
                 for (int it = 0; it < it_n; ++it) {
                     const Q4Experts qr = view(fmt, it % layers);
+                    const Q4MoePlan &pl = fmt ? pl4 : pl8;
                     if (big) fmt ? q4n_down_big(qr, qs, h8.data(), hs.data(), pl, y.data(), nullptr, pre) : q4_down_big(qr, qs, h8.data(), hs.data(), pl, y.data(), nullptr);
                     else if (mt <= 2) q4_down_small_fq(qr, qs, h.data(), pl, mt, y.data(), nullptr);
                     else q4_down_small(qr, qs, h8.data(), hs.data(), pl, mt, y.data(), nullptr);
@@ -251,8 +259,8 @@ int main(int argc, char **argv) {
             // weight bytes of the distinct routed experts + the shared expert (FP8) read by gate|up + down
             const double per = 3.0 * Il * 2048, bytes = distinct * per * (fmt ? 9.0 / 16 : 1.0) + per;
             static const char *nm[] = {"fp8", "nvfp4 exact", "nvfp4 prescale"};
-            std::printf("%5d %-14s | %9.4f %10.0f | %9.4f %9.4f %8.1f | %8.2fx   (%d distinct experts)\n", T, nm[mode], layer_ms, T / layer_ms * 1e3, gu_ms, dn_ms,
-                        bytes / (gu_ms + dn_ms) / 1e6, base_ms / layer_ms, distinct);
+            std::printf("%5d %-14s | %9.4f %10.0f | %9.4f %9.4f %8.1f | %8.2fx   (%d distinct experts, tm %d)\n", T, nm[mode], layer_ms, T / layer_ms * 1e3, gu_ms, dn_ms,
+                        bytes / (gu_ms + dn_ms) / 1e6, base_ms / layer_ms, distinct, fmt ? tm4 : tm);
         }
     }
     return 0;

@@ -181,7 +181,7 @@ void QwenStage::forward_layers_q4_split(const int *tokens_h, int rows, const std
             for (int h = gfirst[size_t(g)]; h < gfirst[size_t(g) + 1]; ++h) finish_write(arr[size_t(h)], w.hcm_g.data());
             const int r0 = grow0(g), nr = grow1(g) - r0;
             q4_hc_read(hcm, XN + size_t(r0) * 4 * H, nr, q4_hc_ws.data(), MIX + size_t(r0) * H, INJ + size_t(r0) * 4, stream);
-            q4_moe_forward(w.q4_moe, MIX + size_t(r0) * H, nr, q4_moe_ws.data(), OWN + size_t(r0) * H, 0, stream);
+            q4_moe_forward(w.q4_moe, MIX + size_t(r0) * H, nr, q4_moe_ws.data(), OWN + size_t(r0) * H, q4_moe_path_pf(), stream);
             q4_round_start(arr[size_t(np + g)], r0, nr);
         }
         // the MoE rounds of the layer are written when the next layer's phase A (or the end) reaches them

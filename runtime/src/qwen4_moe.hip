@@ -893,8 +893,9 @@ void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *works
     char *ws = static_cast<char *>(workspace);
     static const bool poison = std::getenv("Q4_POISON") != nullptr;  // debug: 0xFF into the whole workspace before every call (uninitialised reads -> NaN)
     if (poison) HIP_CHECK(hipMemsetAsync(ws, 0xFF, L.total, st));
-    const bool big = path == 2 || (path == 0 && T >= big_min);
-    const int mt = T <= 16 ? 1 : (T <= 32 ? 2 : 4), tm = big ? 128 : 16 * mt;
+    const bool nv = w.routed.fmt == Q4_FMT_NVFP4;
+    const bool big = path == 2 || (path == 0 && T >= big_min) || (path == 3 && (nv ? T >= q4n_big_min_prefill() : T >= big_min));
+    const int mt = T <= 16 ? 1 : (T <= 32 ? 2 : 4), tm = big ? (nv ? q4n_big_tm(T, slots, El) : 128) : 16 * mt;
     const uint8_t *x8 = x8_in ? x8_in : reinterpret_cast<uint8_t *>(ws + L.x8);
     const float *xs = xs_in ? xs_in : reinterpret_cast<float *>(ws + L.xs);
     float *logits = reinterpret_cast<float *>(ws + L.logits);

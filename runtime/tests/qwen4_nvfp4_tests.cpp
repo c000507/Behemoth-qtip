@@ -457,6 +457,87 @@ static void test_invariance(const DevN &dn, const DevF &ds, int E, int Il, std::
     std::printf("nvfp4 moe invariance: tokens 0..7 bit-identical for T = 8 / 24 / 48 (16 / 32 / 64-row tiles, fused / unfused down quantisation)\n");
 }
 
+// One arithmetic per token and kernel family (exact mode): a token gets the same bits whatever else is in the pass and whatever tile shape runs.
+// Manual pipeline: kind 0 small (mt from T, fused down quantisation up to 32 rows), 1 big with tm rows.
+static std::vector<uint16_t> moe_manual(const Q4MoeWeights &mw, const DeviceBuffer<uint16_t> &dx, int T, int kind, int tm, int Il, int pre = 0) {
+    const int slots = 9, P = T * slots, E = mw.routed.E;
+    const int mt = T <= 16 ? 1 : (T <= 32 ? 2 : 4);
+    if (kind == 0) tm = 16 * mt;
+    DeviceBuffer<uint8_t> x8{size_t(T) * 2048}, h8{size_t(P) * Il};
+    DeviceBuffer<float> xs{size_t(T) * 16}, logits{size_t(T) * 272}, wgt{size_t(P)}, hs{size_t(P) * Il / 128};
+    DeviceBuffer<int> idx{size_t(P)};
+    DeviceBuffer<uint16_t> h{size_t(P) * Il}, y{size_t(P) * 2048}, out{size_t(T) * 2048};
+    DeviceBuffer<char> pw{q4_moe_plan_bytes(T, slots, E + 1, 16)};
+    Q4MoePlan pl;
+    q4_moe_plan_layout(pl, pw.data(), T, slots, E + 1, tm);
+    q_act_quant(dx.data(), 2048, T, 2048, x8.data(), xs.data(), nullptr);
+    q4_router_logits(dx.data(), 2048, T, mw.router, mw.router_rows, logits.data(), nullptr);
+    q4_route_plan(logits.data(), mw.router_rows, E, slots, 0, 0, idx.data(), wgt.data(), pl, nullptr);
+    if (kind == 1) {
+        q4n_gateup_big(mw.routed, mw.shared, x8.data(), xs.data(), pl, slots, h.data(), nullptr, pre);
+        q_act_quant(h.data(), Il, P, Il, h8.data(), hs.data(), nullptr);
+        q4n_down_big(mw.routed, mw.shared, h8.data(), hs.data(), pl, y.data(), nullptr, pre);
+    } else {
+        q4n_gateup_small(mw.routed, mw.shared, x8.data(), xs.data(), pl, slots, mt, h.data(), nullptr);
+        if (mt <= 2) q4n_down_small_fq(mw.routed, mw.shared, h.data(), pl, mt, y.data(), nullptr);
+        else {
+            q_act_quant(h.data(), Il, P, Il, h8.data(), hs.data(), nullptr);
+            q4n_down_small(mw.routed, mw.shared, h8.data(), hs.data(), pl, mt, y.data(), nullptr);
+        }
+    }
+    q4_moe_combine(y.data(), wgt.data(), slots, T, out.data(), nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    return out.download();
+}
+static void test_invariance_all(const DevN &dn, const DevF &ds, int E, int Il, std::mt19937 &rng) {
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int m = 272, TMAX = 1100, NREF = 8;
+    std::vector<uint16_t> x(size_t(TMAX) * 2048), rw(size_t(m) * 2048, 0);
+    for (auto &v : x) v = f2bf(nd(rng) * 1.5f);
+    for (size_t i = 0; i < size_t(E + 1) * 2048; ++i) rw[i] = f2bf(nd(rng) * 0.05f);
+    DeviceBuffer<uint16_t> dx, drw;
+    dx.upload(x), drw.upload(rw);
+    Q4MoeWeights mw;
+    mw.router = drw.data(), mw.router_rows = m, mw.E_global = E, mw.routed = dn.view(E, Il), mw.shared = ds.view(1, Il);
+    // decode-shaped kernels (16 / 32 / 64-row tiles) agree with each other, prefill-shaped ones (32 / 64 / 128-row tiles) with each
+    // other; the two families sum the K blocks in different orders (decode: 8-wave K split, prefill: sequential)
+    const auto ref = moe_manual(mw, dx, NREF, 0, 0, Il), refb = moe_manual(mw, dx, NREF, 1, 128, Il);
+    int n = 0;
+    for (int T : {8, 9, 16, 17, 33, 64, 300, TMAX})
+        for (int kind = 0; kind < 2; ++kind)
+            for (int tm : {16, 32, 64, 128}) {
+                if (kind == 0 && tm != 32) continue;
+                auto o = moe_manual(mw, dx, T, kind, tm, Il);
+                CHECK(std::memcmp((kind ? refb : ref).data(), o.data(), size_t(NREF) * 2048 * 2) == 0, "nvfp4 moe invariance Il %d: tokens 0..7 of T %d (%s, tm %d) differ from T 8",
+                      Il, T, kind ? "big" : "small", kind ? tm : 16 * (T <= 16 ? 1 : (T <= 32 ? 2 : 4)));
+                ++n;
+            }
+    {  // prescaled prefill kernels: one arithmetic too
+        const auto refp = moe_manual(mw, dx, NREF, 1, 128, Il, 1);
+        for (int T : {8, 33, 300, TMAX})
+            for (int tm : {16, 32, 64, 128}) {
+                auto o = moe_manual(mw, dx, T, 1, tm, Il, 1);
+                CHECK(std::memcmp(refp.data(), o.data(), size_t(NREF) * 2048 * 2) == 0, "nvfp4 moe invariance Il %d: prescaled tokens 0..7 of T %d tm %d differ", Il, T, tm);
+                ++n;
+            }
+    }
+    for (int path : {0, 1, 2, 3}) {  // library entry point (exact unless QWEN4_NVFP4_PRE is set: then the big kernels are prescaled)
+        if (path >= 2 && std::getenv("QWEN4_NVFP4_PRE") && std::getenv("QWEN4_NVFP4_PRE")[0] == '1') continue;
+        for (int T : {8, 40, 300}) {
+            DeviceBuffer<char> ws{q4_moe_workspace_bytes(T, E, Il, true)};
+            DeviceBuffer<uint16_t> out{size_t(T) * 2048};
+            q4_moe_forward(mw, dx.data(), T, ws.data(), out.data(), path, nullptr);
+            HIP_CHECK(hipDeviceSynchronize());
+            auto o = out.download();
+            // path 1 and 0 (T < Q4_MOE_BIG_MIN): decode kernels; 2 and 3 (NVFP4 prefill pass): prefill kernels at every T
+            CHECK(std::memcmp((path >= 2 ? refb : ref).data(), o.data(), size_t(NREF) * 2048 * 2) == 0, "nvfp4 moe invariance Il %d: q4_moe_forward path %d T %d differs", Il, path, T);
+            ++n;
+        }
+    }
+    std::printf("nvfp4 moe invariance Il %d: tokens 0..7 bit-identical in %d runs (T 8 .. %d; decode kernels 16/32/64-row tiles, prefill kernels 16/32/64/128-row tiles (register-direct and LDS), q4_moe_forward paths 0-3)\n",
+                Il, n, TMAX);
+}
+
 static std::vector<uint8_t> slurp(const std::string &p) {
     std::ifstream f(p, std::ios::binary);
     if (!f) throw std::runtime_error("cannot read " + p);
@@ -601,6 +682,7 @@ int main(int argc, char **argv) {
                 test_moe(T, E, Il, 3, hn, dn, hs, ds, dtw, rng);
             }
             if (Il == 256) test_invariance(dn, ds, E, Il, rng);
+            test_invariance_all(dn, ds, E, Il, rng);
         }
     } catch (const std::exception &ex) {
         std::printf("FAIL exception: %s\n", ex.what());

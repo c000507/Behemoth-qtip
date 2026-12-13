@@ -162,7 +162,15 @@ struct Q4MoeWeights {
     int ep_base = 0;                   // expert parallel: first global expert id of this rank (routed.E local experts)
 };
 size_t q4_moe_workspace_bytes(int T, int E_local, int Il, bool with_shared);
-// path: 0 auto (small kernels up to Q4_MOE_BIG_MIN tokens, big above), 1 small, 2 big
+// NVFP4 prefill-shaped tile rows (16 / 32 / 64 / 128) for a pass of T tokens (QWEN4_NVFP4_TM overrides). Tiles up to
+// QWEN4_NVFP4_MID rows (default 32) run the register-direct kernel, larger ones the LDS-staged one; per-token arithmetic is the same
+// for every tile size and both kernels.
+int q4n_big_tm(int T, int slots, int E_local);
+// NVFP4: smallest prefill pass (tokens) that runs the big kernels under path 3 (QWEN4_NVFP4_BIG_MIN, default 1: every prefill pass;
+// big kernels have one arithmetic per token whatever the pass size, so a prompt's numerics do not depend on how it was packed)
+int q4n_big_min_prefill();
+// path: 0 auto (small kernels up to Q4_MOE_BIG_MIN tokens, big above), 1 small, 2 big, 3 prefill pass (NVFP4: big from
+// q4n_big_min_prefill() tokens; FP8: as 0)
 void q4_moe_forward(const Q4MoeWeights &w, const uint16_t *x, int T, void *workspace, uint16_t *out, int path, hipStream_t st,
                     const Q4ArMirror *mirror = nullptr, const uint8_t *x8 = nullptr, const float *xs = nullptr, Q4MoeRaw *raw = nullptr);  // x8 / xs: x already quantised (q4_hc_read)
 
