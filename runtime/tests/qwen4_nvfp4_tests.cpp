@@ -531,6 +531,22 @@ static void test_invariance_all(const DevN &dn, const DevF &ds, int E, int Il, s
                 ++n;
             }
     }
+    {  // fused router (T <= 16) vs router GEMM: same logits (QWEN4_ROUTER_INV default)
+        if (!(std::getenv("QWEN4_ROUTER_INV") && std::getenv("QWEN4_ROUTER_INV")[0] == '0')) {
+            const int T = 13, slots = 9, P = T * slots;
+            DeviceBuffer<float> l1{size_t(T) * m}, l2{size_t(T) * m}, wg{size_t(P)};
+            DeviceBuffer<int> id{size_t(P)};
+            DeviceBuffer<char> pw{q4_moe_plan_bytes(T, slots, E + 1, 16)};
+            Q4MoePlan pl;
+            q4_moe_plan_layout(pl, pw.data(), T, slots, E + 1, 16);
+            q4_router_fused(dx.data(), 2048, drw.data(), m, l1.data(), E, slots, 0, 0, id.data(), wg.data(), pl, nullptr);
+            q4_router_logits(dx.data(), 2048, T, drw.data(), m, l2.data(), nullptr);
+            HIP_CHECK(hipDeviceSynchronize());
+            auto a = l1.download(), b = l2.download();
+            CHECK(std::memcmp(a.data(), b.data(), a.size() * 4) == 0, "fused router logits differ from the router GEMM");
+            ++n;
+        }
+    }
     for (int path : {0, 1, 2, 3}) {  // library entry point (exact unless QWEN4_NVFP4_PRE is set: then the big kernels are prescaled)
         if (path >= 2 && std::getenv("QWEN4_NVFP4_PRE") && std::getenv("QWEN4_NVFP4_PRE")[0] == '1') continue;
         for (int T : {8, 40, 300}) {

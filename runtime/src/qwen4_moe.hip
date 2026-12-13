@@ -272,29 +272,49 @@ __device__ unsigned g_router_ctr = 0;
 __global__ __launch_bounds__(512) void q4_router_fused_kernel(const uint16_t *__restrict__ w, const uint16_t *__restrict__ x, int ldx, int T, int m,
                                                               float *__restrict__ logits, int E_router, int slots, int ep_base, int ep_n, int E, int tm,
                                                               int maxtiles, int *__restrict__ idx, float *__restrict__ wgt, int *counts, int *offs,
-                                                              int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles) {
+                                                              int *__restrict__ perm, int *tile_e, int *tile_s, int *tile_n, int *ntiles, bool inv) {
     __shared__ float red[16][32][8];
     __shared__ int is_last;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
     const int f0 = int(blockIdx.x) * 16;
-    const uint16_t *wr = w + size_t(f0 + c) * H + 8 * h + wave * 128;
-    const uint16_t *xr = x + size_t(min(c, T - 1)) * ldx + 8 * h + wave * 128;
-    u4v a[8];
+    if (inv) {  // q4_router_gemm_kernel arithmetic (4 waves x 512-column WMMA chains, 2-level tree): logits do not depend on T
+        if (wave < 4) {
+            const uint16_t *wr = w + size_t(f0 + c) * H + 8 * h + wave * 512;
+            const uint16_t *xr = x + size_t(min(c, T - 1)) * ldx + 8 * h + wave * 512;
+            v8f acc = zero8();
+#pragma unroll 8
+            for (int k = 0; k < 512; k += 16) {
+                const u4v b = *reinterpret_cast<const u4v *>(xr + k);
+                const u4v a = *reinterpret_cast<const u4v *>(wr + k);
+                acc = wmma_bf(a, b, acc);
+            }
 #pragma unroll
-    for (int i = 0; i < 8; ++i) a[i] = *reinterpret_cast<const u4v *>(wr + 16 * i);
-    v8f acc = zero8();
+            for (int i = 0; i < 8; ++i) red[wave][lane][i] = acc[i];
+        }
+    } else {
+        const uint16_t *wr = w + size_t(f0 + c) * H + 8 * h + wave * 128;
+        const uint16_t *xr = x + size_t(min(c, T - 1)) * ldx + 8 * h + wave * 128;
+        u4v a[8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) acc = wmma_bf(a[i], *reinterpret_cast<const u4v *>(xr + 16 * i), acc);
+        for (int i = 0; i < 8; ++i) a[i] = *reinterpret_cast<const u4v *>(wr + 16 * i);
+        v8f acc = zero8();
 #pragma unroll
-    for (int i = 0; i < 8; ++i) red[wave][lane][i] = acc[i];
+        for (int i = 0; i < 8; ++i) acc = wmma_bf(a[i], *reinterpret_cast<const u4v *>(xr + 16 * i), acc);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) red[wave][lane][i] = acc[i];
+    }
     __syncthreads();
     if (wave == 0 && c < T) {
         float s[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             float v = 0.f;
+            if (inv) {
+                v = (red[0][lane][i] + red[1][lane][i]) + (red[2][lane][i] + red[3][lane][i]);
+            } else {
 #pragma unroll
-            for (int q = 0; q < 16; ++q) v += red[q][lane][i];
+                for (int q = 0; q < 16; ++q) v += red[q][lane][i];
+            }
             s[i] = bf2f(f2bf(v));
         }
         float4 *o = reinterpret_cast<float4 *>(logits + size_t(c) * m + f0 + 8 * h);
@@ -767,8 +787,11 @@ void q4_moe_plan(const int *idx, Q4MoePlan &p, hipStream_t st) {
 void q4_router_fused(const uint16_t *x, int ldx, const uint16_t *w, int m, float *logits, int E_router, int slots, int ep_base, int ep_n, int *idx,
                      float *wgt, Q4MoePlan &p, hipStream_t st) {
     if (p.T > 16 || p.P > PSMALL || m % 16) throw std::runtime_error("q4_router_fused: T <= 16");
+    // QWEN4_ROUTER_INV (default on; 0 = the old 16-wave K split): the fused router uses the arithmetic of q4_router_gemm_kernel, so a
+    // token's router logits (and its experts) do not change when the pass grows past 16 rows (e.g. batched MTP verify passes)
+    static const bool inv = !(std::getenv("QWEN4_ROUTER_INV") && std::getenv("QWEN4_ROUTER_INV")[0] == '0');
     q4_router_fused_kernel<<<unsigned(m / 16), 512, 0, st>>>(w, x, ldx, p.T, m, logits, E_router, slots, ep_base, ep_n, p.E, p.tm, p.maxtiles, idx, wgt,
-                                                             p.counts, p.offs, p.perm, p.tile_e, p.tile_s, p.tile_n, p.ntiles);
+                                                             p.counts, p.offs, p.perm, p.tile_e, p.tile_s, p.tile_n, p.ntiles, inv);
     HIP_CHECK(hipGetLastError());
 }
 void q4_route_plan(const float *logits, int m, int E_router, int slots, int ep_base, int ep_n, int *idx, float *wgt, Q4MoePlan &p, hipStream_t st) {
