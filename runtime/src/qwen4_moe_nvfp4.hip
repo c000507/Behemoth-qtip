@@ -242,6 +242,134 @@ __global__ __launch_bounds__(256) void q4n_gu_small_kernel(const uint8_t *__rest
     }
 }
 
+// gate|up with 16 K-split waves (one K block each, 512 threads) for decode tiles of 16 / 32 rows: more loads in flight per tile at
+// B 1-16. Bit-identical to q4n_gu_small_kernel: the reduction rebuilds the 8-wave partials (wave w of the 8-wave kernel holds
+// fmaf(t[w + 8], s, fmaf(t[w], s, 0))) from the 16 per-K-block partials, then the same fixed tree.
+template <int MT>
+__global__ __launch_bounds__(512) void q4n_gu_small16_kernel(const uint8_t *__restrict__ w, const uint8_t *__restrict__ wc,
+                                                             const float *__restrict__ wg, int Il, int Er,
+                                                             const uint8_t *__restrict__ w2, const float *__restrict__ ws2,
+                                                             const uint8_t *__restrict__ x, const float *__restrict__ xs,
+                                                             const int *__restrict__ perm, int tokdiv, const int *__restrict__ tile_e,
+                                                             const int *__restrict__ tile_s, const int *__restrict__ tile_n,
+                                                             const int *__restrict__ ntiles, uint16_t *__restrict__ hout) {
+    __shared__ __align__(16) float red[NKB][2][32][8];
+    __shared__ __align__(16) float res[2][32][8];
+    __shared__ float xsc[MT][16][NKB], wsc[2][NKB];
+    const int ti = int(blockIdx.y);
+    if (ti >= ntiles[0]) return;
+    const int e = tile_e[ti], s0 = tile_s[ti], nr = tile_n[ti];
+    const int kb = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 15, hh = lane >> 4;
+    const int f0 = int(blockIdx.x) * 16;
+    const bool fp4 = e < Er;
+    const uint8_t *xr[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) xr[t] = x + size_t(perm[s0 + min(16 * t + c, nr - 1)] / tokdiv) * H;
+    v8f tg[MT], tu[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) tg[t] = tu[t] = zero8();
+    if (fp4) {
+        const uint8_t *eb = w + size_t(e) * size_t(2 * Il) * (H / 2);
+        const uint8_t *wgp = eb + size_t(f0 + c) * (H / 2) + 32 * hh + size_t(kb) * 64;
+        const uint8_t *wup = wgp + size_t(Il) * (H / 2);
+        const uint8_t *cb = wc + size_t(e) * size_t(2 * Il / 16) * (NKB * 128);
+        const uint8_t *cg = cb + size_t(f0 / 16) * (NKB * 128) + 64 * hh + size_t(kb) * 128;
+        const uint8_t *cu = cb + size_t((Il + f0) / 16) * (NKB * 128) + 64 * hh + size_t(kb) * 128;
+        u4v wgr[2], wur[2], sgr[4], sur[4];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            wgr[j] = *reinterpret_cast<const u4v *>(wgp + 16 * j);
+            wur[j] = *reinterpret_cast<const u4v *>(wup + 16 * j);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sgr[j] = *reinterpret_cast<const u4v *>(cg + 16 * j);
+            sur[j] = *reinterpret_cast<const u4v *>(cu + 16 * j);
+        }
+        if (threadIdx.x < 2 * NKB) wsc[threadIdx.x / NKB][threadIdx.x % NKB] = wg[2 * e + threadIdx.x / NKB];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            uint32_t g0, g1, u0, u1;
+            fp4x8_to_fp8(wgr[q >> 2][q & 3], g0, g1);
+            fp4x8_to_fp8(wur[q >> 2][q & 3], u0, u1);
+            float sfg[8], sfu[8];
+            e4m3x8_to_f32(sgr[q >> 1][2 * (q & 1)], sgr[q >> 1][2 * (q & 1) + 1], sfg);
+            e4m3x8_to_f32(sur[q >> 1][2 * (q & 1)], sur[q >> 1][2 * (q & 1) + 1], sfu);
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                const uint2 b = *reinterpret_cast<const uint2 *>(xr[t] + size_t(kb) * 128 + 16 * q + 8 * hh);
+                const v8f dg = wmma8(g0, g1, b.x, b.y, zero8());
+                const v8f du = wmma8(u0, u1, b.x, b.y, zero8());
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    tg[t][k] = fmaf(dg[k], sfg[k], tg[t][k]);
+                    tu[t][k] = fmaf(du[k], sfu[k], tu[t][k]);
+                }
+            }
+        }
+    } else {  // FP8 shared expert: q4_gu_small_kernel<MT, 8> K-block arithmetic
+        const uint8_t *wgp = w2 + size_t(f0 + c) * H + 64 * hh + size_t(kb) * 128;
+        const uint8_t *wup = wgp + size_t(Il) * H;
+        u4v wgr[4], wur[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            wgr[j] = *reinterpret_cast<const u4v *>(wgp + 16 * j);
+            wur[j] = *reinterpret_cast<const u4v *>(wup + 16 * j);
+        }
+        if (threadIdx.x < 2 * NKB) {
+            const int m = threadIdx.x / NKB, k2 = threadIdx.x % NKB;
+            wsc[m][k2] = ws2[size_t(((m ? Il : 0) + f0) / 128) * NKB + k2];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                const u4v b = *reinterpret_cast<const u4v *>(xr[t] + 64 * hh + size_t(kb) * 128 + 16 * j);
+                tg[t] = wmma8(wgr[j].x, wgr[j].y, b.x, b.y, tg[t]);
+                tg[t] = wmma8(wgr[j].z, wgr[j].w, b.z, b.w, tg[t]);
+                tu[t] = wmma8(wur[j].x, wur[j].y, b.x, b.y, tu[t]);
+                tu[t] = wmma8(wur[j].z, wur[j].w, b.z, b.w, tu[t]);
+            }
+    }
+    if (threadIdx.x < 16 * MT * NKB / 1 && threadIdx.x < 512) {
+        for (int idx = threadIdx.x; idx < MT * 16 * NKB; idx += 512) {
+            const int t = idx / (16 * NKB), jj = (idx / NKB) % 16, k2 = idx % NKB;
+            xsc[t][jj][k2] = xs[size_t(perm[s0 + min(16 * t + jj, nr - 1)] / tokdiv) * NKB + k2];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        if (16 * t >= nr) break;
+        __syncthreads();
+        {
+            float4 *rg = reinterpret_cast<float4 *>(&red[kb][0][lane][0]), *ru = reinterpret_cast<float4 *>(&red[kb][1][lane][0]);
+            rg[0] = make_float4(tg[t][0], tg[t][1], tg[t][2], tg[t][3]);
+            rg[1] = make_float4(tg[t][4], tg[t][5], tg[t][6], tg[t][7]);
+            ru[0] = make_float4(tu[t][0], tu[t][1], tu[t][2], tu[t][3]);
+            ru[1] = make_float4(tu[t][4], tu[t][5], tu[t][6], tu[t][7]);
+        }
+        __syncthreads();
+        {
+            const int m = threadIdx.x >> 8, l = (threadIdx.x >> 3) & 31, i = threadIdx.x & 7, cc = l & 15;
+            float a[8];
+#pragma unroll
+            for (int w8 = 0; w8 < 8; ++w8) {
+                const float s1 = wsc[m][w8] * xsc[t][cc][w8], s2 = wsc[m][w8 + 8] * xsc[t][cc][w8 + 8];
+                a[w8] = fmaf(red[w8 + 8][m][l][i], s2, fmaf(red[w8][m][l][i], s1, 0.f));
+            }
+            res[m][l][i] = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+        }
+        __syncthreads();
+        if (threadIdx.x < 256) {
+            const int l = threadIdx.x >> 3, i = threadIdx.x & 7, cc = l & 15, h2 = l >> 4, j = 16 * t + cc;
+            if (j < nr) {
+                const float g = bf2f(f2bf(res[0][l][i])), u = bf2f(f2bf(res[1][l][i]));
+                hout[size_t(s0 + j) * Il + f0 + 8 * h2 + i] = f2bf(silu_f(g) * u);
+            }
+        }
+    }
+}
+
 // down: grid (2048 / 128, tiles), block 8 waves = 128 output features, each wave 16 features x the full K (Il); FQ as in
 // q4_dn_small_kernel (the block quantises its tile of bf16 h rows into LDS).
 template <int MT, bool FQ>
@@ -844,6 +972,11 @@ void check_experts(const Q4Experts &r, const Q4Experts &sh) {
     if (r.Il % 128 || r.Il > 512 || sh.Il != r.Il) throw std::runtime_error("q4n experts: Il must be a multiple of 128 and <= 512");
     if (!r.wgu || !r.wd || !r.cgu || !r.cd || !r.sgu || !r.sd) throw std::runtime_error("q4n experts: missing NVFP4 buffers");
 }
+int gu16_max_t() {  // decode gate|up: 16-wave kernel for passes of up to this many tokens with 16-row tiles (QWEN4_NVFP4_GU16, default 8;
+                    // qwen4_nvfp4_bench Il 512: layer -2.5 % at T 1, -1.3 % at T 4, +0.5 % at T 16)
+    static const int v = std::getenv("QWEN4_NVFP4_GU16") ? std::atoi(std::getenv("QWEN4_NVFP4_GU16")) : 8;
+    return v;
+}
 int mid_max_tm() {  // largest tile (rows) that runs the register-direct prefill kernel (QWEN4_NVFP4_MID, default 32)
     static const int v = std::getenv("QWEN4_NVFP4_MID") ? std::atoi(std::getenv("QWEN4_NVFP4_MID")) : 32;
     return v;
@@ -869,10 +1002,17 @@ int q4n_big_min_prefill() {
 }
 
 void q4n_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots, int mt,
-                      uint16_t *h, hipStream_t st) {
+                      uint16_t *h, hipStream_t st, int nw) {
     check_experts(r, sh);
     if (p.tm != 16 * mt) throw std::runtime_error("q4n_gateup_small: plan tm must be 16 * mt");
     const dim3 grid(unsigned(r.Il / 16), unsigned(p.maxtiles));
+    if (nw == 16 || (nw == 0 && mt == 1 && p.T <= gu16_max_t())) {  // 16 K-split waves (bit-identical to the 8-wave kernel)
+        if (mt == 1) q4n_gu_small16_kernel<1><<<grid, 512, 0, st>>>(r.wgu, r.cgu, r.sgu, r.Il, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h);
+        else if (mt == 2) q4n_gu_small16_kernel<2><<<grid, 512, 0, st>>>(r.wgu, r.cgu, r.sgu, r.Il, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h);
+        else q4n_gu_small16_kernel<4><<<grid, 512, 0, st>>>(r.wgu, r.cgu, r.sgu, r.Il, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h);
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
 #define L(M) q4n_gu_small_kernel<M><<<grid, 256, 0, st>>>(r.wgu, r.cgu, r.sgu, r.Il, r.E, sh.wgu, sh.sgu, x8, xs, p.perm, slots, p.tile_e, p.tile_s, p.tile_n, p.ntiles, h)
     if (mt == 1) L(1);
     else if (mt == 2) L(2);

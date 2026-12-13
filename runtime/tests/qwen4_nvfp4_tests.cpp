@@ -357,6 +357,16 @@ static void test_moe(int T, int E, int Il, int mode, const HostN &hn, const DevN
         auto o2 = out2.download();
         CHECK(std::memcmp(o1.data(), o2.data(), o1.size() * 2) == 0, "nvfp4 moe T %d mode %d: q4_moe_forward != manual pipeline", T, mode);
     }
+    if (!big) {  // 8- and 16-wave decode gate|up: same bits for every row
+        DeviceBuffer<uint16_t> h8w{size_t(P) * Il}, h16w{size_t(P) * Il};
+        q4n_gateup_small(qr, qs, x8.data(), xs.data(), pl, slots, mt, h8w.data(), nullptr, 8);
+        q4n_gateup_small(qr, qs, x8.data(), xs.data(), pl, slots, mt, h16w.data(), nullptr, 16);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto a = h8w.download(), b = h16w.download();
+        long nd = 0;
+        for (int pos = 0; pos < offs[size_t(E) + 1]; ++pos) nd += std::memcmp(&a[size_t(pos) * Il], &b[size_t(pos) * Il], size_t(Il) * 2) != 0;
+        CHECK(nd == 0, "nvfp4 moe T %d: %ld rows of the 16-wave gate|up differ from the 8-wave kernel", T, nd);
+    }
     // shared-expert rows: bit-identical to the FP8 kernels
     long sh_bad = 0;
     for (int pos = offs[size_t(E)]; pos < offs[size_t(E) + 1]; ++pos) {

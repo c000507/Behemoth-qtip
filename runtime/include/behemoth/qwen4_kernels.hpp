@@ -128,8 +128,9 @@ void q4_down_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, con
 // operands), fp32 * e4m3 window scale, fp32 * (activation block scale * global scale) per 128-column block. Shared-expert rows
 // are bit-identical to the FP8 kernels. Big kernels, QWEN4_NVFP4_PRE=1 (or pre): the window scale is folded into the weight
 // bytes at staging (e4m3(code * scale / 8), the "v2" rule of q_w4a8_big: not exact, rms 2.1% of |w|) and the FP8 main loop runs.
+// nw: 0 = QWEN4_NVFP4_GU16 policy, 8 / 16 = K-split waves (same bits)
 void q4n_gateup_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots, int mt,
-                      uint16_t *h, hipStream_t st);
+                      uint16_t *h, hipStream_t st, int nw = 0);
 void q4n_gateup_big(const Q4Experts &r, const Q4Experts &sh, const uint8_t *x8, const float *xs, const Q4MoePlan &p, int slots,
                     uint16_t *h, hipStream_t st, int pre = -1);  // pre: -1 env QWEN4_NVFP4_PRE, 0 exact, 1 prescaled
 void q4n_down_small(const Q4Experts &r, const Q4Experts &sh, const uint8_t *h8, const float *hs, const Q4MoePlan &p, int mt, uint16_t *y,
