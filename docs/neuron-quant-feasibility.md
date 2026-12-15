@@ -60,7 +60,9 @@ The ISA has far more than the fp32 DVE arithmetic we have used so far:
   FP8 natively, NVFP4 decode = nibble->fp8 LUT only (16 entries), and
   QTIP decode = bit-unpack->bf16x2 LUT only.
 - **PE WEIGHT_MASK (4) / WEIGHT_SHIFT (5) opcodes** exist — possibly the
-  on-PE unpack primitives for packed weights (fields TBD).
+  on-PE unpack primitives for packed weights (fields TBD). **RESOLVED
+  2026-12-16: NOT implemented on trn1** — hang at execute, absent from the
+  decode CAM. See docs/weight-mask-shift-probe.md.
 
 ## Decode designs
 

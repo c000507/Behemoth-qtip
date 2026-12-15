@@ -489,23 +489,30 @@ def emit_elementwise(outdir: Path, n: int = 4096, name: str = "elementwise",
 
 def emit_rms_g(outdir: Path, M: int, K: int, eps: float = 1e-6,
                name: str = "rmsg") -> Path:
-    """Emit TWO outputs from one rms graph: y0 = rms(x) (unit norm),
-    y1 = x*g*rsqrt(mean(x^2)+eps) (weighted). Reuses rms_synth streams
-    (rms and g-mul run on the same staged x); container owns 2 real
-    outputs via core num_outputs=2 + heads->core (ref pattern)."""
+    """Emit TWO outputs from one rms graph: y0 = rms(x), y1 = x*g*rms(x).
+
+    OWN SYNTHESIS (tools/rmsg_synth.py): byte-exact vs the 8 frozen rmsg
+    oracles. DVE reduce(66)+mul(65), Pool 4 descs (x/g/y0/y1) + op67 g-mul,
+    PE GEMV (LW+MM), ACT rsqrt + 2*P y-passes. SP0 = 128B prologue.
+    Container = 2-output wrapper (heads per output, node_row_ptr
+    [0..nnodes, nnodes+nouts]); def.json mirrors the rmsg128 oracle (var
+    order DGETable0/SB/input0/input1/output0/output1, DGETable0 [1,2,3,4]
+    vid 5, all dbg lists populated, NO identity/file var).
+    """
+    import rmsg_synth
     import rms_synth
-    if (M, K) not in rms_synth.VALIDATED:
-        raise ValueError("rms synth validated only for "
-                         f"{rms_synth.VALIDATED}; got ({M},{K})")
+    if (M, K) not in rmsg_synth.VALIDATED:
+        raise ValueError("rmsg synth validated only for "
+                         f"{sorted(rmsg_synth.VALIDATED)}; got ({M},{K})")
     out = Path(outdir)
     sg = out / "sg00"
     shutil.rmtree(out, ignore_errors=True)
     sg.mkdir(parents=True)
-    streams = rms_synth.synth_streams(M, K, eps)
+    streams = rmsg_synth.synth_streams(M, K, eps)
     (sg / "DVE0.bin").write_bytes(streams["DVE0.bin"])
     (sg / "Activation0.bin").write_bytes(streams["Activation0.bin"])
     (sg / "Pool0.bin").write_bytes(streams["Pool0.bin"])
-    (sg / "PE0.bin").write_bytes(rms_synth.PROLOGUE)
+    (sg / "PE0.bin").write_bytes(streams["PE0.bin"])
     (sg / "SP0.bin").write_bytes(rms_synth.PROLOGUE)
     for f in ("act_info.json", "exp_and_others.json", "exp_and_others_bkt.bin",
               "exp_and_others_ctrl.bin"):
@@ -528,14 +535,24 @@ def emit_rms_g(outdir: Path, M: int, K: int, eps: float = 1e-6,
         {"act_info": "act_info.json", "act_semaphore": 12,
          "activation_function_sets": ["exp_and_others"], "dma": [],
          "engine_id": 0, "instr": "Activation0.bin", "name": "Activation0.json"}))
-    dbg = {"pe": ["debug_info_asm_PE.dbg"], "dve": ["debug_info_asm_DVE.dbg"],
-           "pool": ["debug_info_asm_Pool.dbg"], "act": ["debug_info_asm_Activation.dbg"],
-           "dma": ["debug_info_backend_DMA.dbg"]}
+    dbg = {
+        "act_asm": ["debug_info_asm_Activation.dbg"],
+        "act": ["debug_info_backend_Activation.dbg"],
+        "dve_asm": ["debug_info_asm_DVE.dbg"],
+        "dve": ["debug_info_backend_DVE.dbg"],
+        "pe_asm": ["debug_info_asm_PE.dbg"],
+        "pe": ["debug_info_backend_PE.dbg"],
+        "pool_asm": ["debug_info_asm_Pool.dbg"],
+        "pool": ["debug_info_backend_Pool.dbg"],
+        "sp_asm": ["debug_info_asm_SP.dbg"],
+        "sp": ["debug_info_backend_SP.dbg"],
+        "dma": ["debug_info_backend_DMA.dbg"],
+    }
     nb = M * K * 4
     d = {
         "#rank_world_size": 0,
-        "act": "Activation0.json", "act_asm_dbg": dbg["act"], "act_dbg": [],
-        "act_instr": "Activation0.bin",
+        "act": "Activation0.json", "act_asm_dbg": dbg["act_asm"],
+        "act_dbg": dbg["act"], "act_instr": "Activation0.bin",
         "cc_streams": {"num_streams": 0}, "debug_info": {},
         "dma_dbg": dbg["dma"],
         "dma_queue": {"qPoolDynamic": {
@@ -543,18 +560,19 @@ def emit_rms_g(outdir: Path, M: int, K: int, eps: float = 1e-6,
                              "SB_scratch_partition_size": 16384},
             "fabric_path": "main", "num_queues": 16, "owner": "pool",
             "semaphore_set": list(range(8, 24)), "type": "dynamic"}},
-        "dve": "DVE0.json", "dve_asm_dbg": dbg["dve"], "dve_dbg": [],
-        "dve_instr": "DVE0.bin",
+        "dve": "DVE0.json", "dve_asm_dbg": dbg["dve_asm"],
+        "dve_dbg": dbg["dve"], "dve_instr": "DVE0.bin",
         "fp8_conversion_config": {"emax_fp8_e4m3": 7, "emax_fp8_e5m2": 14,
                                   "fp8_range_extension": True, "fp8_sis": False,
                                   "fp8_sns": False, "ocp_sat": True},
         "name": "definition", "neff_features": [],
-        "pe": "PE0.json", "pe_asm_dbg": dbg["pe"], "pe_dbg": [],
+        "pe": "PE0.json", "pe_asm_dbg": dbg["pe_asm"], "pe_dbg": dbg["pe"],
         "pe_instr": "PE0.bin",
-        "pool": "Pool0.json", "pool_asm_dbg": dbg["pool"], "pool_dbg": [],
-        "pool_instr": "Pool0.bin",
+        "pool": "Pool0.json", "pool_asm_dbg": dbg["pool_asm"],
+        "pool_dbg": dbg["pool"], "pool_instr": "Pool0.bin",
         "runtime_event_count": 12, "runtime_semaphore_count": 3,
-        "sp": "SP0.json", "sp_asm_dbg": [], "sp_dbg": [], "sp_instr": "SP0.bin",
+        "sp": "SP0.json", "sp_asm_dbg": dbg["sp_asm"], "sp_dbg": dbg["sp"],
+        "sp_instr": "SP0.bin",
         "var": {"DGETable0": {"list": [1, 2, 3, 4], "type": "dge-table",
                                "var_id": 5},
                 "SB": {"type": "state-buffer", "var_id": 0},
@@ -600,6 +618,10 @@ def emit_rms_g(outdir: Path, M: int, K: int, eps: float = 1e-6,
 SOFTMAX_ORACLE_DIRS = {  # frozen sg00 dirs (ground truth + tables)
     (128, 128): str(Path(__file__).parent / "oracle_sg00" / "softmax128"),
     (96, 384): str(Path(__file__).parent / "oracle_sg00" / "softmax96x384"),
+    (128, 256): str(Path(__file__).parent / "oracle_sg00" / "softmax128x256"),
+    (64, 128): str(Path(__file__).parent / "oracle_sg00" / "softmax64x128"),
+    (256, 128): str(Path(__file__).parent / "oracle_sg00" / "softmax256x128"),
+    (256, 256): str(Path(__file__).parent / "oracle_sg00" / "softmax256x256"),
 }
 
 
@@ -614,6 +636,9 @@ def emit_softmax(outdir: Path, M: int, K: int, name: str = "softmax") -> Path:
     if (M, K) not in SOFTMAX_ORACLE_DIRS:
         raise ValueError(f"no softmax table for ({M},{K})")
     import sf_synth
+    if (M, K) not in sf_synth.VALIDATED:
+        raise ValueError(f"softmax ({M},{K}) not device-validated; "
+                         f"VALIDATED={sorted(sf_synth.VALIDATED)}")
     sf_path = Path(SOFTMAX_ORACLE_DIRS[(M, K)])
     out = Path(outdir)
     sg = out / "sg00"
@@ -713,22 +738,69 @@ def emit_softmax(outdir: Path, M: int, K: int, name: str = "softmax") -> Path:
 
 
 
+def _dequant_wrapper(out: Path, M: int, K: int, name: str) -> Path:
+    """Write neff.json/kelf/metrics/info + pack the dequant container."""
+    nj = {"nodes": [
+        {"op": "null", "name": "input0", "inputs": [], "output_names": ["input0"], "is_param": "0"},
+        {"op": "null", "name": "input1", "inputs": [], "output_names": ["input1"], "is_param": "0"},
+        {"op": "tvm_op", "name": "sg_coreV10",
+         "attrs": {"func_name": "__kelf", "flatten_data": "0", "num_inputs": "2",
+                   "kelf": "kelf-0.json", "num_outputs": "1"},
+         "inputs": [[0, 0, 0], [1, 0, 0]], "output_names": ["output0"]}],
+        "arg_nodes": [0, 1], "heads": [[2, 0, 0]],
+        "attrs": {"shape": ["list_shape", [[M, K], [K], [M, K]]],
+                  "dltype": ["list_str", ["uint8", "float32", "float32"]],
+                  "storage_id": ["list_int", [0, 1, 2]]},
+        "node_row_ptr": [0, 1, 2, 3],
+        "metadata": {"signatures": {"default": {
+            "inputs": {"input0": {"id": 0, "dtype": "uint8", "shape": [M, K]},
+                       "input1": {"id": 1, "dtype": "float32", "shape": [K]}},
+            "outputs": {}}}}}
+    (out / "neff.json").write_text(_json.dumps(nj))
+    (out / "kelf-0.json").write_text(_json.dumps(
+        {"graphs": [{"definition": "sg00/def.json", "name": "sg00"}],
+         "version": "0.5", "target": "sunda", "revision": ""}))
+    (out / "metrics.json").write_text("[]")
+    (out / "info.json").write_text(_json.dumps({
+        "tool_version": "behemoth-reverse-0.1", "kelp_version": "Dynamic",
+        "name": f"{name}.neff", "num_tpb": 1, "num_tpb_requested": 1,
+        "num_tpb_per_node": [1] + [0] * 63}))
+    subprocess.run([sys.executable, str(Path(__file__).parent / "neff_emit.py"),
+                    str(out), str(out / f"{name}.neff"), "--name", f"{name}.neff"],
+                   check=True, capture_output=True)
+    return out / f"{name}.neff"
+
+
 def emit_dequant(outdir: Path, M: int, K: int, name: str = "dequant") -> Path:
     """Emit y = q.cast(f32) * s[None, :] for q uint8 [M,K], s f32 [K].
 
-    OWN SYNTHESIS (tools/deq_synth.py, M128 family): PE u8->f32 cast,
-    DVE s-broadcast, all K/M dependence = u16 fields. Streams byte-exact
-    vs compiler oracles at (128,128), (128,192), (128,256).
+    OWN SYNTHESIS (tools/deq_synth.py): PE u8->f32 cast, DVE s-broadcast.
+    M128 family (K 64..256 mult 64) + M64 K192 = formula streams, byte-exact
+    vs compiler oracles. M64 K128/K256 = frozen identity/spill-reload buckets
+    (compiler lowers M64 dequant into a distinct per-K structure).
     Input file order: in0 = q (uint8), in1 = s (f32 K), output = f32.
     """
     import deq_synth
-    if M != 128 or K < 64 or K > 256 or K % 64:
-        raise ValueError(f"dequant synth validated for M=128, K in 64..256 "
-                         f"mult 64; got ({M},{K})")
+    bucket = deq_synth.m64_bucket_dir(K) if M == 64 else None
+    if M == 128:
+        if K < 64 or K > 256 or K % 64:
+            raise ValueError(f"M128 family K must be 64..256 mult 64; got {K}")
+    elif M == 64:
+        if K not in (128, 192, 256):
+            raise ValueError(f"M64 dequant K in {{128,192,256}}; got {K}")
+    else:
+        raise ValueError(f"dequant synth families M in {{64,128}}; got M={M}")
     out = Path(outdir)
     shutil.rmtree(out, ignore_errors=True)
     sg = out / "sg00"
     sg.mkdir(parents=True)
+    if bucket is not None:
+        # M64 identity/spill-reload bucket: frozen oracle sg00 file set
+        # (streams + compiler def.json + act tables + identity npys).
+        src = deq_synth._ORACLE / bucket
+        for f in sorted(src.iterdir()):
+            shutil.copy(f, sg / f.name)
+        return _dequant_wrapper(out, M, K, name)
     streams = deq_synth.synth_streams(M, K)
     for fn, data in streams.items():
         (sg / fn).write_bytes(data)
@@ -790,35 +862,7 @@ def emit_dequant(outdir: Path, M: int, K: int, name: str = "dequant") -> Path:
         "version": "0.6",
     }
     (sg / "def.json").write_text(_json.dumps(d, indent=1))
-    nj = {"nodes": [
-        {"op": "null", "name": "input0", "inputs": [], "output_names": ["input0"], "is_param": "0"},
-        {"op": "null", "name": "input1", "inputs": [], "output_names": ["input1"], "is_param": "0"},
-        {"op": "tvm_op", "name": "sg_coreV10",
-         "attrs": {"func_name": "__kelf", "flatten_data": "0", "num_inputs": "2",
-                   "kelf": "kelf-0.json", "num_outputs": "1"},
-         "inputs": [[0, 0, 0], [1, 0, 0]], "output_names": ["output0"]}],
-        "arg_nodes": [0, 1], "heads": [[2, 0, 0]],
-        "attrs": {"shape": ["list_shape", [[M, K], [K], [M, K]]],
-                  "dltype": ["list_str", ["uint8", "float32", "float32"]],
-                  "storage_id": ["list_int", [0, 1, 2]]},
-        "node_row_ptr": [0, 1, 2, 3],
-        "metadata": {"signatures": {"default": {
-            "inputs": {"input0": {"id": 0, "dtype": "uint8", "shape": [M, K]},
-                       "input1": {"id": 1, "dtype": "float32", "shape": [K]}},
-            "outputs": {}}}}}
-    (out / "neff.json").write_text(_json.dumps(nj))
-    (out / "kelf-0.json").write_text(_json.dumps(
-        {"graphs": [{"definition": "sg00/def.json", "name": "sg00"}],
-         "version": "0.5", "target": "sunda", "revision": ""}))
-    (out / "metrics.json").write_text("[]")
-    (out / "info.json").write_text(_json.dumps({
-        "tool_version": "behemoth-reverse-0.1", "kelp_version": "Dynamic",
-        "name": f"{name}.neff", "num_tpb": 1, "num_tpb_requested": 1,
-        "num_tpb_per_node": [1] + [0] * 63}))
-    subprocess.run([sys.executable, str(Path(__file__).parent / "neff_emit.py"),
-                    str(out), str(out / f"{name}.neff"), "--name", f"{name}.neff"],
-                   check=True, capture_output=True)
-    return out / f"{name}.neff"
+    return _dequant_wrapper(out, M, K, name)
 
 
 RMS_ORACLE_DIRS = {  # (M, K) -> frozen oracle sg00 dir (tools/)

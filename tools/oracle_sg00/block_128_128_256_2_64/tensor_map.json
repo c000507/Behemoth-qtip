@@ -1,0 +1,158 @@
+{
+    "input0": {
+        "dtype": "float32",
+        "is_const": false,
+        "kind": "input",
+        "layer_name": "input0",
+        "sim_format": "NC",
+        "sim_shape": [
+            128,
+            128
+        ],
+        "tf_file": "value_input0.npy",
+        "tf_format": "NC",
+        "tf_shape": [
+            128,
+            128
+        ]
+    },
+    "input1": {
+        "dtype": "float32",
+        "is_const": false,
+        "kind": "input",
+        "layer_name": "input1",
+        "sim_format": "N",
+        "sim_shape": [
+            128
+        ],
+        "tf_file": "value_input1.npy",
+        "tf_format": "N",
+        "tf_shape": [
+            128
+        ]
+    },
+    "input2": {
+        "dtype": "float32",
+        "is_const": false,
+        "kind": "input",
+        "layer_name": "input2",
+        "sim_format": "NC",
+        "sim_shape": [
+            128,
+            384
+        ],
+        "tf_file": "value_input2.npy",
+        "tf_format": "NC",
+        "tf_shape": [
+            128,
+            384
+        ]
+    },
+    "input3": {
+        "dtype": "float32",
+        "is_const": false,
+        "kind": "input",
+        "layer_name": "input3",
+        "sim_format": "NC",
+        "sim_shape": [
+            128,
+            128
+        ],
+        "tf_file": "value_input3.npy",
+        "tf_format": "NC",
+        "tf_shape": [
+            128,
+            128
+        ]
+    },
+    "input4": {
+        "dtype": "float32",
+        "is_const": false,
+        "kind": "input",
+        "layer_name": "input4",
+        "sim_format": "NC",
+        "sim_shape": [
+            128,
+            256
+        ],
+        "tf_file": "value_input4.npy",
+        "tf_format": "NC",
+        "tf_shape": [
+            128,
+            256
+        ]
+    },
+    "input5": {
+        "dtype": "float32",
+        "is_const": false,
+        "kind": "input",
+        "layer_name": "input5",
+        "sim_format": "NC",
+        "sim_shape": [
+            256,
+            128
+        ],
+        "tf_file": "value_input5.npy",
+        "tf_format": "NC",
+        "tf_shape": [
+            256,
+            128
+        ]
+    },
+    "input6": {
+        "dtype": "float32",
+        "is_const": false,
+        "kind": "input",
+        "layer_name": "input6",
+        "sim_format": "N",
+        "sim_shape": [
+            128
+        ],
+        "tf_file": "value_input6.npy",
+        "tf_format": "N",
+        "tf_shape": [
+            128
+        ]
+    },
+    "output0": {
+        "dtype": "float32",
+        "is_const": false,
+        "kind": "output",
+        "layer_name": "output0",
+        "sim_format": "NC",
+        "sim_shape": [
+            128,
+            128
+        ],
+        "tf_file": "value_output0.npy",
+        "tf_format": "NC",
+        "tf_shape": [
+            128,
+            128
+        ]
+    },
+    "sg0000_identity_586_CRSM": {
+        "dtype": "float32",
+        "is_const": true,
+        "layer_name": "sg0000_identity_586_CRSM",
+        "sim_format": "CRSM",
+        "sim_shape": [
+            128,
+            128,
+            1,
+            1
+        ],
+        "split_axis": 0,
+        "split_indices_or_sections": [
+            64
+        ],
+        "tf_file": "value_sg0000_identity_586_CRSM.npy",
+        "tf_format": "CRSM",
+        "tf_shape": [
+            128,
+            128,
+            1,
+            1
+        ]
+    }
+}

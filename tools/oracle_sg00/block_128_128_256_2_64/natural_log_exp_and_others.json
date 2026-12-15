@@ -1,0 +1,1648 @@
+{
+    "bkt_bin": "natural_log_exp_and_others_bkt.bin",
+    "ctl_bin": "natural_log_exp_and_others_ctrl.bin",
+    "profile_meta_data": [
+        {
+            "func_name": "ln_400p",
+            "func_id": 10,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -64,
+            "pwl_control_base_pos": 0,
+            "pwl_control_base_neg": 0,
+            "small_pos_signal_exp_threshold": 63,
+            "pos_small_signal_pwl_control": 513,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 514,
+            "large_pos_signal_exp_threshold": 190,
+            "large_pos_signal_mantissa_threshold": 5719488,
+            "pos_large_signal_pwl_control": 515,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 516,
+            "fnan_result": 2143289344,
+            "fpinf_result": 2139095040,
+            "fninf_result": 2143289344,
+            "fzero_result": 4286578688,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 528482304,
+            "upper_bound": 1602224128
+        },
+        {
+            "func_name": "exp_400p",
+            "func_id": 7,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -19,
+            "pwl_control_base_pos": 154,
+            "pwl_control_base_neg": 128,
+            "small_pos_signal_exp_threshold": 108,
+            "pos_small_signal_pwl_control": 1294,
+            "small_neg_signal_exp_threshold": 108,
+            "neg_small_signal_pwl_control": 1295,
+            "large_pos_signal_exp_threshold": 133,
+            "large_pos_signal_mantissa_threshold": 3240472,
+            "pos_large_signal_pwl_control": 1296,
+            "large_neg_signal_exp_threshold": 133,
+            "large_neg_signal_mantissa_threshold": 4362891,
+            "neg_large_signal_pwl_control": 1297,
+            "fnan_result": 2143289344,
+            "fpinf_result": 2139095040,
+            "fninf_result": 0,
+            "fzero_result": 1065353216,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 4286578687,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "relu_1p",
+            "func_id": 2,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 181,
+            "pwl_control_base_neg": 180,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1298,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1299,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1300,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 1301,
+            "fnan_result": 2143289344,
+            "fpinf_result": 2139029504,
+            "fninf_result": 0,
+            "fzero_result": 0,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 4286578687,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "abs_1p",
+            "func_id": 33,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 183,
+            "pwl_control_base_neg": 182,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1302,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1303,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1304,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 1305,
+            "fnan_result": 2143289344,
+            "fpinf_result": 2139095040,
+            "fninf_result": 2139095040,
+            "fzero_result": 0,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 4286578687,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "leaky_relu_1p",
+            "func_id": 3,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 185,
+            "pwl_control_base_neg": 184,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1306,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1307,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1308,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 1309,
+            "fnan_result": 2143289344,
+            "fpinf_result": 2139095040,
+            "fninf_result": 4286578688,
+            "fzero_result": 0,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 4286578687,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "memset_zero_1p",
+            "func_id": 130,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 1,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 1,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 186,
+            "pwl_control_base_neg": 186,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1310,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1311,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1312,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 1313,
+            "fnan_result": 0,
+            "fpinf_result": 0,
+            "fninf_result": 0,
+            "fzero_result": 0,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 0,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "parametric_relu_1p",
+            "func_id": 4,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": 128,
+            "pwl_control_base_pos": 187,
+            "pwl_control_base_neg": 187,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1314,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1315,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1316,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 1317,
+            "fnan_result": 2143289344,
+            "fpinf_result": 2139095040,
+            "fninf_result": 4286578688,
+            "fzero_result": 0,
+            "fma_const_0": 1065353216,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 2,
+            "use_multipass": false,
+            "lower_bound": 0,
+            "upper_bound": 0
+        },
+        {
+            "func_name": "square_1p",
+            "func_id": 30,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 1,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 187,
+            "pwl_control_base_neg": 187,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1318,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1319,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1320,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 1321,
+            "fnan_result": 2143289344,
+            "fpinf_result": 2139095040,
+            "fninf_result": 2139095040,
+            "fzero_result": 0,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 0,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "sign_1p",
+            "func_id": 31,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 1,
+            "symmetry_opt_en": 1,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 188,
+            "pwl_control_base_neg": 188,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1322,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1323,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 1,
+            "pos_large_signal_pwl_control": 1324,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 1,
+            "neg_large_signal_pwl_control": 1325,
+            "fnan_result": 2143289344,
+            "fpinf_result": 1065353216,
+            "fninf_result": 3212836864,
+            "fzero_result": 0,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 0,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "copy_1p",
+            "func_id": 128,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 1,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 190,
+            "pwl_control_base_neg": 189,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1326,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1327,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1328,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 1329,
+            "fnan_result": 2143289344,
+            "fpinf_result": 2139095040,
+            "fninf_result": 4286578688,
+            "fzero_result": 0,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 4286578687,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "derivative_relu_1p",
+            "func_id": 12,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 192,
+            "pwl_control_base_neg": 191,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1330,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1331,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1332,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 1,
+            "neg_large_signal_pwl_control": 1333,
+            "fnan_result": 2143289344,
+            "fpinf_result": 1065353216,
+            "fninf_result": 0,
+            "fzero_result": 1065353216,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 4286578687,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "derivative_leaky_relu_1p",
+            "func_id": 13,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 194,
+            "pwl_control_base_neg": 193,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1334,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1335,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1336,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 1,
+            "neg_large_signal_pwl_control": 1337,
+            "fnan_result": 2143289344,
+            "fpinf_result": 1065353216,
+            "fninf_result": 1008981770,
+            "fzero_result": 1065353216,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 4286578687,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "derivative_identity_1p",
+            "func_id": 11,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 196,
+            "pwl_control_base_neg": 195,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1338,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1339,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1340,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 1341,
+            "fnan_result": 2143289344,
+            "fpinf_result": 1065353216,
+            "fninf_result": 1065353216,
+            "fzero_result": 1065353216,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 4286578687,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "is_finite_1p",
+            "func_id": 35,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 1,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 1,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 197,
+            "pwl_control_base_neg": 197,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1342,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1343,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1344,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 1345,
+            "fnan_result": 0,
+            "fpinf_result": 0,
+            "fninf_result": 0,
+            "fzero_result": 1065353216,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 0,
+            "upper_bound": 2139095039
+        },
+        {
+            "func_name": "identity_1p",
+            "func_id": 1,
+            "symmetry_point": 0,
+            "sym_invert_sign_point": 0,
+            "symmetry_opt_en": 0,
+            "symmetry_opt_use_neg_region": 0,
+            "imm_bias": 0,
+            "exp_offset": -127,
+            "pwl_control_base_pos": 199,
+            "pwl_control_base_neg": 198,
+            "small_pos_signal_exp_threshold": 0,
+            "pos_small_signal_pwl_control": 1346,
+            "small_neg_signal_exp_threshold": 0,
+            "neg_small_signal_pwl_control": 1347,
+            "large_pos_signal_exp_threshold": 0,
+            "large_pos_signal_mantissa_threshold": 0,
+            "pos_large_signal_pwl_control": 1348,
+            "large_neg_signal_exp_threshold": 0,
+            "large_neg_signal_mantissa_threshold": 0,
+            "neg_large_signal_pwl_control": 1349,
+            "fnan_result": 2143289344,
+            "fpinf_result": 2139095040,
+            "fninf_result": 4286578688,
+            "fzero_result": 0,
+            "fma_const_0": 0,
+            "fma_const_1": 0,
+            "fma_indirection_src_sel": 0,
+            "use_multipass": false,
+            "lower_bound": 4286578687,
+            "upper_bound": 2139095039
+        }
+    ],
+    "bkt_entry_cnt": 1350,
+    "ctl_entry_cnt": 200,
+    "func_to_bkt_start_idx": {
+        "ln": 0,
+        "exp": 517,
+        "relu": 1298,
+        "abs": 1302,
+        "leaky_relu": 1306,
+        "memset_zero": 1310,
+        "parametric_relu": 1314,
+        "square": 1318,
+        "sign": 1322,
+        "copy": 1326,
+        "derivative_relu": 1330,
+        "derivative_leaky_relu": 1334,
+        "derivative_identity": 1338,
+        "is_finite": 1342,
+        "identity": 1346
+    },
+    "func_to_ctl_start_idx": {
+        "ln": 0,
+        "exp": 128,
+        "relu": 180,
+        "abs": 182,
+        "leaky_relu": 184,
+        "memset_zero": 186,
+        "parametric_relu": 187,
+        "square": 187,
+        "sign": 188,
+        "copy": 189,
+        "derivative_relu": 191,
+        "derivative_leaky_relu": 193,
+        "derivative_identity": 195,
+        "is_finite": 197,
+        "identity": 198
+    },
+    "func_exp_to_bkt_start_idx": {
+        "ln": {
+            "-64": [
+                0
+            ],
+            "-63": [
+                4
+            ],
+            "-62": [
+                8
+            ],
+            "-61": [
+                12
+            ],
+            "-60": [
+                16
+            ],
+            "-59": [
+                20
+            ],
+            "-58": [
+                24
+            ],
+            "-57": [
+                28
+            ],
+            "-56": [
+                32
+            ],
+            "-55": [
+                36
+            ],
+            "-54": [
+                40
+            ],
+            "-53": [
+                44
+            ],
+            "-52": [
+                48
+            ],
+            "-51": [
+                52
+            ],
+            "-50": [
+                56
+            ],
+            "-49": [
+                60
+            ],
+            "-48": [
+                64
+            ],
+            "-47": [
+                68
+            ],
+            "-46": [
+                72
+            ],
+            "-45": [
+                76
+            ],
+            "-44": [
+                80
+            ],
+            "-43": [
+                84
+            ],
+            "-42": [
+                86
+            ],
+            "-41": [
+                88
+            ],
+            "-40": [
+                90
+            ],
+            "-39": [
+                92
+            ],
+            "-38": [
+                94
+            ],
+            "-37": [
+                96
+            ],
+            "-36": [
+                98
+            ],
+            "-35": [
+                100
+            ],
+            "-34": [
+                102
+            ],
+            "-33": [
+                104
+            ],
+            "-32": [
+                106
+            ],
+            "-31": [
+                108
+            ],
+            "-30": [
+                110
+            ],
+            "-29": [
+                112
+            ],
+            "-28": [
+                114
+            ],
+            "-27": [
+                116
+            ],
+            "-26": [
+                118
+            ],
+            "-25": [
+                120
+            ],
+            "-24": [
+                122
+            ],
+            "-23": [
+                124
+            ],
+            "-22": [
+                128
+            ],
+            "-21": [
+                132
+            ],
+            "-20": [
+                136
+            ],
+            "-19": [
+                140
+            ],
+            "-18": [
+                144
+            ],
+            "-17": [
+                148
+            ],
+            "-16": [
+                152
+            ],
+            "-15": [
+                156
+            ],
+            "-14": [
+                160
+            ],
+            "-13": [
+                164
+            ],
+            "-12": [
+                168
+            ],
+            "-11": [
+                172
+            ],
+            "-10": [
+                176
+            ],
+            "-9": [
+                180
+            ],
+            "-8": [
+                184
+            ],
+            "-7": [
+                188
+            ],
+            "-6": [
+                192
+            ],
+            "-5": [
+                196
+            ],
+            "-4": [
+                200
+            ],
+            "-3": [
+                204
+            ],
+            "-2": [
+                208
+            ],
+            "-1": [
+                212
+            ],
+            "0": [
+                244
+            ],
+            "1": [
+                308
+            ],
+            "2": [
+                316
+            ],
+            "3": [
+                320
+            ],
+            "4": [
+                324
+            ],
+            "5": [
+                328
+            ],
+            "6": [
+                332
+            ],
+            "7": [
+                336
+            ],
+            "8": [
+                340
+            ],
+            "9": [
+                344
+            ],
+            "10": [
+                348
+            ],
+            "11": [
+                352
+            ],
+            "12": [
+                356
+            ],
+            "13": [
+                360
+            ],
+            "14": [
+                364
+            ],
+            "15": [
+                368
+            ],
+            "16": [
+                372
+            ],
+            "17": [
+                376
+            ],
+            "18": [
+                380
+            ],
+            "19": [
+                384
+            ],
+            "20": [
+                388
+            ],
+            "21": [
+                392
+            ],
+            "22": [
+                396
+            ],
+            "23": [
+                400
+            ],
+            "24": [
+                404
+            ],
+            "25": [
+                406
+            ],
+            "26": [
+                408
+            ],
+            "27": [
+                410
+            ],
+            "28": [
+                412
+            ],
+            "29": [
+                414
+            ],
+            "30": [
+                416
+            ],
+            "31": [
+                418
+            ],
+            "32": [
+                420
+            ],
+            "33": [
+                422
+            ],
+            "34": [
+                424
+            ],
+            "35": [
+                426
+            ],
+            "36": [
+                428
+            ],
+            "37": [
+                430
+            ],
+            "38": [
+                432
+            ],
+            "39": [
+                434
+            ],
+            "40": [
+                436
+            ],
+            "41": [
+                438
+            ],
+            "42": [
+                440
+            ],
+            "43": [
+                442
+            ],
+            "44": [
+                444
+            ],
+            "45": [
+                446
+            ],
+            "46": [
+                448
+            ],
+            "47": [
+                450
+            ],
+            "48": [
+                452
+            ],
+            "49": [
+                454
+            ],
+            "50": [
+                458
+            ],
+            "51": [
+                462
+            ],
+            "52": [
+                466
+            ],
+            "53": [
+                470
+            ],
+            "54": [
+                474
+            ],
+            "55": [
+                478
+            ],
+            "56": [
+                482
+            ],
+            "57": [
+                486
+            ],
+            "58": [
+                490
+            ],
+            "59": [
+                494
+            ],
+            "60": [
+                498
+            ],
+            "61": [
+                502
+            ],
+            "62": [
+                506
+            ],
+            "63": [
+                510
+            ]
+        },
+        "exp": {
+            "-19": [
+                517,
+                923
+            ],
+            "-18": [
+                518,
+                924
+            ],
+            "-17": [
+                519,
+                925
+            ],
+            "-16": [
+                520,
+                926
+            ],
+            "-15": [
+                521,
+                927
+            ],
+            "-14": [
+                522,
+                928
+            ],
+            "-13": [
+                523,
+                929
+            ],
+            "-12": [
+                524,
+                930
+            ],
+            "-11": [
+                525,
+                931
+            ],
+            "-10": [
+                526,
+                932
+            ],
+            "-9": [
+                527,
+                933
+            ],
+            "-8": [
+                528,
+                934
+            ],
+            "-7": [
+                529,
+                935
+            ],
+            "-6": [
+                530,
+                936
+            ],
+            "-5": [
+                531,
+                937
+            ],
+            "-4": [
+                532,
+                938
+            ],
+            "-3": [
+                533,
+                939
+            ],
+            "-2": [
+                534,
+                940
+            ],
+            "-1": [
+                535,
+                941
+            ],
+            "0": [
+                537,
+                943
+            ],
+            "1": [
+                541,
+                947
+            ],
+            "2": [
+                549,
+                955
+            ],
+            "3": [
+                565,
+                971
+            ],
+            "4": [
+                597,
+                1003
+            ],
+            "5": [
+                661,
+                1067
+            ],
+            "6": [
+                789,
+                1195
+            ]
+        },
+        "relu": {
+            "-127": [
+                1298,
+                1298
+            ]
+        },
+        "abs": {
+            "-127": [
+                1302,
+                1302
+            ]
+        },
+        "leaky_relu": {
+            "-127": [
+                1306,
+                1306
+            ]
+        },
+        "memset_zero": {
+            "-127": [
+                1310
+            ]
+        },
+        "parametric_relu": {},
+        "square": {
+            "-127": [
+                1318
+            ]
+        },
+        "sign": {
+            "-127": [
+                1322
+            ]
+        },
+        "copy": {
+            "-127": [
+                1326,
+                1326
+            ]
+        },
+        "derivative_relu": {
+            "-127": [
+                1330,
+                1330
+            ]
+        },
+        "derivative_leaky_relu": {
+            "-127": [
+                1334,
+                1334
+            ]
+        },
+        "derivative_identity": {
+            "-127": [
+                1338,
+                1338
+            ]
+        },
+        "is_finite": {
+            "-127": [
+                1342
+            ]
+        },
+        "identity": {
+            "-127": [
+                1346,
+                1346
+            ]
+        }
+    },
+    "func_exp_to_ctl_start_idx": {
+        "ln": {
+            "-64": [
+                0
+            ],
+            "-63": [
+                1
+            ],
+            "-62": [
+                2
+            ],
+            "-61": [
+                3
+            ],
+            "-60": [
+                4
+            ],
+            "-59": [
+                5
+            ],
+            "-58": [
+                6
+            ],
+            "-57": [
+                7
+            ],
+            "-56": [
+                8
+            ],
+            "-55": [
+                9
+            ],
+            "-54": [
+                10
+            ],
+            "-53": [
+                11
+            ],
+            "-52": [
+                12
+            ],
+            "-51": [
+                13
+            ],
+            "-50": [
+                14
+            ],
+            "-49": [
+                15
+            ],
+            "-48": [
+                16
+            ],
+            "-47": [
+                17
+            ],
+            "-46": [
+                18
+            ],
+            "-45": [
+                19
+            ],
+            "-44": [
+                20
+            ],
+            "-43": [
+                21
+            ],
+            "-42": [
+                22
+            ],
+            "-41": [
+                23
+            ],
+            "-40": [
+                24
+            ],
+            "-39": [
+                25
+            ],
+            "-38": [
+                26
+            ],
+            "-37": [
+                27
+            ],
+            "-36": [
+                28
+            ],
+            "-35": [
+                29
+            ],
+            "-34": [
+                30
+            ],
+            "-33": [
+                31
+            ],
+            "-32": [
+                32
+            ],
+            "-31": [
+                33
+            ],
+            "-30": [
+                34
+            ],
+            "-29": [
+                35
+            ],
+            "-28": [
+                36
+            ],
+            "-27": [
+                37
+            ],
+            "-26": [
+                38
+            ],
+            "-25": [
+                39
+            ],
+            "-24": [
+                40
+            ],
+            "-23": [
+                41
+            ],
+            "-22": [
+                42
+            ],
+            "-21": [
+                43
+            ],
+            "-20": [
+                44
+            ],
+            "-19": [
+                45
+            ],
+            "-18": [
+                46
+            ],
+            "-17": [
+                47
+            ],
+            "-16": [
+                48
+            ],
+            "-15": [
+                49
+            ],
+            "-14": [
+                50
+            ],
+            "-13": [
+                51
+            ],
+            "-12": [
+                52
+            ],
+            "-11": [
+                53
+            ],
+            "-10": [
+                54
+            ],
+            "-9": [
+                55
+            ],
+            "-8": [
+                56
+            ],
+            "-7": [
+                57
+            ],
+            "-6": [
+                58
+            ],
+            "-5": [
+                59
+            ],
+            "-4": [
+                60
+            ],
+            "-3": [
+                61
+            ],
+            "-2": [
+                62
+            ],
+            "-1": [
+                63
+            ],
+            "0": [
+                64
+            ],
+            "1": [
+                65
+            ],
+            "2": [
+                66
+            ],
+            "3": [
+                67
+            ],
+            "4": [
+                68
+            ],
+            "5": [
+                69
+            ],
+            "6": [
+                70
+            ],
+            "7": [
+                71
+            ],
+            "8": [
+                72
+            ],
+            "9": [
+                73
+            ],
+            "10": [
+                74
+            ],
+            "11": [
+                75
+            ],
+            "12": [
+                76
+            ],
+            "13": [
+                77
+            ],
+            "14": [
+                78
+            ],
+            "15": [
+                79
+            ],
+            "16": [
+                80
+            ],
+            "17": [
+                81
+            ],
+            "18": [
+                82
+            ],
+            "19": [
+                83
+            ],
+            "20": [
+                84
+            ],
+            "21": [
+                85
+            ],
+            "22": [
+                86
+            ],
+            "23": [
+                87
+            ],
+            "24": [
+                88
+            ],
+            "25": [
+                89
+            ],
+            "26": [
+                90
+            ],
+            "27": [
+                91
+            ],
+            "28": [
+                92
+            ],
+            "29": [
+                93
+            ],
+            "30": [
+                94
+            ],
+            "31": [
+                95
+            ],
+            "32": [
+                96
+            ],
+            "33": [
+                97
+            ],
+            "34": [
+                98
+            ],
+            "35": [
+                99
+            ],
+            "36": [
+                100
+            ],
+            "37": [
+                101
+            ],
+            "38": [
+                102
+            ],
+            "39": [
+                103
+            ],
+            "40": [
+                104
+            ],
+            "41": [
+                105
+            ],
+            "42": [
+                106
+            ],
+            "43": [
+                107
+            ],
+            "44": [
+                108
+            ],
+            "45": [
+                109
+            ],
+            "46": [
+                110
+            ],
+            "47": [
+                111
+            ],
+            "48": [
+                112
+            ],
+            "49": [
+                113
+            ],
+            "50": [
+                114
+            ],
+            "51": [
+                115
+            ],
+            "52": [
+                116
+            ],
+            "53": [
+                117
+            ],
+            "54": [
+                118
+            ],
+            "55": [
+                119
+            ],
+            "56": [
+                120
+            ],
+            "57": [
+                121
+            ],
+            "58": [
+                122
+            ],
+            "59": [
+                123
+            ],
+            "60": [
+                124
+            ],
+            "61": [
+                125
+            ],
+            "62": [
+                126
+            ],
+            "63": [
+                127
+            ]
+        },
+        "exp": {
+            "-19": [
+                128,
+                154
+            ],
+            "-18": [
+                129,
+                155
+            ],
+            "-17": [
+                130,
+                156
+            ],
+            "-16": [
+                131,
+                157
+            ],
+            "-15": [
+                132,
+                158
+            ],
+            "-14": [
+                133,
+                159
+            ],
+            "-13": [
+                134,
+                160
+            ],
+            "-12": [
+                135,
+                161
+            ],
+            "-11": [
+                136,
+                162
+            ],
+            "-10": [
+                137,
+                163
+            ],
+            "-9": [
+                138,
+                164
+            ],
+            "-8": [
+                139,
+                165
+            ],
+            "-7": [
+                140,
+                166
+            ],
+            "-6": [
+                141,
+                167
+            ],
+            "-5": [
+                142,
+                168
+            ],
+            "-4": [
+                143,
+                169
+            ],
+            "-3": [
+                144,
+                170
+            ],
+            "-2": [
+                145,
+                171
+            ],
+            "-1": [
+                146,
+                172
+            ],
+            "0": [
+                147,
+                173
+            ],
+            "1": [
+                148,
+                174
+            ],
+            "2": [
+                149,
+                175
+            ],
+            "3": [
+                150,
+                176
+            ],
+            "4": [
+                151,
+                177
+            ],
+            "5": [
+                152,
+                178
+            ],
+            "6": [
+                153,
+                179
+            ]
+        },
+        "relu": {
+            "-127": [
+                180,
+                181
+            ]
+        },
+        "abs": {
+            "-127": [
+                182,
+                183
+            ]
+        },
+        "leaky_relu": {
+            "-127": [
+                184,
+                185
+            ]
+        },
+        "memset_zero": {
+            "-127": [
+                186
+            ]
+        },
+        "parametric_relu": {},
+        "square": {
+            "-127": [
+                187
+            ]
+        },
+        "sign": {
+            "-127": [
+                188
+            ]
+        },
+        "copy": {
+            "-127": [
+                189,
+                190
+            ]
+        },
+        "derivative_relu": {
+            "-127": [
+                191,
+                192
+            ]
+        },
+        "derivative_leaky_relu": {
+            "-127": [
+                193,
+                194
+            ]
+        },
+        "derivative_identity": {
+            "-127": [
+                195,
+                196
+            ]
+        },
+        "is_finite": {
+            "-127": [
+                197
+            ]
+        },
+        "identity": {
+            "-127": [
+                198,
+                199
+            ]
+        }
+    }
+}

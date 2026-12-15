@@ -1,0 +1,1 @@
+{"dma":[{"#comment":"I-317-0-block-1","desc":[{"from":"SB","from_dtype":"float32","from_off":26472,"from_sizes":[256,122],"from_steps":[1,262144],"num_tiling_dimensions":1,"op":"copy","to":"output0","to_dtype":"float32","to_off":32768,"to_sizes":[256,122],"to_steps":[1,256]}],"id":0,"queue":"qPoolIO0","semaphore":56}],"engine_id":0,"instr":"Pool0.bin","name":"Pool0.json"}

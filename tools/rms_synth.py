@@ -21,7 +21,8 @@ Pool0: [op212 d0 sem8][op128][op67+op10][op212 d1 sem9][op128][op164]:
   u16@152/164/188 = 2P, @168 = -4M, @218/250 = P, @272 = 0x4000+4M+8,
   @292/304/316 = 2P.
 
-Verified byte-exact vs rms128 (M=128) and rms256 (M=256) oracles.
+Verified byte-exact vs rms128/rms256/rms384/rms512 oracles (M=128..512,
+K=128, eps=1e-6); device green at all four (trn1, maxdiff <= 1e-6).
 Constants = rms128 oracle bytes (M=128, K=128, eps=1e-6 base).
 """
 import struct
