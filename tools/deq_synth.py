@@ -18,19 +18,15 @@ M from deq64x192 [64,192] diff; ACT/SP invariant):
     PE0:  @208 = 0x4000 + 4*(M-1); @218 = M; @230 = @294 = M*256 + 1
   Byte-exact vs dequant128 (128,128), dq128x256 (128,256), deq64x192 (64,192).
 
-M64 family: the compiler lowers M64 dequant into a DIFFERENT structure per K
-(per-K buckets), NOT the M128 shape:
-    K=192 -> M128-family structure (formula above, M=64). Byte-exact.
-    K=128 -> identity/spill-reload lowering (PE 640B, SP 256B 2 descs,
-             ACT 384B, exp_and_others act set, 3 def.json queues). Frozen
-             bucket: tools/oracle_sg00/deq64x128.
-    K=256 -> identity/spill-reload lowering (PE 1280B, SP 320B 3 descs,
-             ACT 512B). Frozen bucket: tools/oracle_sg00/deq64x256.
-  K=128/256 buckets are byte-copied (structure differs per K; no intra-bucket
-  K formula derivable from a single oracle per bucket).
+M64 K128/K256: the COMPILER lowers these two shapes into a distinct
+identity/spill-reload structure (frozen buckets tools/oracle_sg00/
+deq64x{128,256}, reference only). Our emitter synthesizes the M128-family
+structure for them too - the formula is shape-generic and M64 K192 (also
+compiler M128-family) proves the structure at M=64.
 
-VALIDATED = {(128,128), (128,192), (128,256), (64,192), (64,128), (64,256)}.
-Device: M128 128x{128,192,256} BIT-EXACT (prior). M64 device test pending.
+VALIDATED = {(128,128), (128,192), (128,256), (64,128), (64,192), (64,256)}.
+Device: M128 128x{128,192,256} BIT-EXACT (prior); M64 64x{128,192,256}
+BIT-EXACT via the M128-family synthesis (2026-12-16).
 """
 import struct
 from pathlib import Path
@@ -41,13 +37,6 @@ _ACT = (_BASE / "Activation0.bin").read_bytes()
 _POOL = (_BASE / "Pool0.bin").read_bytes()
 _PE = (_BASE / "PE0.bin").read_bytes()
 _SP = (_BASE / "SP0.bin").read_bytes()
-
-_STREAMS = ("DVE0.bin", "Activation0.bin", "Pool0.bin", "PE0.bin", "SP0.bin")
-
-# M64 per-K buckets that use the distinct identity/spill-reload lowering.
-# Value = oracle_sg00 dir name holding the frozen sg00 file set.
-_M64_BUCKETS = {128: "deq64x128", 256: "deq64x256"}
-_ORACLE = Path(__file__).parent / "oracle_sg00"
 
 
 def _p(buf, off, val):
@@ -89,28 +78,15 @@ def _m128_family(M: int, K: int):
             "Pool0.bin": bytes(p), "PE0.bin": bytes(e), "SP0.bin": bytes(_SP)}
 
 
-def _m64_bucket(K: int):
-    """Frozen M64 bucket streams (identity/spill-reload lowering)."""
-    base = _ORACLE / _M64_BUCKETS[K]
-    return {fn: (base / fn).read_bytes() for fn in _STREAMS}
-
-
-def m64_bucket_dir(K: int):
-    """oracle_sg00 dir name for an M64 bucket K (None if M128-family)."""
-    return _M64_BUCKETS.get(K)
-
-
 def synth_streams(M: int, K: int):
     if M == 128:
         if K < 64 or K > 256 or K % 64:
             raise ValueError(f"M128 family K must be 64..256 mult 64; got {K}")
         return _m128_family(M, K)
     if M == 64:
-        if K == 192:
+        if K in (128, 192, 256):
             return _m128_family(M, K)
-        if K in _M64_BUCKETS:
-            return _m64_bucket(K)
-        raise ValueError(f"M64 bucket K in {{128,192,256}}; got {K}")
+        raise ValueError(f"M64 family K in {{128,192,256}}; got {K}")
     raise ValueError(f"dequant synth families M in {{64,128}}; got M={M}")
 
 

@@ -636,11 +636,11 @@ inline NeffBuild build_rmsg(int M, int K, float eps, const TableSet& tables,
 inline NeffBuild build_dequant(int M, int K, const TableSet& tables,
                                const std::string& name = "dequant") {
     bool m128 = (M == 128 && K >= 64 && K <= 256 && K % 64 == 0);
-    bool m64_192 = (M == 64 && K == 192);
-    if (!m128 && !m64_192)
+    bool m64 = (M == 64 && (K == 128 || K == 192 || K == 256));
+    if (!m128 && !m64)
         throw std::invalid_argument(
-            "dequant synth: M128 family (K 64..256 mult 64) or M64 K192; "
-            "M64 K128/K256 buckets = Python path");
+            "dequant synth: M128 family (K 64..256 mult 64) or M64 K in "
+            "{128,192,256}");
     auto streams = ndeq::synth_streams(M, K);
     Members m;
     for (const auto& [fn, data] : streams) m.add_sg(fn, data);

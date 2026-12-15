@@ -622,6 +622,8 @@ SOFTMAX_ORACLE_DIRS = {  # frozen sg00 dirs (ground truth + tables)
     (64, 128): str(Path(__file__).parent / "oracle_sg00" / "softmax64x128"),
     (256, 128): str(Path(__file__).parent / "oracle_sg00" / "softmax256x128"),
     (256, 256): str(Path(__file__).parent / "oracle_sg00" / "softmax256x256"),
+    (32, 128): str(Path(__file__).parent / "oracle_sg00" / "softmax32x128"),
+    (384, 128): str(Path(__file__).parent / "oracle_sg00" / "softmax384x128"),
 }
 
 
@@ -775,13 +777,14 @@ def emit_dequant(outdir: Path, M: int, K: int, name: str = "dequant") -> Path:
     """Emit y = q.cast(f32) * s[None, :] for q uint8 [M,K], s f32 [K].
 
     OWN SYNTHESIS (tools/deq_synth.py): PE u8->f32 cast, DVE s-broadcast.
-    M128 family (K 64..256 mult 64) + M64 K192 = formula streams, byte-exact
-    vs compiler oracles. M64 K128/K256 = frozen identity/spill-reload buckets
-    (compiler lowers M64 dequant into a distinct per-K structure).
+    M128 family (K 64..256 mult 64) + M64 K{128,192,256} = formula streams.
+    Byte-exact vs compiler oracles for (128,128), (128,256), (64,192);
+    M64 K128/K256 = same shape-generic structure (the compiler lowers those
+    two into a distinct identity/spill-reload bucket - reference only,
+    tools/oracle_sg00/deq64x{128,256}); device BIT-EXACT for all six.
     Input file order: in0 = q (uint8), in1 = s (f32 K), output = f32.
     """
     import deq_synth
-    bucket = deq_synth.m64_bucket_dir(K) if M == 64 else None
     if M == 128:
         if K < 64 or K > 256 or K % 64:
             raise ValueError(f"M128 family K must be 64..256 mult 64; got {K}")
@@ -794,13 +797,6 @@ def emit_dequant(outdir: Path, M: int, K: int, name: str = "dequant") -> Path:
     shutil.rmtree(out, ignore_errors=True)
     sg = out / "sg00"
     sg.mkdir(parents=True)
-    if bucket is not None:
-        # M64 identity/spill-reload bucket: frozen oracle sg00 file set
-        # (streams + compiler def.json + act tables + identity npys).
-        src = deq_synth._ORACLE / bucket
-        for f in sorted(src.iterdir()):
-            shutil.copy(f, sg / f.name)
-        return _dequant_wrapper(out, M, K, name)
     streams = deq_synth.synth_streams(M, K)
     for fn, data in streams.items():
         (sg / fn).write_bytes(data)

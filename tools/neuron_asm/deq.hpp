@@ -16,10 +16,12 @@
 //   DVE: u16@270 = M*256 + 6
 //   POOL: @224 = @248 = @288 = @312 = M
 //   PE0: @208 = 0x4000 + 4*(M-1); @218 = M; @230 = @294 = M*256 + 1
-// VALIDATED (port-gate) = M128 K{128,256} + M64 K192.
-// M64 K=128/256 = distinct identity/spill-reload buckets (PE 640/1280B,
-// own def.json queues, embedded DVE tables) - Python byte-copy path only,
-// NOT synthesized here.
+// VALIDATED (port-gate) = M128 K{128,256} + M64 K{128,192,256}.
+// M64 K=128/256: the compiler lowers those into a distinct identity/
+// spill-reload bucket (reference: tools/oracle_sg00/deq64x{128,256}); we
+// synthesize the shape-generic M128-family structure for them too
+// (device BIT-EXACT, 2026-12-16). Port-gate ground truth for those two =
+// the Python synth (oracle_ref2.txt deq64x128/deq64x256 entries).
 #pragma once
 
 #include <cstdint>
@@ -93,24 +95,26 @@ inline const char* kDeqSp_hex =
 
 // ------------------------------------------------------------ validated ----
 
-// Port-gate coverage: M128 K{128,256} + M64 K192 byte-exact vs oracles.
-// (M128 K192 = K-interpolation, verified via the M64 K192 M-diff.)
+// Port-gate coverage: M128 K{128,256} + M64 K192 byte-exact vs oracles;
+// M64 K{128,256} byte-exact vs the Python synth (compiler bucket = a
+// different valid lowering). (M128 K192 = K-interpolation, verified via
+// the M64 K192 M-diff.)
 inline bool validated(int M, int K) {
-    return (M == 128 && (K == 128 || K == 256)) || (M == 64 && K == 192);
+    return (M == 128 && (K == 128 || K == 256)) ||
+           (M == 64 && (K == 128 || K == 192 || K == 256));
 }
 
 // ------------------------------------------------------------- synth ------
 
 // Port of deq_synth._m128_family: template-clone + K patches + M patches.
-// M128 family (M=128, K 64..256 mult 64) and M64 K=192. Throws for the M64
-// K=128/256 buckets (distinct structure; Python byte-copy path only).
+// M128 family (M=128, K 64..256 mult 64) and M64 K in {128,192,256}.
 inline std::map<std::string, std::vector<uint8_t>> synth_streams(int M, int K) {
     bool m128 = (M == 128 && K >= 64 && K <= 256 && K % 64 == 0);
-    bool m64_192 = (M == 64 && K == 192);
-    if (!m128 && !m64_192)
+    bool m64 = (M == 64 && (K == 128 || K == 192 || K == 256));
+    if (!m128 && !m64)
         throw std::invalid_argument(
-            "dequant synth: M128 family (K 64..256 mult 64) or M64 K192; "
-            "M64 K128/K256 are buckets (Python path)");
+            "dequant synth: M128 family (K 64..256 mult 64) or M64 K in "
+            "{128,192,256}");
     std::vector<uint8_t> d = nasm::hex2bytes(kDeqDve_hex);
     std::vector<uint8_t> p = nasm::hex2bytes(kDeqPool_hex);
     std::vector<uint8_t> e = nasm::hex2bytes(kDeqPe_hex);

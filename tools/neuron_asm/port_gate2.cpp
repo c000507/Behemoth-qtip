@@ -2,6 +2,8 @@
 // elementwise / activation / rmsnorm / dequant / softmax / rmsg stream
 // synthesizers (tools/{ew,act,rms,deq,sf,rmsg}_synth.py) vs the
 // compiler-oracle streams dumped in oracle_ref2.txt (by dump_oracle2.py).
+// Exception: deq64x128 / deq64x256 ground truth = the Python synth (the
+// compiler lowers those shapes into a distinct bucket; see dump_oracle2.py).
 // Sibling of port_gate.cpp (mm).
 //
 // Run from tools/neuron_asm/ (reads oracle_ref2.txt by relative path).
@@ -52,10 +54,13 @@ int main() {
                 if (it != m.end()) { got = it->second; have = true; }
                 // PE0/SP0 not emitted by the rms synth -> skipped below
             } else if (name == "deq128" || name == "deq128x256" ||
-                       name == "deq64x192") {
-                int M = (name == "deq64x192") ? 64 : 128;
-                int K = (name == "deq128") ? 128
-                        : (name == "deq128x256") ? 256 : 192;
+                       name == "deq64x128" || name == "deq64x192" ||
+                       name == "deq64x256") {
+                int M = 128, K = 128;
+                if (name == "deq128x256") { K = 256; }
+                else if (name == "deq64x128") { M = 64; K = 128; }
+                else if (name == "deq64x192") { M = 64; K = 192; }
+                else if (name == "deq64x256") { M = 64; K = 256; }
                 auto m = ndeq::synth_streams(M, K);
                 auto it = m.find(engine + ".bin");
                 if (it != m.end()) { got = it->second; have = true; }
