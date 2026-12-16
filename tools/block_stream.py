@@ -288,7 +288,7 @@ RING_CHOICES = ((32 * 1024, 4), (24 * 1024, 4), (20 * 1024, 4), (16 * 1024, 4), 
 #                             5120 (H4096 I16384): rows 1088 us < transposed 2240 us
 #   q/k/v + o in rows on top of MLP rows: +6..12 us at H1024..H4096 (qkv <= 1536 blocks)
 ROWS_MIN_BLOCKS = 1536          # MLP projections (gate/up/down)
-ROWS_MIN_BLOCKS_ATTN = 4096     # q/k/v and o projections
+ROWS_MIN_BLOCKS_ATTN = 4096     # q/k/v and o projections (Devstral L0: rows on all = 2354 us vs MLP-only 2374 us)
 
 
 def rows_select(c: Cfg, rows, min_blocks=None):

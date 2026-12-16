@@ -65,6 +65,9 @@ rm -f ./*.bin            # the multi-GB input files this run created
 '''
 
 
+VARIANTS = (("auto", "auto"), ("all", True))     # rows = MLP only (auto) / every projection
+
+
 def main(work: Path):
     c = b.Cfg(H=5120, NQ=32, NKV=8, S=128, I=32768, POS=127, eps=1e-5, theta=1e9)
     p = ChainPlan(work / "plan")
@@ -93,26 +96,14 @@ def main(work: Path):
         buf(name, s)
     (p.root / "sizes.json").write_text(json.dumps(sizes))
 
-    # fp8 layer = 2 graphs (attention half, MLP half): the whole-layer program
-    # has 69206 PE instructions, above the 65536 a stream index can address
-    # (emit() refuses; untested on device)
-    na = p.neffs._get("rl8_attn", lambda d: b.emit(d, c, name="rl8a", fp8=True, gdev=True, mlp=False))
-    nm8 = p.neffs._get("rl8_mlp", lambda d: b.emit(d, c, name="rl8m", fp8=True, gdev=True, attn=False))
-    p.buf("H8", 2 * c.H * 4)
-    p.buf("BKV8", 2 * 2 * c.NKV * 128 * 4)
-    p.buf("BY8", 2 * c.H * 4)
-    p.buf("KVX", 2 * 2 * c.NKV * 128 * 4)
-    p.step(na, [f"input{i}=p8_{i}" for i in range(len(sh8))], ["output0=H8", "output1=BKV8"])
-    p.step(nm8, [f"input{i}={'H8' if i == 0 else f'p8_{i}'}" for i in range(len(sh8))],
-           ["output0=BY8", "output1=KVX"])
-    p.out("BY8"); p.out("BKV8")
-    # the whole layer as ONE graph: MLP in the weights-moving orientation
-    # (19127 PE instructions instead of 69286)
-    n1 = p.neffs._get("rl8_one_rows", lambda d: b.emit(d, c, name="rl8r", fp8=True, gdev=True, rows=True))
-    p.buf("BY8R", 2 * c.H * 4)
-    p.buf("BKV8R", 2 * 2 * c.NKV * 128 * 4)
-    p.step(n1, [f"input{i}=p8_{i}" for i in range(len(sh8))], ["output0=BY8R", "output1=BKV8R"])
-    p.out("BY8R"); p.out("BKV8R")
+    # one-graph variants: rows = projections in the weights-moving orientation
+    for tag, rv in VARIANTS:
+        nn = p.neffs._get(f"rl8_{tag}", lambda d, rv=rv: b.emit(d, c, name=f"rl8{tag}", fp8=True, gdev=True,
+                                                                rows=rv))
+        p.buf(f"BY8{tag}", 2 * c.H * 4)
+        p.buf(f"BKV8{tag}", 2 * 2 * c.NKV * 128 * 4)
+        p.step(nn, [f"input{i}=p8_{i}" for i in range(len(sh8))], [f"output0=BY8{tag}", f"output1=BKV8{tag}"])
+        p.out(f"BY8{tag}"); p.out(f"BKV8{tag}")
     fmt = dict(H=c.H, NQ=c.NQ, NKV=c.NKV, POS=c.POS, I=c.I, eps=c.eps)
     (p.root / "cc8_gen.py").write_text(CC_GEN_FP8G.format(**fmt))
     (p.root / "cc32_gen.py").write_text(bod.CC_GEN.format(**fmt))
