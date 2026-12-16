@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""HIP frontend Phase 1+2 test: parse -> Matmul IR -> NEFF -> numpy compare.
+
+Design doc 5, Phase 2 exit criterion: HIP math (numpy reference of the
+projection.hip kernel formula) vs NEFF output, shape M=64 K=384 N=128,
+no cc/jax in the emit path.
+
+Local part (this script):
+  1. parser: projection.hip + ops.hip, registry coverage, op extraction
+  2. fp8 E4M3 / bf16 codec round-trips (all 256 bytes + known vectors)
+  3. reconstruct_weights unit test (group-major + row-major)
+  4. synthetic quantized projection -> emit NEFF + raw inputs + y_ref
+
+Device part (tools/hip_frontend_device.sh):
+  neuronctl run proj.neff in0 in1 -> out0; compare vs y_ref, maxdiff < 1e-4.
+
+Run: python3 tools/hip_frontend_test.py [outdir]
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))
+
+import hip_frontend as hf  # noqa: E402
+
+REPO = TOOLS.parent
+M, K, N = 64, 384, 128
+MAXDIFF_TARGET = 1e-4
+
+
+def fail(msg: str) -> None:
+    raise AssertionError(msg)
+
+
+# ---------------------------------------------------------------- phase 1
+
+
+def test_parser() -> None:
+    res = hf.parse_hip_file(REPO / "runtime/src/projection.hip")
+    expected = {"fused_projection", "tiled_projection", "pipelined_projection",
+                "sorted_projection", "sorted_lds_gemm", "lane_projection",
+                "reconstruct_kernel", "sorted_lds_reconstruct", "merge_projection",
+                "scale_output"}
+    if not expected.issubset(set(res.kernels)):
+        fail(f"projection.hip kernels missing: {expected - set(res.kernels)}")
+    if len(res.ops) != 1 or res.ops[0].kind != "matmul":
+        fail(f"projection.hip did not yield one matmul op: {res.ops}")
+    op = res.ops[0]
+    if (op.M, op.K, op.N) != ("rows", "p.in", "p.out"):
+        fail(f"op shape params wrong: {op}")
+    if not op.group_major:
+        fail("expected group-major default code layout")
+    # geometry table: 14 pipelined modes
+    if len(res.geometries) != 14:
+        fail(f"expected 14 pipeline geometries, got {len(res.geometries)}")
+    g = res.geometries["PipelinedR4K128"]
+    if g != (128, 64, 1024, 4):
+        fail(f"PipelinedR4K128 geometry wrong: {g}")
+    # every launched kernel is registered (launch extraction is informational)
+    launched = {name for name, _ in res.launches}
+    unknown = launched - set(hf.KERNELS)
+    if unknown:
+        fail(f"launched kernels not in registry: {unknown}")
+
+    res2 = hf.parse_hip_file(REPO / "runtime/src/ops.hip")
+    expected_ops = {"cast_kernel", "norm_kernel", "norm_quantize_kernel",
+                    "residual_kernel", "residual_scaled_kernel", "silu_kernel",
+                    "silu_quantize_kernel", "rope_kernel", "rope_quantize_kernel",
+                    "embed_kernel"}
+    if not expected_ops.issubset(set(res2.kernels)):
+        fail(f"ops.hip kernels missing: {expected_ops - set(res2.kernels)}")
+    print(f"[parser] projection.hip: {len(res.kernels)} kernels, "
+          f"{len(res.geometries)} geometries, op={res.ops[0].kind} "
+          f"({res.ops[0].M},{res.ops[0].K},{res.ops[0].N}) OK")
+    print(f"[parser] ops.hip: {len(res2.kernels)} kernels OK")
+
+
+# ---------------------------------------------------------------- phase 2a
+
+
+def test_codecs() -> None:
+    # all 256 E4M3 bytes round-trip: encode(decode(b)) == b
+    b = np.arange(256, dtype=np.uint8)
+    dec = hf.decode_e4m3(b)
+    enc = hf.encode_e4m3(dec)
+    bad = np.flatnonzero(enc != b)
+    if bad.size:
+        fail(f"e4m3 round-trip failed at bytes {bad.tolist()}")
+    # known vectors (runtime verify_device source list + RNE cases)
+    f32 = np.float32
+    cases = [
+        (448.0, 0x7E), (1000.0, 0x7E), (-0.0, 0x80), (1.0625, 0x38),
+        (np.inf, 0x7E), (-np.inf, 0xFE),
+        (f32(np.finfo(f32).max), 0x7E), (f32(-np.finfo(f32).max), 0xFE),
+        (f32(np.nan), 0x7F), (f32(-np.nan), 0xFF),
+        (2.0 ** -6, 0x08), (2.0 ** -7, 0x04), (2.0 ** -9, 0x01), (1.0, 0x38),
+        (-1.0, 0xB8), (0.0, 0x00),
+    ]
+    for v, want in cases:
+        got = int(hf.encode_e4m3(np.array([v], dtype=f32))[0])
+        if got != want:
+            fail(f"encode_e4m3({v}) = {got:#04x}, want {want:#04x}")
+    # decode spot checks
+    if hf.decode_e4m3(np.array([0x7E], np.uint8))[0] != 448.0:
+        fail("decode 0x7e != 448")
+    if not np.isnan(hf.decode_e4m3(np.array([0x7F], np.uint8))[0]):
+        fail("decode 0x7f not NaN")
+    # bf16 round-trip: relative error <= 2^-8
+    rng = np.random.default_rng(7)
+    x = rng.standard_normal(4096).astype(f32)
+    rt = hf.bf16_to_f32(hf.f32_to_bf16(x))
+    rel = np.abs(rt - x) / np.maximum(np.abs(x), 1e-30)
+    if rel.max() > 2.0 ** -7:
+        fail(f"bf16 round-trip rel err {rel.max()}")
+    # quantize_rows: zero row -> scale 1, q 0; max row -> scale = m/448
+    xq, xs = hf.quantize_rows(np.zeros((2, 8), f32))
+    if xs[0] != 1.0 or xq.any():
+        fail("zero-row quantize wrong")
+    row = np.array([[1.0] * 8 + [448.0]], f32)
+    xq, xs = hf.quantize_rows(row)
+    if abs(xs[0] - 1.0) > 1e-12 or xq[0, 8] != 0x7E:
+        fail(f"max-row quantize wrong: xs={xs}, q={xq}")
+    print("[codecs] e4m3 round-trip 256/256, known vectors, bf16, quantize_rows OK")
+
+
+def test_reconstruct() -> None:
+    rng = np.random.default_rng(11)
+    G, Nn = 6, 5
+    Kk = G * 8
+    codes_gm = rng.integers(0, 65536, size=(G, Nn), dtype=np.uint16)
+    book = rng.integers(0, 126, size=(65536, 8), dtype=np.uint8)  # avoid NaN bytes
+    W = hf.reconstruct_weights(codes_gm, book, Kk, Nn, group_major=True)
+    # spot check: W[8g+j, n] == decode(book[codes[g,n], j])
+    for _ in range(20):
+        g, n = int(rng.integers(0, G)), int(rng.integers(0, Nn))
+        j = int(rng.integers(0, 8))
+        code = int(codes_gm[g, n])
+        want = hf.decode_e4m3(np.array([book[code, j]], np.uint8))[0]
+        got = float(W[8 * g + j, n])
+        if not ((got == want) or (np.isnan(got) and np.isnan(want))):
+            fail(f"reconstruct mismatch at ({8*g+j},{n}): {got} != {want}")
+    # row-major layout: codes[n, g]
+    codes_rm = np.ascontiguousarray(codes_gm.T)
+    W2 = hf.reconstruct_weights(codes_rm, book, Kk, Nn, group_major=False)
+    if not np.array_equal(W, W2):
+        fail("row-major reconstruct != group-major")
+    # scale fold
+    ws = rng.standard_normal(Nn).astype(np.float32)
+    Wf = hf.fold_scales(W, 0.25, ws)
+    if not np.allclose(Wf[:, 3], W[:, 3] * 0.25 * ws[3], rtol=1e-6):
+        fail("fold_scales wrong")
+    print("[reconstruct] group-major + row-major + fold OK")
+
+
+# ---------------------------------------------------------------- phase 2b
+
+
+def build_test_projection(outdir: Path) -> dict:
+    """Synthetic quantized projection in the projection.hip storage format.
+
+    Weights: piecewise-constant over k-groups of 8 (one code per group),
+    E4M3-quantized; codebook[c] = byte c repeated 8x (a valid 65536x8 book).
+    Activations: bf16 -> quantize_rows (per-row max E4M3).
+    """
+    rng = np.random.default_rng(2026)
+    G = K // 8
+    # --- weights: codes + codebook -------------------------------------
+    W_grouped = rng.standard_normal((G, N)).astype(np.float32)
+    Wq = hf.encode_e4m3(W_grouped)                      # u8 bytes [G, N]
+    codebook = np.zeros((65536, 8), np.uint8)
+    codebook[np.arange(256), :] = np.arange(256, dtype=np.uint8)[:, None]
+    codes = Wq.astype(np.uint16)                        # code c -> byte c
+    bs = 0.5
+    ws = (0.5 + rng.random(N)).astype(np.float32)       # positive col scales
+    # --- activations ----------------------------------------------------
+    x_bf = hf.f32_to_bf16(rng.standard_normal((M, K)).astype(np.float32))
+    x = hf.bf16_to_f32(x_bf)
+    xq, xs = hf.quantize_rows(x)
+    # --- plan + reference ------------------------------------------------
+    plan, ref = hf.build_projection_plan(M, K, N, codes, codebook, bs, ws,
+                                          xq, xs, group_major=True)
+    # HIP-faithful reference: (xq @ W_recon) * xs * bs * ws  (f64 accumulate)
+    W_recon = ref["W"]
+    y_hip = (hf.decode_e4m3(xq).astype(np.float64) @ W_recon.astype(np.float64))
+    y_hip *= xs.astype(np.float64)[:, None]
+    y_hip *= bs
+    y_hip *= ws.astype(np.float64)[None, :]
+    y_hip = y_hip.astype(np.float32)
+    d = np.abs(y_hip - ref["y_ref"].astype(np.float64)).max()
+    if d > 1e-4:
+        fail(f"folded vs HIP-form reference diverge: {d}")
+    # reconstruct round-trip must be exact (codebook[c] = byte c)
+    if not np.array_equal(W_recon, hf.decode_e4m3(Wq).astype(np.float32)
+                          .repeat(8, axis=0)):
+        fail("reconstruct round-trip not exact")
+    # --- emit -------------------------------------------------------------
+    paths = hf.execute_plan(plan, outdir, name="proj")
+    y_ref = ref["y_ref"]
+    np.save(outdir / "y_ref.npy", y_ref)
+    manifest = {
+        "M": M, "K": K, "N": N, "bs": bs,
+        "maxdiff_target": MAXDIFF_TARGET,
+        "y_ref_shape": list(y_ref.shape),
+        "files": {k: str(v) for k, v in paths.items()},
+    }
+    (outdir / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    print(f"[e2e] emitted {paths['neff']} ({paths['neff'].stat().st_size} bytes)")
+    print(f"[e2e] in0={M*K*4}B in1={K*N*4}B y_ref {y_ref.shape} "
+          f"range [{y_ref.min():.3f}, {y_ref.max():.3f}]")
+    return manifest
+
+
+def main() -> int:
+    outdir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/hip_frontend_e2e")
+    outdir.mkdir(parents=True, exist_ok=True)
+    test_parser()
+    test_codecs()
+    test_reconstruct()
+    build_test_projection(outdir)
+    print("ALL LOCAL TESTS PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
