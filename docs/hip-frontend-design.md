@@ -1,7 +1,9 @@
 # HIP → NEFF Frontend Design
 
-Status: DESIGN ONLY (no implementation). Goal: parse `runtime/src/*.hip` → tile IR →
+Status: IMPLEMENTED (Phase 1+2+3+4). Goal: parse `runtime/src/*.hip` → tile IR →
 NEFF via the class-A emitters, with no neuronx-cc / jax anywhere in the emit path.
+Phase 3b (split-K merge) + Phase 4 (ops.hip primitives) wired + device-validated —
+see sections 8-9.
 
 Inputs analyzed: `runtime/src/projection.hip` (1955 lines), `runtime/src/ops.hip`
 (324 lines), `tools/tile_ir.py` (305 lines), plus the emitter surface in
@@ -89,17 +91,20 @@ The frontend extracts semantics (op + shapes + scales) and discards the mechanis
 
 ## 2. ops.hip primitives
 
-| Kernel | Math | NEFF emitter today |
+| Kernel | Math | NEFF emitter (Phase 4 status) |
 |---|---|---|
-| `cast_kernel` / `cast_scaled` | `y = bf16(x * scale[i%width])` | `emit_elementwise` (f32 out; bf16 cast = gap) |
-| `norm_kernel` / `rms_norm` | RMSNorm: `y = x * rsqrt(mean(x²)+eps) * w` | `emit_rmsnorm` (VALIDATED M∈{128..512}, K=128) |
-| `norm_quantize_kernel` | RMSNorm + per-row max + FP8 quant + scale out | **gap** (quantize direction unimplemented) |
-| `residual_kernel` / `residual_add` | `state += x` | **gap** (no add emitter) |
-| `residual_scaled_kernel` | `state += bf16(x*scale)` | **gap** |
-| `silu_kernel` / `silu_multiply` | `y = silu(gate) * up` | **gap** (exp LUT exists in ACT tables; silu pass unimplemented) |
-| `silu_quantize_kernel` | silu + row-max + FP8 quant | **gap** |
-| `rope_kernel` / `rope_quantize` | rotate-half sincos + optional quant | **gap** (needs positions input, pow/sincos) |
-| `embed_kernel` / `embed` / `select_rows` | row gather by index | **gap** (pool-indirect gather op218/op167 proven on device, not emitted) |
+| `cast_kernel` / `cast_scaled` | `y = bf16(x * scale[i%width])` | **WIRED** `emit_elementwise` (scale folded into w input; bf16 cast = host boundary) |
+| `norm_kernel` / `rms_norm` | RMSNorm: `y = x * rsqrt(mean(x²)+eps) * w` | **WIRED** `emit_rmsnorm` (unweighted; w = compose `emit_elementwise`) |
+| `norm_quantize_kernel` | RMSNorm + per-row max + FP8 quant + scale out | **unimplemented** (quantize direction) |
+| `residual_kernel` / `residual_add` | `state += x` | **unimplemented** (no add emitter) |
+| `residual_scaled_kernel` | `state += bf16(x*scale)` | **unimplemented** |
+| `silu_kernel` / `silu_multiply` | `y = silu(gate) * up` | **unimplemented** (ACT exp LUT exists; silu pass new) |
+| `silu_quantize_kernel` | silu + row-max + FP8 quant | **unimplemented** |
+| `rope_kernel` / `rope_quantize` | rotate-half sincos + optional quant | **unimplemented** (needs positions input, pow/sincos) |
+| `embed_kernel` / `embed` / `select_rows` | row gather by index | **unimplemented** (pool-indirect gather op218/op167 proven on device, not emitted) |
+
+Plus two host-level ops outside ops.hip, wired in the same phase:
+`dequant` → `emit_dequant`, `softmax` → `emit_softmax`.
 
 ops.hip is simpler than projection.hip: one block per row, 256 threads, shared-memory
 tree reductions, bf16 round-trips. Same rule applies — reductions/rounding are
@@ -294,7 +299,9 @@ class EmitPlan:
 3. **Epilogue scale gap**: no emitter does row-broadcast × col-broadcast scale yet.
    Phase 3 blocker for full projection fidelity; foldable partially host-side.
 4. **Split-K merge gap**: no multi-input add emitter. Only needed if a shape uses
-   split-K; single-partition emit sidesteps it.
+   split-K; single-partition emit sidesteps it. **Partially closed (Phase 3b)**:
+   the merge is done host-side (`merge_partials`, device-validated, section 9);
+   a device-side merge still needs the DVE ADD decode.
 5. **M-domain**: emit_matmul_synth device-proven at M 32–64 families; M=1–16 (decode
    GEMV, the lane/sorted modes' target) not synth-supported. Frontend must guard.
 6. **Parser brittleness**: regex extraction breaks if kernel signatures change.
@@ -316,3 +323,101 @@ kernel registry + parser → `Matmul(M,K,N)` → `emit_matmul_synth` with host-s
 weight reconstruct → one device-validated shape (M=64, K=384, N=128) vs numpy.
 This proves the whole chain (HIP parse → IR → class-A emit → trn1) with zero new
 emitter work, and the epilogue/merge/ops.hip gaps become visible only after it.
+---
+
+## 8. Phase 4 implementation — ops.hip primitives (done)
+
+`tools/hip_frontend.py` gained an op-level wiring table (`OPS_WIRE`) + plan
+builders + a single-step executor, on top of the Phase 1 registry/parser.
+
+### 8.1 Wiring (op kind → class-A emitter)
+
+| op | emitter | domain guard | reference math |
+|---|---|---|---|
+| `rmsnorm` | `emit_rmsnorm` | `rms_synth.VALIDATED` = (M,128), M 128..512 | `x * rsqrt(mean(x²)+eps)` |
+| `scale` (cast) | `emit_elementwise` | n ≤ ~524160 | `scale * x * w` |
+| `dequant` | `emit_dequant` | `deq_synth.VALIDATED` | `q.cast(f32) * s[col]` |
+| `softmax` | `emit_softmax` | `sf_synth.VALIDATED` (8 shapes) | rowwise softmax |
+
+- `build_op_plan(op, **params)` dispatches to the builder; unimplemented ops
+  raise `UnimplementedOpError` naming the emitter work required.
+- `execute_op_plan(plan, outdir, name)` emits the NEFF and writes raw inputs
+  (per-emitter dtype/layout in `_OP_INPUT_DTYPES`); the driver feeds them to
+  neurond/neuronctl and compares `out0` vs the plan's `y_ref`.
+- Parser: `extract_ops_hip_ops` maps the 11 ops.hip host wrappers to op kinds;
+  `parse_hip_file("ops.hip")` returns them.
+
+### 8.2 Device validation (trn1 i-0adbefb8af607c610, neurond/neuronctl)
+
+| op | shape | latency | maxdiff vs numpy | target |
+|---|---|---|---|---|
+| rmsnorm | (128,128) eps 1e-6 | 67.0 µs | 7.15e-07 | < 1e-4 ✓ |
+| dequant | (128,128) | 67.0 µs | 0.0 (bit-exact) | < 1e-4 ✓ |
+| softmax | (128,128) | 66.1 µs | 3.32e-07 | < 1e-4 ✓ |
+
+Driver: `tools/hip_frontend_ops_device.sh`. Local suite: `hip_frontend_test.py`
+(`test_ops_wiring` + `build_test_ops`).
+
+### 8.3 Unimplemented ops — emitter work each requires
+
+Registered in `OPS_WIRE` with `emitter=None` + a `needs` string (raised by
+`build_op_plan`). Priority order from §5 Phase 4:
+
+| op | emitter work required | engine |
+|---|---|---|
+| `add` (residual) | DVE ADD (op65 arith twin; ALU code next to MUL 0x8006 — probe). State staged as both input and output; read-modify-write on one buffer races (memory 35) → ping-pong dst buffers. | DVE |
+| `scaled_add` | MUL + ADD chain: two DVE passes with ping-pong buffers, or one fused mul-then-add pass. | DVE |
+| `silu` | `silu(x)=x/(1+exp(-x))`: ACT exp pass on gate (exp LUT exists — softmax uses it) → DVE add-1 → DVE div → DVE mul by up. Alt: custom ACT function table. | ACT + DVE |
+| `silu_quant` | silu chain + DVE row-max reduce (op66 max) + E4M3 encode (BITVEC op81/83 or ACT LUT) + scale writeback. | DVE + ACT |
+| `rmsnorm_quant` | `emit_rmsnorm` + quantize direction: DVE row-max reduce (op66 max) + E4M3 encode + scale writeback. | DVE + ACT |
+| `rope` | positions input + angle = pos·θ^(−2d/128): pow via exp/log LUT, sincos via custom ACT tables (or DVE polynomial), rotate-half = 2 DVE muls + add per pair. | SP + ACT + DVE |
+| `rope_quant` | rope chain + per-head max reduce + E4M3 encode of q (k stays bf16). | SP + ACT + DVE |
+| `gather` (embed/select_rows) | pool-indirect gather (op218/op167 + op83 + op3) device-proven (memory 34) but not emitted. | Pool + DVE |
+
+### 8.4 Files changed (Phase 4)
+
+- `tools/hip_frontend.py` — `KernelSpec.emitter/needs`, `UnimplementedOpError`,
+  `OPS_WIRE` + `wire_op`, `extract_ops_hip_ops`, `build_{rmsnorm,cast,dequant,
+  softmax}_plan`, `build_op_plan`, `execute_op_plan`, `EmitPlan.op`.
+- `tools/hip_frontend_test.py` — `test_ops_wiring`, `build_test_ops`.
+- `tools/hip_frontend_ops_device.sh` — device driver (new).
+- `docs/hip-frontend-design.md` — this section + §2 status.
+
+---
+
+## 9. Phase 3b implementation — split-K merge (done)
+
+`build_splitk_plan` / `execute_splitk_plan` (committed, Phase 3a) cut K on
+`split_width = 512` boundaries into `ceil(K / 512)` partitions, each an
+`emit_matmul_synth(M, part_K, N)` step with the epilogue (xs, bs, ws) folded
+host-side; `merge_partials()` (new) sums the partition partials — the
+`merge_projection` math minus the epilogue (already folded).
+
+### 9.1 Device validation (trn1 i-0adbefb8af607c610, neurond/neuronctl)
+
+Shape M=64, K=1024, N=128 → 2 partitions of 512 (device-proven bucket
+64_512_128). Each partition ran as its own container:
+
+| part | M | K | N | latency |
+|---|---|---|---|---|
+| proj_p0 | 64 | 512 | 128 | 70.2 µs |
+| proj_p1 | 64 | 512 | 128 | 70.5 µs |
+
+Sum of the two device partials vs numpy `y_ref`: **maxdiff 9.775e-06**
+(target < 1e-4) — PASS. Driver: `tools/hip_frontend_splitk_device.sh`;
+local suite: `hip_frontend_test.py` (`build_test_splitk`).
+
+### 9.2 Merge placement decision
+
+Host-side merge chosen: the partials are device-produced, the sum verifies the
+split-K contract, and it needs zero new emitter work. A device-side merge
+(one graph, S partial inputs → DVE add chain → y) remains blocked on the DVE
+ADD decode (op65 arith twin; ALU code next to MUL 0x8006 — probe required,
+section 8.3 `add` row). The ping-pong dst-buffer rule (memory 35) applies to
+any future add chain.
+
+### 9.3 Files changed (Phase 3b)
+
+- `tools/hip_frontend.py` — `merge_partials()` (first-class host-side merge);
+  `execute_splitk_plan` docstring points at it.
+- `docs/hip-frontend-design.md` — this section + risk #4 + status line.

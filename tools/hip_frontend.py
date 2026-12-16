@@ -38,9 +38,19 @@ Phase 3 (this module) closes the two remaining gaps of the contract:
       (code-group aligned, mult of 8), each partition is its own
       emit_matmul_synth step with the epilogue already folded, and the merge
       is the sum of the partials. execute_splitk_plan() emits one NEFF per
-      partition; the driver runs each and sums the partials host-side (a
-      device-side multi-input add needs a DVE ADD op that is not yet decoded,
-      see docs/hip-frontend-design.md risk #4).
+      partition; the driver runs each and merge_partials() sums the partials
+      host-side (a device-side multi-input add needs a DVE ADD op that is not
+      yet decoded, see docs/hip-frontend-design.md risk #4).
+
+Phase 4 (this module) wires the ops.hip primitives that have existing
+class-A emitters (OPS_WIRE + build_op_plan + execute_op_plan):
+
+  rms_norm  -> emit_rmsnorm      cast      -> emit_elementwise
+  dequant   -> emit_dequant      softmax   -> emit_softmax
+
+Ops without an emitter (residual/silu/rope/embed/*_quantize) are registered
+as unimplemented; build_op_plan raises UnimplementedOpError naming the
+emitter work each requires (design doc section 8).
 """
 from __future__ import annotations
 
@@ -205,6 +215,14 @@ class KernelSpec:
     op: str  # matmul | reconstruct | merge_scale | scale_epilogue | quantize | rmsnorm | ...
     file: str
     note: str = ""
+    # class-A emitter this kernel wires to (None = unimplemented, see needs)
+    emitter: str | None = None
+    # for unimplemented ops: what emitter work each requires (design doc 8)
+    needs: str = ""
+
+
+class UnimplementedOpError(RuntimeError):
+    """Op parsed from HIP but no class-A emitter exists for it yet."""
 
 
 KERNELS: dict[str, KernelSpec] = {
@@ -229,21 +247,130 @@ KERNELS: dict[str, KernelSpec] = {
                                    "sum partials + epilogue scales"),
     "scale_output": KernelSpec("scale_output", "scale_epilogue", "projection.hip",
                                "y *= xs[row] * bs * ws[col]"),
-    # ops.hip (Phase 4 scope; registry entries so the parser stays honest)
-    "cast_kernel": KernelSpec("cast_kernel", "scale", "ops.hip"),
-    "norm_kernel": KernelSpec("norm_kernel", "rmsnorm", "ops.hip"),
-    "norm_quantize_kernel": KernelSpec("norm_quantize_kernel", "rmsnorm_quant", "ops.hip"),
-    "residual_kernel": KernelSpec("residual_kernel", "add", "ops.hip"),
-    "residual_scaled_kernel": KernelSpec("residual_scaled_kernel", "scaled_add", "ops.hip"),
-    "silu_kernel": KernelSpec("silu_kernel", "silu", "ops.hip"),
-    "silu_quantize_kernel": KernelSpec("silu_quantize_kernel", "silu_quant", "ops.hip"),
-    "rope_kernel": KernelSpec("rope_kernel", "rope", "ops.hip"),
-    "rope_quantize_kernel": KernelSpec("rope_quantize_kernel", "rope_quant", "ops.hip"),
-    "embed_kernel": KernelSpec("embed_kernel", "gather", "ops.hip"),
+    # ops.hip (Phase 4 scope; registry entries so the parser stays honest).
+    # emitter = class-A emitter this kernel wires to; needs = what an
+    # unimplemented op requires (design doc section 8).
+    "cast_kernel": KernelSpec("cast_kernel", "scale", "ops.hip",
+                              "y = bf16(x * scale[i%width])",
+                              emitter="emit_elementwise"),
+    "norm_kernel": KernelSpec("norm_kernel", "rmsnorm", "ops.hip",
+                              "y = x * rsqrt(mean(x^2)+eps) * w",
+                              emitter="emit_rmsnorm"),
+    "norm_quantize_kernel": KernelSpec("norm_quantize_kernel", "rmsnorm_quant", "ops.hip",
+        "fused rmsnorm + per-row max + E4M3 quant + scale out",
+        needs="emit_rmsnorm + quantize direction: DVE row-max reduce (op66 "
+              "max twin) + E4M3 encode (BITVEC op81/83 or ACT LUT) + scale "
+              "writeback. Engine: DVE + ACT."),
+    "residual_kernel": KernelSpec("residual_kernel", "add", "ops.hip",
+                                  "state += x",
+                                  needs="DVE ADD (op65 arith twin; ALU code "
+                                  "next to MUL 0x8006 - probe required) + "
+                                  "state staged as both input and output. "
+                                  "Read-modify-write on one buffer races "
+                                  "(memory 35) -> ping-pong dst buffers. "
+                                  "Engine: DVE."),
+    "residual_scaled_kernel": KernelSpec("residual_scaled_kernel", "scaled_add", "ops.hip",
+                                         "state += bf16(x * scale[col])",
+                                         needs="MUL + ADD chain: two DVE "
+                                         "passes with ping-pong buffers, or "
+                                         "one fused pass if the DVE ALU "
+                                         "supports mul-then-add. Engine: DVE."),
+    "silu_kernel": KernelSpec("silu_kernel", "silu", "ops.hip",
+                               "y = silu(gate) * up",
+                               needs="silu(x) = x/(1+exp(-x)): ACT exp pass "
+                               "on gate (exp LUT exists - softmax uses it) "
+                               "-> DVE add-1 -> DVE div -> DVE mul by up. "
+                               "Engine: ACT + DVE. Alt: custom ACT function "
+                               "table."),
+    "silu_quantize_kernel": KernelSpec("silu_quantize_kernel", "silu_quant", "ops.hip",
+                                       "silu + per-row max + E4M3 quant",
+                                       needs="silu chain + DVE row-max "
+                                       "reduce (op66 max) + E4M3 encode "
+                                       "(BITVEC op81/83 or ACT LUT) + scale "
+                                       "writeback. Engine: DVE + ACT."),
+    "rope_kernel": KernelSpec("rope_kernel", "rope", "ops.hip",
+                               "rotate-half sincos in place",
+                               needs="positions input + angle = pos * "
+                               "theta^(-2d/128): pow via exp/log LUT, "
+                               "sincos via custom ACT tables (or DVE "
+                               "polynomial), rotate-half = 2 DVE muls + "
+                               "add per pair. Engine: SP + ACT + DVE."),
+    "rope_quantize_kernel": KernelSpec("rope_quantize_kernel", "rope_quant", "ops.hip",
+                                       "rope q/k + per-head E4M3 quant of q",
+                                       needs="rope chain + per-head max "
+                                       "reduce + E4M3 encode of q (k stays "
+                                       "bf16). Engine: SP + ACT + DVE."),
+    "embed_kernel": KernelSpec("embed_kernel", "gather", "ops.hip",
+                                "row gather by token index",
+                                needs="pool-indirect gather (op218/op167 + "
+                                "op83 + op3) device-proven (memory 34) but "
+                                "not emitted. Engine: Pool + DVE."),
     # attention.hip - quantize helpers used by projection's run()
     "quantize_kernel": KernelSpec("quantize_kernel", "quantize", "attention.hip"),
     "conversion_kernel": KernelSpec("conversion_kernel", "quantize", "attention.hip"),
 }
+
+@dataclass(frozen=True)
+class OpWire:
+    """Op-kind -> class-A emitter binding (Phase 4 wiring table).
+
+    Covers ops.hip host wrappers plus dequant/softmax, which are host-level
+    ops of the qtip/attention paths rather than ops.hip kernels.
+    """
+
+    op: str
+    emitter: str | None          # class-A emitter, None = unimplemented
+    needs: str = ""               # emitter work required when unimplemented
+
+
+OPS_WIRE: dict[str, OpWire] = {
+    # --- wired to existing class-A emitters (device-proven) ---
+    "rmsnorm": OpWire("rmsnorm", "emit_rmsnorm"),
+    "scale": OpWire("scale", "emit_elementwise"),
+    "dequant": OpWire("dequant", "emit_dequant"),
+    "softmax": OpWire("softmax", "emit_softmax"),
+    # --- unimplemented: no class-A emitter yet (design doc section 8) ---
+    "rmsnorm_quant": OpWire("rmsnorm_quant", None,
+        "emit_rmsnorm + quantize direction: DVE row-max reduce (op66 max "
+        "twin) + E4M3 encode (BITVEC op81/83 or ACT LUT) + scale writeback. "
+        "Engine: DVE + ACT."),
+    "add": OpWire("add", None,
+        "DVE ADD (op65 arith twin; ALU code next to MUL 0x8006 - probe "
+        "required) + state staged as both input and output. "
+        "Read-modify-write on one buffer races (memory 35) -> ping-pong dst "
+        "buffers. Engine: DVE."),
+    "scaled_add": OpWire("scaled_add", None,
+        "MUL + ADD chain: two DVE passes with ping-pong buffers, or one "
+        "fused pass if the DVE ALU supports mul-then-add. Engine: DVE."),
+    "silu": OpWire("silu", None,
+        "silu(x) = x/(1+exp(-x)): ACT exp pass on gate (exp LUT exists - "
+        "softmax uses it) -> DVE add-1 -> DVE div -> DVE mul by up. "
+        "Engine: ACT + DVE. Alt: custom ACT function table."),
+    "silu_quant": OpWire("silu_quant", None,
+        "silu chain + DVE row-max reduce (op66 max) + E4M3 encode "
+        "(BITVEC op81/83 or ACT LUT) + scale writeback. Engine: DVE + ACT."),
+    "rope": OpWire("rope", None,
+        "positions input + angle = pos * theta^(-2d/128): pow via exp/log "
+        "LUT, sincos via custom ACT tables (or DVE polynomial), rotate-half "
+        "= 2 DVE muls + add per pair. Engine: SP + ACT + DVE."),
+    "rope_quant": OpWire("rope_quant", None,
+        "rope chain + per-head max reduce + E4M3 encode of q (k stays "
+        "bf16). Engine: SP + ACT + DVE."),
+    "gather": OpWire("gather", None,
+        "pool-indirect gather (op218/op167 + op83 + op3) device-proven "
+        "(memory 34) but not emitted. Engine: Pool + DVE."),
+}
+
+
+def wire_op(op: str) -> OpWire:
+    """Look up an op's emitter binding; unknown op fails loudly."""
+    try:
+        return OPS_WIRE[op]
+    except KeyError:
+        raise RuntimeError(
+            f"hip_frontend: op {op!r} not in OPS_WIRE (registry must be "
+            f"updated with the .hip source)") from None
+
 
 _KERNEL_RE = re.compile(
     r"__global__\s+void\s+(?:__launch_bounds__\([^)]*\)\s*)?(\w+)\s*\(", re.DOTALL)
@@ -330,6 +457,35 @@ def extract_launches(src: str) -> list[tuple]:
     return out
 
 
+# ops.hip host wrappers: each launches one kernel; the wrapper name is the
+# unit of analysis (design doc 4.1 step 5). Maps to the OPS_WIRE op kind.
+_OPS_HIP_WRAPPERS = {
+    "cast_scaled": "scale",
+    "rms_norm": "rmsnorm",
+    "rms_norm_quantized": "rmsnorm_quant",
+    "residual_add_scaled": "scaled_add",
+    "rope_quantize": "rope_quant",
+    "residual_add": "add",
+    "silu_multiply": "silu",
+    "silu_multiply_quantized": "silu_quant",
+    "rope": "rope",
+    "embed": "gather",
+    "select_rows": "gather",
+}
+
+
+def extract_ops_hip_ops(src: str) -> list[HipOp]:
+    """ops.hip host wrappers present in the source -> op list (fail loud)."""
+    found = {}
+    for fn, op in _OPS_HIP_WRAPPERS.items():
+        if re.search(rf"\bvoid\s+{fn}\s*\(", src):
+            found[fn] = op
+    if not found:
+        raise RuntimeError("ops.hip: no known host wrappers found - parser "
+                           "needs updating")
+    return [HipOp(kind=op) for op in found.values()]
+
+
 def parse_hip_file(path: str | Path) -> ParseResult:
     path = Path(path)
     src = path.read_text()
@@ -343,6 +499,8 @@ def parse_hip_file(path: str | Path) -> ParseResult:
     if path.name == "projection.hip":
         ops.append(extract_run_ops(src))
         launches = extract_launches(src)
+    elif path.name == "ops.hip":
+        ops = extract_ops_hip_ops(src)
     return ParseResult(file=str(path), kernels=kernels, ops=ops,
                        geometries=geometries, launches=launches)
 
@@ -365,6 +523,7 @@ class EmitPlan:
     shapes: dict            # M, K, N (for guards / reporting)
     merge: dict | None = None   # split-K: {"kind": "sum", "parts": int}
     epilogue: str = "fold"      # "fold" (xs pre-scaled into x) | "op" (elementwise row scale)
+    op: str = ""                 # Phase 4: op kind for single-op plans
 
 
 # Shapes the synth matmul emitter is device-proven for (design doc 4.4 /
@@ -528,13 +687,34 @@ def build_splitk_plan(
                   "widths": widths}
 
 
+def merge_partials(partials) -> np.ndarray:
+    """Split-K merge: sum the partition partials (merge_projection math).
+
+    Accepts f32 arrays or paths to raw f32 out0 files (one per partition,
+    merge order). Returns the summed [M, N] f32 array. The epilogue
+    (xs * bs * ws) is already folded into the partitions by
+    build_splitk_plan, so the merge is a plain sum. A device-side multi-input
+    add needs a DVE ADD op that is not yet decoded (design doc risk #4);
+    device-validated host-side merge: 2 partitions of K=1024, maxdiff
+    9.775e-06 vs numpy (trn1, target < 1e-4).
+    """
+    total = None
+    for p in partials:
+        a = np.asarray(p, dtype=np.float32) if isinstance(p, np.ndarray) \
+            else np.fromfile(p, dtype=np.float32)
+        total = a.copy() if total is None else total + a
+    assert total is not None, "merge_partials: no partials"
+    return total
+
+
 def execute_splitk_plan(plan: EmitPlan, outdir: str | Path,
                         name: str = "proj") -> list[dict]:
     """Emit one NEFF per split-K partition; write each partition's raw inputs.
 
     Returns a list of {"neff", "in0", "in1", "M", "K", "N"} (one per partition,
-    in merge order). The driver runs each and sums the partials (the merge);
-    a device-side multi-input add needs a DVE ADD op that is not yet decoded.
+    in merge order). The driver runs each and sums the partials with
+    merge_partials() (the merge); a device-side multi-input add needs a DVE
+    ADD op that is not yet decoded.
     """
     import lift_hip
     out = Path(outdir)
@@ -603,3 +783,195 @@ def execute_plan(plan: EmitPlan, outdir: str | Path, name: str = "proj") -> dict
         {"emitter": "emit_matmul_synth", "neff": mm_neff, "in0": mm_in0, "in1": mm_in1},
         {"emitter": "emit_elementwise", "neff": ew_neff, "in0": None, "in1": ew_in1},
     ]}
+
+# --------------------------------------------------------------------------
+# Phase 4: ops.hip primitives -> existing class-A emitters
+#
+# rms_norm   -> emit_rmsnorm      (rms_synth.VALIDATED: (M,128), M 128..512)
+# cast       -> emit_elementwise  (y = scale*x*w; n <= ~524160)
+# dequant    -> emit_dequant      (deq_synth.VALIDATED: M{64,128} x K family)
+# softmax    -> emit_softmax      (sf_synth.VALIDATED: 8 shapes)
+#
+# Ops WITHOUT an emitter (residual/silu/rope/embed/*_quantize) are registered
+# as unimplemented: build_op_plan raises UnimplementedOpError naming the
+# emitter work each needs (OPS_WIRE[*].needs, design doc section 8).
+# --------------------------------------------------------------------------
+
+
+def _rms_domain() -> set:
+    import rms_synth
+    return set(rms_synth.VALIDATED)
+
+
+def _softmax_domain() -> set:
+    import sf_synth
+    return set(sf_synth.VALIDATED)
+
+
+def _dequant_domain() -> set:
+    import deq_synth
+    return set(deq_synth.VALIDATED)
+
+
+def build_rmsnorm_plan(M: int, K: int, eps: float = 1e-6,
+                       x: np.ndarray | None = None) -> tuple[EmitPlan, dict]:
+    """norm_kernel / rms_norm -> emit_rmsnorm (unweighted form).
+
+    y = x * rsqrt(mean(x^2, axis=-1) + eps). The per-column weight w[d] of
+    norm_kernel is NOT in emit_rmsnorm; compose it with emit_elementwise
+    (memory 24: rms + g-mul PASS 1.8e-07). x: [M, K] f32 (default: seeded).
+    """
+    if (M, K) not in _rms_domain():
+        raise ValueError(f"hip_frontend: rmsnorm ({M},{K}) outside "
+                         f"emit_rmsnorm domain {sorted(_rms_domain())}")
+    if x is None:
+        rng = np.random.default_rng(0)
+        x = rng.standard_normal((M, K)).astype(np.float32)
+    x = np.ascontiguousarray(np.asarray(x, dtype=np.float32))
+    assert x.shape == (M, K), f"x shape {x.shape} != ({M},{K})"
+    xf = x.astype(np.float64)
+    y_ref = (xf * (1.0 / np.sqrt((xf * xf).mean(axis=1, keepdims=True) + eps))
+             ).astype(np.float32)
+    step = EmitStep(emitter="emit_rmsnorm", args={"M": M, "K": K, "eps": eps},
+                    tensors={"input0": x})
+    plan = EmitPlan(steps=[step], shapes={"M": M, "K": K}, op="rmsnorm")
+    return plan, {"x": x, "y_ref": y_ref, "eps": eps}
+
+
+def build_cast_plan(n: int, x: np.ndarray, w: np.ndarray | None = None,
+                    scale: float = 1.0) -> tuple[EmitPlan, dict]:
+    """cast_kernel / cast_scaled -> emit_elementwise (y = scale*x*w).
+
+    cast_scaled's y = bf16(x * scale[i%width]) maps to emit_elementwise with
+    w = the per-column scale tiled to n and scale = 1.0 (the bf16 cast is a
+    host boundary cast - design doc risk #7). x, w: [n] f32.
+    """
+    if n <= 0 or (n + 127) // 128 > 4095:
+        raise ValueError(f"hip_frontend: cast n={n} outside emit_elementwise "
+                         f"range (1..~524160)")
+    x = np.ascontiguousarray(np.asarray(x, dtype=np.float32).ravel())
+    assert x.shape == (n,), f"x shape {x.shape} != ({n},)"
+    if w is None:
+        w = np.ones(n, np.float32)
+    w = np.ascontiguousarray(np.asarray(w, dtype=np.float32).ravel())
+    assert w.shape == (n,), f"w shape {w.shape} != ({n},)"
+    y_ref = (x.astype(np.float64) * w.astype(np.float64)
+             * np.float64(scale)).astype(np.float32)
+    step = EmitStep(emitter="emit_elementwise", args={"n": n, "scale": scale},
+                    tensors={"input0": x, "input1": w})
+    plan = EmitPlan(steps=[step], shapes={"n": n}, op="scale")
+    return plan, {"x": x, "w": w, "y_ref": y_ref, "scale": scale}
+
+
+def build_dequant_plan(M: int, K: int, q: np.ndarray,
+                       s: np.ndarray) -> tuple[EmitPlan, dict]:
+    """dequant -> emit_dequant (y = q.cast(f32) * s[col]).
+
+    q: u8 [M, K] quantized weights; s: f32 [K] per-column scale.
+    """
+    if (M, K) not in _dequant_domain():
+        raise ValueError(f"hip_frontend: dequant ({M},{K}) outside "
+                         f"emit_dequant domain {sorted(_dequant_domain())}")
+    q = np.ascontiguousarray(np.asarray(q, dtype=np.uint8))
+    s = np.ascontiguousarray(np.asarray(s, dtype=np.float32).ravel())
+    assert q.shape == (M, K), f"q shape {q.shape} != ({M},{K})"
+    assert s.shape == (K,), f"s shape {s.shape} != ({K},)"
+    y_ref = (q.astype(np.float32).astype(np.float64)
+             * s.astype(np.float64)[None, :]).astype(np.float32)
+    step = EmitStep(emitter="emit_dequant", args={"M": M, "K": K},
+                    tensors={"input0": q, "input1": s})
+    plan = EmitPlan(steps=[step], shapes={"M": M, "K": K}, op="dequant")
+    return plan, {"q": q, "s": s, "y_ref": y_ref}
+
+
+def build_softmax_plan(M: int, K: int,
+                       x: np.ndarray | None = None) -> tuple[EmitPlan, dict]:
+    """softmax -> emit_softmax (rowwise, axis=-1).
+
+    x: [M, K] f32 (default: seeded). y_ref computed in f64 for a tight
+    reference (device uses the exp LUT; maxdiff ~1e-6, memory 56).
+    """
+    if (M, K) not in _softmax_domain():
+        raise ValueError(f"hip_frontend: softmax ({M},{K}) outside "
+                         f"emit_softmax domain {sorted(_softmax_domain())}")
+    if x is None:
+        rng = np.random.default_rng(1)
+        x = rng.standard_normal((M, K)).astype(np.float32)
+    x = np.ascontiguousarray(np.asarray(x, dtype=np.float32))
+    assert x.shape == (M, K), f"x shape {x.shape} != ({M},{K})"
+    xf = x.astype(np.float64)
+    e = np.exp(xf - xf.max(axis=1, keepdims=True))
+    y_ref = (e / e.sum(axis=1, keepdims=True)).astype(np.float32)
+    step = EmitStep(emitter="emit_softmax", args={"M": M, "K": K},
+                    tensors={"input0": x})
+    plan = EmitPlan(steps=[step], shapes={"M": M, "K": K}, op="softmax")
+    return plan, {"x": x, "y_ref": y_ref}
+
+
+_OP_BUILDERS = {
+    "rmsnorm": lambda p: build_rmsnorm_plan(p["M"], p["K"], p.get("eps", 1e-6),
+                                            p.get("x")),
+    "scale": lambda p: build_cast_plan(p["n"], p["x"], p.get("w"),
+                                       p.get("scale", 1.0)),
+    "dequant": lambda p: build_dequant_plan(p["M"], p["K"], p["q"], p["s"]),
+    "softmax": lambda p: build_softmax_plan(p["M"], p["K"], p.get("x")),
+}
+
+
+def build_op_plan(op: str, **params) -> tuple[EmitPlan, dict]:
+    """Dispatch an op kind to its plan builder; unimplemented ops raise.
+
+    op: a key of OPS_WIRE. params: builder kwargs (M/K/n/x/q/s/eps/scale/w).
+    """
+    w = wire_op(op)
+    if w.emitter is None:
+        raise UnimplementedOpError(
+            f"hip_frontend: op {op!r} has no class-A emitter yet. "
+            f"Emitter work required: {w.needs}")
+    try:
+        builder = _OP_BUILDERS[op]
+    except KeyError:
+        raise RuntimeError(
+            f"hip_frontend: op {op!r} wired to {w.emitter} but has no plan "
+            f"builder (add one to _OP_BUILDERS)") from None
+    return builder(params)
+
+
+# Raw input file layout per emitter (name -> dtype). execute_op_plan writes
+# each tensor as raw bytes in this order; sizes come from the emitter's
+# def.json (rmsnorm/softmax input0 = M*K*4; dequant input0 = M*K u8,
+# input1 = K*4; elementwise input0/1 = n*4).
+_OP_INPUT_DTYPES = {
+    "emit_rmsnorm": {"input0": "f32"},
+    "emit_softmax": {"input0": "f32"},
+    "emit_dequant": {"input0": "u8", "input1": "f32"},
+    "emit_elementwise": {"input0": "f32", "input1": "f32"},
+    "emit_matmul_synth": {"input0": "f32", "input1": "f32"},
+}
+_DTYPE_NP = {"f32": np.float32, "u8": np.uint8}
+
+
+def execute_op_plan(plan: EmitPlan, outdir: str | Path,
+                    name: str = "op") -> dict:
+    """Emit a single-step ops plan; write neff + raw inputs.
+
+    Returns {"neff": path, "inputs": {name: path}, "dtypes": {name: dtype}}.
+    The driver feeds these to neurond/neuronctl (input order = input0,
+    input1, ...) and compares out0 against the plan's y_ref.
+    """
+    import lift_hip
+    assert len(plan.steps) == 1, "execute_op_plan handles single-step plans"
+    step = plan.steps[0]
+    out = Path(outdir)
+    out.mkdir(parents=True, exist_ok=True)
+    fn = getattr(lift_hip, step.emitter)
+    neff = fn(outdir=out, name=name, **step.args)
+    dtypes = _OP_INPUT_DTYPES[step.emitter]
+    inputs = {}
+    for iname, dt in dtypes.items():
+        t = step.tensors[iname]
+        p = out / iname
+        p.write_bytes(np.ascontiguousarray(t, _DTYPE_NP[dt]).tobytes())
+        inputs[iname] = p
+    return {"neff": neff, "inputs": inputs, "dtypes": dtypes,
+            "op": plan.op, "shapes": plan.shapes}

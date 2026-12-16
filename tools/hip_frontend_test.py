@@ -345,15 +345,136 @@ def build_test_splitk(outdir: Path, M: int = 64, K: int = 1024,
     return manifest
 
 
+def test_ops_wiring() -> None:
+    """Phase 4: ops.hip parse -> OPS_WIRE coverage + plan builders + guards."""
+    res = hf.parse_hip_file(REPO / "runtime/src/ops.hip")
+    kinds = {op.kind for op in res.ops}
+    expected = {"scale", "rmsnorm", "rmsnorm_quant", "add", "scaled_add",
+                "silu", "silu_quant", "rope", "rope_quant", "gather"}
+    if not expected.issubset(kinds):
+        fail(f"ops.hip ops missing: {expected - kinds}")
+    # every parsed op kind has a wire entry
+    for k in kinds:
+        hf.wire_op(k)
+    # wired ops bind to class-A emitters
+    wired = {op: w.emitter for op, w in hf.OPS_WIRE.items() if w.emitter}
+    if wired != {"rmsnorm": "emit_rmsnorm", "scale": "emit_elementwise",
+                 "dequant": "emit_dequant", "softmax": "emit_softmax"}:
+        fail(f"unexpected wired set: {wired}")
+    # unimplemented ops raise UnimplementedOpError with a needs message
+    for op in ("add", "scaled_add", "silu", "silu_quant", "rope",
+               "rope_quant", "gather", "rmsnorm_quant"):
+        try:
+            hf.build_op_plan(op, M=128, K=128)
+        except hf.UnimplementedOpError as e:
+            if "Emitter work required" not in str(e):
+                fail(f"unimplemented error lacks needs: {e}")
+        else:
+            fail(f"op {op} should be unimplemented")
+    # plan builders: y_ref vs independent numpy
+    rng = np.random.default_rng(7)
+    M, K = 128, 128
+    x = rng.standard_normal((M, K)).astype(np.float32)
+    plan, ref = hf.build_rmsnorm_plan(M, K, eps=1e-6, x=x)
+    xf = x.astype(np.float64)
+    y = (xf / np.sqrt((xf * xf).mean(axis=1, keepdims=True) + 1e-6)).astype(np.float32)
+    if np.abs(y - ref["y_ref"]).max() > 0:
+        fail("rmsnorm y_ref mismatch")
+    n = 1024
+    xc = rng.standard_normal(n).astype(np.float32)
+    wc = (0.5 + rng.random(n)).astype(np.float32)
+    plan, ref = hf.build_cast_plan(n, xc, wc, scale=2.0)
+    y = (xc * wc * 2.0).astype(np.float32)
+    if np.abs(y - ref["y_ref"]).max() > 1e-5:
+        fail("cast y_ref mismatch")
+    q = rng.integers(0, 256, (M, K)).astype(np.uint8)
+    s = (0.25 + rng.random(K)).astype(np.float32)
+    plan, ref = hf.build_dequant_plan(M, K, q, s)
+    y = (q.astype(np.float32) * s[None, :]).astype(np.float32)
+    if np.abs(y - ref["y_ref"]).max() > 0:
+        fail("dequant y_ref mismatch")
+    plan, ref = hf.build_softmax_plan(M, K, x=x)
+    xf = x.astype(np.float64)
+    e = np.exp(xf - xf.max(axis=1, keepdims=True))
+    y = (e / e.sum(axis=1, keepdims=True)).astype(np.float32)
+    if np.abs(y - ref["y_ref"]).max() > 1e-6:
+        fail("softmax y_ref mismatch")
+    # domain guards
+    try:
+        hf.build_rmsnorm_plan(64, 64)
+    except ValueError:
+        pass
+    else:
+        fail("rmsnorm (64,64) should raise")
+    try:
+        hf.build_softmax_plan(128, 192)
+    except ValueError:
+        pass
+    else:
+        fail("softmax (128,192) should raise")
+    print(f"[ops] {len(res.ops)} ops parsed, {len(wired)} wired, "
+          f"{len(hf.OPS_WIRE) - len(wired)} unimplemented, builders OK")
+
+
+def build_test_ops(outdir: Path) -> dict:
+    """Phase 4: emit the wired ops for device validation.
+
+    rmsnorm (128,128), dequant (128,128), softmax (128,128), cast (n=1024):
+    all inside device-validated emitter domains. Writes per-op dirs with
+    neff + raw inputs + y_ref.npy + manifest.json for the device driver.
+    """
+    rng = np.random.default_rng(42)
+    M, K = 128, 128
+    ops_out = {}
+    # rmsnorm
+    x = rng.standard_normal((M, K)).astype(np.float32)
+    plan, ref = hf.build_rmsnorm_plan(M, K, eps=1e-6, x=x)
+    r = hf.execute_op_plan(plan, outdir / "rmsnorm", name="rms")
+    np.save(outdir / "rmsnorm" / "y_ref.npy", ref["y_ref"])
+    ops_out["rmsnorm"] = r
+    # dequant
+    q = rng.integers(0, 256, (M, K)).astype(np.uint8)
+    s = (0.25 + rng.random(K)).astype(np.float32)
+    plan, ref = hf.build_dequant_plan(M, K, q, s)
+    r = hf.execute_op_plan(plan, outdir / "dequant", name="deq")
+    np.save(outdir / "dequant" / "y_ref.npy", ref["y_ref"])
+    ops_out["dequant"] = r
+    # softmax
+    x = rng.standard_normal((M, K)).astype(np.float32)
+    plan, ref = hf.build_softmax_plan(M, K, x=x)
+    r = hf.execute_op_plan(plan, outdir / "softmax", name="smax")
+    np.save(outdir / "softmax" / "y_ref.npy", ref["y_ref"])
+    ops_out["softmax"] = r
+    # cast (elementwise scale)
+    n = 1024
+    xc = rng.standard_normal(n).astype(np.float32)
+    wc = (0.5 + rng.random(n)).astype(np.float32)
+    plan, ref = hf.build_cast_plan(n, xc, wc, scale=2.0)
+    r = hf.execute_op_plan(plan, outdir / "cast", name="cast")
+    np.save(outdir / "cast" / "y_ref.npy", ref["y_ref"])
+    ops_out["cast"] = r
+    manifest = {"maxdiff_target": MAXDIFF_TARGET,
+                "ops": {k: {"neff": str(v["neff"]),
+                            "inputs": {n2: str(p) for n2, p in v["inputs"].items()},
+                            "dtypes": v["dtypes"]}
+                        for k, v in ops_out.items()}}
+    (outdir / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    print(f"[ops-device] emitted {len(ops_out)} ops: "
+          f"{sorted(ops_out)} -> {outdir}")
+    return manifest
+
+
 def main() -> int:
     outdir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/hip_frontend_e2e")
     outdir.mkdir(parents=True, exist_ok=True)
     test_parser()
     test_codecs()
     test_reconstruct()
+    test_ops_wiring()
     build_test_projection(outdir)
     build_test_projection_op(outdir / "op")
     build_test_splitk(outdir / "splitk")
+    build_test_ops(outdir / "ops")
     print("ALL LOCAL TESTS PASS")
     return 0
 
