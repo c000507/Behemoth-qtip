@@ -274,6 +274,47 @@ def stack_prep(plan: Path, L: int):
     np.save(plan / "y_ref.npy", Hs[POS])
 
 
+def tp_prep(plan: Path, L: int):
+    """Tensor-parallel (TP=2) inputs: rank r gets the engine's own rank-r
+    shards (q/k/v/gate/up output columns, o/down input rows), its 4 KV heads'
+    caches, replicated norms; plus the same f64 full-model reference."""
+    import time
+    import block_stream as b
+    TPc = b.Cfg(H=H, NQ=NQ // TP, NKV=NKV // TP, S=S, I=I // TP, POS=POS, eps=EPS, theta=THETA)
+    rng = np.random.default_rng(2026)
+    tokens = rng.integers(1000, 131072, POS + 1)
+    Hs = bf16_rows(safetensor("model.embed_tokens.weight")[tokens]).astype(np.float64)
+    sizes = json.loads((plan / "sizes.json").read_text())
+    FFl = I // TP
+    for l in range(L):
+        t0 = time.time()
+        w = load_prepared(l)
+        f32v = lambda bb: bb.view(np.float32)
+        Wfull, g1, g2 = layer_codes(l)
+        Wf = {k_: deq(cd, sc) for k_, (cd, sc) in Wfull.items()}
+        out, K, V = forward_seq(Hs, Wf, g1, g2)
+        x0 = Hs[POS].astype(np.float32)
+        for r in range(TP):
+            Wr = {"q": (w[(r, 0)].reshape(H, -1), f32v(w[(r, 1)])), "k": (w[(r, 4)].reshape(H, -1), f32v(w[(r, 5)])),
+                  "v": (w[(r, 6)].reshape(H, -1), f32v(w[(r, 7)])), "o": (w[(r, 2)].reshape(-1, H), f32v(w[(r, 3)])),
+                  "g": (untile(w[(r, 8)], H, FFl), f32v(w[(r, 9)])), "u": (untile(w[(r, 10)], H, FFl), f32v(w[(r, 11)])),
+                  "d": (untile(w[(r, 12)], FFl, H), f32v(w[(r, 13)]))}
+            hk = slice(r * NKV // TP, (r + 1) * NKV // TP)
+            Kc = K[hk, :POS].astype(np.float32)
+            Vc = V[hk, :POS].astype(np.float32)
+            for i, a_ in enumerate(b.assemble(TPc, x0, Kc, Vc, Wr, g1, g2, fp8=True, gdev=True)):
+                if i == 0 and l > 0:
+                    continue
+                name = f"L{l}_r{r}_{i}"
+                a_ = np.ascontiguousarray(a_)
+                assert a_.nbytes == sizes[name], (name, a_.nbytes, sizes[name])
+                a_.tofile(plan / f"{name}.bin")
+        Hs = out
+        del Wf, Wfull, w
+        print(f"layer {l}: {time.time() - t0:.1f} s", flush=True)
+    np.save(plan / "y_ref.npy", Hs[POS])
+
+
 def stack_post(plan: Path, out: Path):
     y_ref = np.load(plan / "y_ref.npy")
     normf = bf16_rows(safetensor("model.norm.weight"))
@@ -288,7 +329,7 @@ def stack_post(plan: Path, out: Path):
     Lr = logits(y_ref)
     top_ref = np.argsort(-Lr)[:10]
     print(f"reference after the stack: top-5 {top_ref[:5].tolist()}, |y|max {np.abs(y_ref).max():.3f}")
-    for name in ("YS", "CYS"):
+    for name in ("YS", "CYS", "YTP"):
         p_ = out / name
         if not p_.exists():
             print(name, "missing"); continue
@@ -309,6 +350,9 @@ def stack_post(plan: Path, out: Path):
 if __name__ == "__main__":
     if sys.argv[1] == "stack-prep":
         stack_prep(Path(sys.argv[2]), int(sys.argv[3]))
+        sys.exit(0)
+    if sys.argv[1] == "tp-prep":
+        tp_prep(Path(sys.argv[2]), int(sys.argv[3]))
         sys.exit(0)
     if sys.argv[1] == "stack-post":
         stack_post(Path(sys.argv[2]), Path(sys.argv[3]))
