@@ -35,9 +35,9 @@ def cfg():
     return b.Cfg(H=H, NQ=NQ, NKV=NKV, S=S, I=I, POS=POS, eps=EPS, theta=THETA)
 
 
-def load_prepared():
+def load_prepared(layer=0):
     w = {}
-    with open(f"{B18}/prepared/model-layer-00000.bin", "rb") as f:
+    with open(f"{B18}/prepared/model-layer-{layer:05d}.bin", "rb") as f:
         assert f.read(8) == b"BSHD0001"
         n = struct.unpack("<I", f.read(4))[0]
         entries = [struct.unpack("<IIQ", f.read(16)) for _ in range(n)]
@@ -51,9 +51,9 @@ def untile(t, K, N):
     return t.reshape(K // 512, N // 1024, 128, 4, 1024).transpose(0, 3, 2, 1, 4).reshape(K, N)
 
 
-def layer_codes():
+def layer_codes(layer=0):
     """-> {name: (codes uint8 [K, N], scale f32 [N])}, g1, g2 (full layer, TP ranks joined)."""
-    w = load_prepared()
+    w = load_prepared(layer)
     f32 = lambda b: b.view(np.float32)
     out = {}
     q = [(w[(r, 0)].reshape(H, -1), f32(w[(r, 1)])) for r in range(TP)]
@@ -207,7 +207,112 @@ def post(plan: Path, out: Path):
             print(f"{name}: new k/v rows rel-L2 {np.linalg.norm(kv - kv_ref) / np.linalg.norm(kv_ref):.3e}")
 
 
+def forward_seq(Hs, Wf, g1, g2):
+    """f64 causal forward of one layer over all T tokens -> (out [T, H], k, v [NKV, T, D])."""
+    T = Hs.shape[0]
+    xn = rms(Hs, g1)
+    q = rope((xn @ Wf["q"]).reshape(T, NQ, D), np.arange(T))
+    k = rope((xn @ Wf["k"]).reshape(T, NKV, D), np.arange(T))
+    v = (xn @ Wf["v"]).reshape(T, NKV, D)
+    G = NQ // NKV
+    a = np.zeros((T, NQ, D))
+    causal = np.tril(np.ones((T, T), bool))
+    for h in range(NQ):
+        j = h // G
+        sc = q[:, h] @ k[:, j].T / np.sqrt(D)
+        sc = np.where(causal, sc, -np.inf)
+        p = np.exp(sc - sc.max(1, keepdims=True))
+        a[:, h] = (p / p.sum(1, keepdims=True)) @ v[:, j]
+    h1 = Hs + a.reshape(T, -1) @ Wf["o"]
+    hn = rms(h1, g2)
+    gg, uu = hn @ Wf["g"], hn @ Wf["u"]
+    return h1 + (gg / (1 + np.exp(-gg)) * uu) @ Wf["d"], k.transpose(1, 0, 2), v.transpose(1, 0, 2)
+
+
+def stack_prep(plan: Path, L: int):
+    """Inputs of L consecutive real layers + the f64 reference of the decode
+    token after L layers (context caches = reference k/v of tokens 0..POS-1)."""
+    import time
+    import block_stream as b
+    c = cfg()
+    rng = np.random.default_rng(2026)
+    tokens = rng.integers(1000, 131072, POS + 1)
+    Hs = bf16_rows(safetensor("model.embed_tokens.weight")[tokens]).astype(np.float64)   # [T, H]
+    sizes = json.loads((plan / "sizes.json").read_text())
+    ang = POS * THETA ** (-np.arange(0, D, 2, dtype=np.float64) / D)
+    for l in range(L):
+        t0 = time.time()
+        W8, g1, g2 = layer_codes(l)
+        assert max(int((cd & 0x7F).max()) for cd, _ in W8.values()) < 0x78
+        Wf = {k_: deq(cd, sc) for k_, (cd, sc) in W8.items()}
+        out, K, V = forward_seq(Hs, Wf, g1, g2)
+        Kc, Vc = K[:, :POS].astype(np.float32), V[:, :POS].astype(np.float32)
+        x0 = Hs[POS].astype(np.float32)
+        for i, a_ in enumerate(b.assemble(c, x0, Kc, Vc, W8, g1, g2, fp8=True, gdev=True)):
+            if l > 0 and i == 0:
+                continue                                    # layer input comes from the device chain
+            name = f"L{l}_p8_{i}"
+            a_ = np.ascontiguousarray(a_)
+            assert a_.nbytes == sizes[name], (name, a_.nbytes, sizes[name])
+            a_.tofile(plan / f"{name}.bin")
+        extra = {"c_g1": g1, "c_g2": g2, "c_kc": Kc, "c_vc": Vc,
+                 "c_wsq": np.concatenate([W8["q"][1] / np.sqrt(D), W8["k"][1], W8["v"][1]]),
+                 "c_wso": W8["o"][1], "c_wsg": W8["g"][1], "c_wsu": W8["u"][1], "c_wsd": W8["d"][1]}
+        if l == 0:
+            extra["c_x"] = x0
+        for k_, v_ in extra.items():
+            v_ = np.ascontiguousarray(np.asarray(v_, np.float32))
+            name = f"L{l}_{k_}"
+            assert v_.nbytes == sizes[name], (name, v_.nbytes, sizes[name])
+            v_.tofile(plan / f"{name}.bin")
+        Hs = out
+        del Wf, W8
+        print(f"layer {l}: inputs + reference {time.time() - t0:.1f} s, |h|max {np.abs(Hs[POS]).max():.3f}",
+              flush=True)
+    for nm, v_ in (("c_c", np.cos(ang)), ("c_s", np.sin(ang))):
+        np.asarray(v_, np.float32).tofile(plan / f"{nm}.bin")
+    np.save(plan / "y_ref.npy", Hs[POS])
+
+
+def stack_post(plan: Path, out: Path):
+    y_ref = np.load(plan / "y_ref.npy")
+    normf = bf16_rows(safetensor("model.norm.weight"))
+    head = safetensor("lm_head.weight")
+
+    def logits(y):
+        h = rms(np.asarray(y, np.float64)[None], normf)[0].astype(np.float32)
+        o = np.empty(head.shape[0], np.float32)
+        for i in range(0, head.shape[0], 8192):
+            o[i:i + 8192] = bf16_rows(head[i:i + 8192]) @ h
+        return o
+    Lr = logits(y_ref)
+    top_ref = np.argsort(-Lr)[:10]
+    print(f"reference after the stack: top-5 {top_ref[:5].tolist()}, |y|max {np.abs(y_ref).max():.3f}")
+    for name in ("YS", "CYS"):
+        p_ = out / name
+        if not p_.exists():
+            print(name, "missing"); continue
+        y = np.fromfile(p_, np.float32)[:H]
+        if not np.isfinite(y).all():
+            print(name, "non-finite"); continue
+        Lg = logits(y)
+        top = np.argsort(-Lg)[:10]
+        print(f"{name:4s} y rel-L2 {np.linalg.norm(y - y_ref) / np.linalg.norm(y_ref):.3e} | logits rel-L2 "
+              f"{np.linalg.norm(Lg - Lr) / np.linalg.norm(Lr):.3e} maxabs {np.abs(Lg - Lr).max():.3e} | top1 "
+              f"{'==' if top[0] == top_ref[0] else '!='} top5 {len(set(top[:5]) & set(top_ref[:5]))}/5 "
+              f"top10 {len(set(top) & set(top_ref))}/10")
+    if (out / "YS").exists() and (out / "CYS").exists():
+        a_, c_ = np.fromfile(out / "YS", np.float32)[:H], np.fromfile(out / "CYS", np.float32)
+        print(f"ours vs neuronx-cc stack: y rel-L2 {np.linalg.norm(a_ - c_) / np.linalg.norm(c_):.3e}")
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "stack-prep":
+        stack_prep(Path(sys.argv[2]), int(sys.argv[3]))
+        sys.exit(0)
+    if sys.argv[1] == "stack-post":
+        stack_post(Path(sys.argv[2]), Path(sys.argv[3]))
+        sys.exit(0)
     if sys.argv[1] == "prep":
         prep(Path(sys.argv[2]))
     else:
