@@ -409,3 +409,4 @@ BOX: presigned PUT trick for big transfers (venv boto3 generate_presigned_url pu
 - Real layer: tools/real_layer.py + real_prep.py (box-side; data = /home/ubuntu/work/b18/prepared/model-layer-00000.bin + model/model-embed.safetensors). Devstral L0 fp8: ours 6.78 ms (2 graphs) vs cc fp8 2.98 ms, same error (y rel-L2 1.83e-2, logits top-10 10/10); cc f32 9.52 ms.
 - Numbers drift between box sessions (h2048 cc 898 -> 1131 us later): always compare within one session.
 - rows=True (weights-moving MLP): Devstral L0 in ONE graph, 2373 us vs cc fp8 2987 us (same error); slower than the transposed form at H<=2048 synthetic shapes.
+- real_stack.py: up to 28 real Devstral layers chained on ONE NeuronCore (32 fails: HBM alloc at layer 30); 2358-2360 us/layer vs cc 3003-3119; projected 40 layers 10.6 vs 8.0 tok/s single core.
