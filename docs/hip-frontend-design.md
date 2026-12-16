@@ -590,3 +590,25 @@ instructions 69286 -> 19127: the whole layer fits one graph.
 
 At small sizes the per-group copy + transposes cost more than they save;
 `rows` pays off once the weight-block count dominates (the real layer).
+
+### 12.2 Orientation auto-select, attention projections, real multi-layer stack (done)
+
+- `rows="auto"` (default): MLP projections with >= 1536 128x128 blocks use the
+  weights-moving orientation, q/k/v / o with >= 4096 (crossover sweep:
+  768 blocks transposed wins, 2048 rows wins). Same session vs neuronx-cc fp8:
+  H1024 142.3 vs 147.5 us, H2048 309.6 vs 340.9 us.
+- Devstral L0 with every projection in rows: 2354 us (MLP-only rows 2374 us)
+  vs neuronx-cc fp8 2983 us, identical numerics.
+- `tools/real_stack.py`: L consecutive real Devstral layers (fp8 checkpoint
+  codes), one NEFF for all layers, per-layer weight/KV buffers, the hidden
+  row handed on by an on-device copy; vs an f64 reference (causal forward of
+  the 128-token context, box-side) and a neuronx-cc stack chained the same way.
+
+| layers | ours per layer | ours stack | cc per layer | cc stack | final logits vs f64 (ours / cc) |
+|---|---|---|---|---|---|
+| 2 | 2357 us | 4.78 ms | 3004 us | 6.33 ms | rel-L2 3.05e-2 / 2.71e-2, top-10 10/10 / 10/10 |
+| 24 | 2358 us | 56.7 ms | 3103 us | 74.6 ms | rel-L2 3.36e-2 / 3.50e-2, top-10 10/10 / 9/10 |
+
+Projected 40 layers (layers only, one NeuronCore, batch 1, 128 context):
+ours 94.3 ms/token = 10.6 tokens/s, neuronx-cc 124.1 ms = 8.1 tokens/s.
+(The serving engine runs the same model TP=2 at ~17 tokens/s; this is one core.)
