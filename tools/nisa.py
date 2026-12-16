@@ -60,18 +60,18 @@ def act(src, dst, n, func, nch=128, wait=None, upd=None, scale=1.0, bias=0.0,
     return bytes(b)
 
 
-def _ve_pat(b, off, addr, num):
-    """DVE op66/op72 access pattern: addr u32, steps (1,1,1), nums (1, num, 1)."""
+def _ve_pat(b, off, addr, num, step=1):
+    """DVE op66/op72 access pattern: addr u32, steps (1,step,1), nums (1, num, 1)."""
     _put(b, off, 'I', addr)
-    _put(b, off + 4, 'hHH', 1, 1, 1)
+    _put(b, off + 4, 'hHH', 1, step, 1)
     _put(b, off + 10, 'HHH', 1, num, 1)
 
 
-def reduce(src, dst, n, alu, nch=128, wait=None, upd=None):
-    """TENSOR_REDUCE_ARITH: dst[p] = reduce_alu(src[p, 0:n]) (one f32 per partition)."""
+def reduce(src, dst, n, alu, nch=128, wait=None, upd=None, step=1):
+    """TENSOR_REDUCE_ARITH: dst[p] = reduce_alu(src[p, 0:n*step:step]) (one f32 per partition)."""
     b = bytearray(64)
     _head(b, 66, wait, upd)
-    _ve_pat(b, 12, src, n)
+    _ve_pat(b, 12, src, n, step)
     _put(b, 28, 'HH', 1, 1)
     b[32], b[33], b[34] = FP32, FP32, nch
     b[36], b[37] = alu, 2

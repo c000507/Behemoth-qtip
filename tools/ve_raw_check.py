@@ -91,6 +91,12 @@ def streams():
     out.append(("proj_res_synth 2x512x512", proj_res_synth.build(2, 512, 512)[0]["DVE0.bin"]))
     out.append(("glm_synth 2x512x512", glm_synth.build(2, 512, 512, 3e38)[0]["DVE0.bin"]))
     try:
+        import block_stream
+        for name, st in block_stream.dve_streams_for_check():
+            out.append((name, st))
+    except ImportError:
+        pass
+    try:
         import block_synth
         for name, st in block_synth.dve_streams_for_check():
             out.append((name, st))

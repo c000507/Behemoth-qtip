@@ -101,6 +101,17 @@ def p_dve_raw_chain(e, ve):
 
 
 x = np.tile(XV, (128, 1))
+_r = np.random.default_rng(5)
+xr = (np.exp(_r.uniform(-8, 8, (128, N))) * _r.choice([-1, 1], (128, N))).astype(np.float32)
+EXPMASK = float(np.frombuffer(np.uint32(0x7F800000).tobytes(), np.float32)[0])
+
+
+def p_recip_rand(e, ve):
+    ve.op(n.reciprocal, X, Y, N, ext=IN)
+
+
+def p_and_expmask(e, ve):
+    ve.op(n.ts, X, Y, N, 10, EXPMASK, n.ALU_BYPASS, 0.0, ext=IN)
 with np.errstate(all="ignore"):
     PROBES = {
         "pool_rsqrt": (p_pool_rsqrt, lambda ve: (n.SEM_POOL, 1), 1 / np.sqrt(x)),
@@ -115,12 +126,18 @@ with np.errstate(all="ignore"):
         "act_bias_ptr": (p_act_bias_ptr, ACT1, np.exp(x + x[:, 1:2])),
         "dve_ts_add_mul": (p_dve_ts, DVE_ALL, (x + 1) * 0.5),
         "dve_raw_chain": (p_dve_raw_chain, DVE_ALL, (x * x + x) * x * x),
+        "dve_recip_random": (p_recip_rand, DVE_ALL, 1 / xr),
+        "dve_and_expmask": (p_and_expmask, DVE_ALL, np.exp2(np.floor(np.log2(np.abs(xr))))),
     }
+
+
+RAND = ("dve_recip_random", "dve_and_expmask")
 
 
 def main(work: Path):
     p = ChainPlan(work / "plan")
     p.buf("x", init=x)
+    p.buf("xr", init=xr)
     for name, (body, final, _) in PROBES.items():
         streams, aset = program(body, final)
         sp = {"#comment": "none", "desc": [], "id": 0, "queue": "qSPSpillReload0",
@@ -129,7 +146,7 @@ def main(work: Path):
         shutil.copy(neff, p.root / f"{name}.neff")
         shutil.rmtree(p.root / f"_{name}")
         p.buf(f"y_{name}", 128 * N * 4)
-        p.step(p.root / f"{name}.neff", ["x"], [f"y_{name}"])
+        p.step(p.root / f"{name}.neff", ["xr" if name in RAND else "x"], [f"y_{name}"])
         p.out(f"y_{name}")
     p.write(iters=1)
     neffchain_run.run(p.root, work / "out", timeout=600)
@@ -140,7 +157,8 @@ def main(work: Path):
         except FileNotFoundError:
             print(f"{name:22s} NO OUTPUT"); ok = False; continue
         fin = np.isfinite(ref)
-        d = np.abs(y[fin] - ref[fin]).max() / max(np.abs(ref[fin]).max(), 1e-30)
+        d = (np.abs(y[fin] - ref[fin]) / np.maximum(np.abs(ref[fin]), 1e-30)).max() if name in RAND else \
+            np.abs(y[fin] - ref[fin]).max() / max(np.abs(ref[fin]).max(), 1e-30)
         good = d < 1e-3
         ok &= good
         print(f"{name:22s} rel {d:.2e} {'PASS' if good else 'FAIL'}  row0 {np.round(y[0], 4)}")
