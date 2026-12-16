@@ -639,3 +639,37 @@ gaps are hidden. Our pipeline leaves one core idle at every moment; the
 next lever is the same TP split (each core streams half the columns of
 q/k/v/gate/up and half the rows of o/down, then a 20 KB partial-sum
 exchange per projection pair).
+
+### 12.4 Two-core tensor parallel, 40 real layers (done)
+
+`tools/real_tp.py`: rank r = the serving engine's rank-r shards (16 q / 4 kv
+heads, gate/up output columns, o/down input rows), own KV heads, replicated
+norms. Per layer: attention halves on both cores concurrently (neffchain
+`par`), host all-reduce `h1 = A0 + A1 - x` (`hlin`), MLP halves concurrently,
+host all-reduce `y = B0 + B1 - h1`. Same prompt and f64 reference as 12.3.
+
+| | per token | tokens/s | per layer |
+|---|---|---|---|
+| TP=2 (this) | 65.75 ms | 15.2 | 1644 us |
+| serial 2-core pipeline (12.3) | 94.6 ms | 10.6 | 2358 us |
+| serving engine (TP=2, NKI kernels, async) | ~58.7 ms | ~17 | ~1.2-1.3 ms device + host |
+
+Per-layer breakdown (5 in-chain iterations): attention half 314 us (max of
+the two cores), MLP half 1146 us (252 MB fp8 per core = ~220 GB/s, at the
+HBM read ceiling), two host exchanges 2 x 47 us = 95 us (2 device reads + 2
+writes of a 20 KB row each), remaining ~90 us = host-thread fan-out/join of
+the two concurrent launches (2 per layer). Compute 89 %, exchange 6 %,
+scheduling 5 %.
+
+Accuracy after 40 layers vs f64: y rel-L2 5.3e-2, logits rel-L2 9.1e-2,
+top-1 ==, top-5 4/5, top-10 10/10 (serial pipeline: 5.0e-2 / 8.2e-2, 9/10).
+
+What would close the rest (~7 ms/token to the engine): (1) async submission
+(queue the next launches while the host exchange runs) and persistent worker
+threads instead of per-group spawn (~90 us/layer); (2) device-side
+collectives (nrt collectives / cc_streams NEFFs, the engine's all-reduce is
+~2.5 us) instead of the 47 us host exchange; (3) the attention half (314 us)
+is launch- and small-op-bound - fusing it with the previous layer's MLP half
+is blocked only by the all-reduce between them, so (2) also enables one
+graph per core per layer. The exchange is not the bottleneck: the MLP weight
+stream is.
