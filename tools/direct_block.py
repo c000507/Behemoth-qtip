@@ -35,7 +35,8 @@ usage: python3 tools/direct_block.py WORKDIR [--no-cc] [--fuse-mlp]
               2 adds instead of 36 per-op containers.
   --fuse-qkv: q/k/v projection + rope as ONE graph (qkv_rope_synth) + 2
               device copies of the new k/v rows, instead of 26 containers.
-  --fuse:     both.
+  --fuse-o:   o-proj + residual as ONE graph (proj_res_synth) instead of 5.
+  --fuse:     all three.
 """
 import sys
 from pathlib import Path
@@ -114,7 +115,7 @@ def reference(m):
     return {"y": y[0], "h1": h1[0], "q": q, "k": k[0], "v": v[0], "a": a[0]}
 
 
-def build_direct(p: ChainPlan, m, fuse_mlp=False, fuse_qkv=False):
+def build_direct(p: ChainPlan, m, fuse_mlp=False, fuse_qkv=False, fuse_o=False):
     nc = p.neffs
     mm = nc.matmul(64, 512, 128)
     mul, add, silu = nc.mul(TILE), nc.add(TILE), nc.silu(TILE)
@@ -201,10 +202,18 @@ def build_direct(p: ChainPlan, m, fuse_mlp=False, fuse_qkv=False):
         p.step(mm, ["XN64", "Wv"], ["VO"])
         qv = "QV"
     p.step(sdpa, [qv, "KV", "VV"], ["AS"])
-    for j in range(H // 128):
-        p.view(f"OO{j}", "OB", j * 128 * F, T)
-        p.step(mm, ["AB", f"Wo{j}"], [f"OO{j}"])
-    p.step(add, ["X16", "O16"], ["H116"])
+    p.view("H12", "H1", 0, 2 * H * F)
+    if fuse_o:
+        # one graph: h1 = x + attn @ Wo (rows 0..1; row 0 = the token)
+        p.buf("Wo", init=m["Wo"])
+        p.view("AB2", "AB", 0, 2 * H * F)
+        p.view("X2", "X", 0, 2 * H * F)
+        p.step(nc.projres(2, NQ * D, H), ["AB2", "Wo", "X2"], ["H12"])
+    else:
+        for j in range(H // 128):
+            p.view(f"OO{j}", "OB", j * 128 * F, T)
+            p.step(mm, ["AB", f"Wo{j}"], [f"OO{j}"])
+        p.step(add, ["X16", "O16"], ["H116"])
     # ---- MLP half
     p.step(rmsg, ["H1", "G2"], ["HN0", "HN"])
     if fuse_mlp:
@@ -213,7 +222,6 @@ def build_direct(p: ChainPlan, m, fuse_mlp=False, fuse_qkv=False):
         mlp = nc.mlp(2, H, 512)
         add1k = nc.add(1024)
         p.view("HN2", "HN", 0, 2 * H * F)
-        p.view("H12", "H1", 0, 2 * H * F)
         for kp in range(I // 512):
             cs = slice(kp * 512, (kp + 1) * 512)
             p.buf(f"Fg{kp}", init=np.ascontiguousarray(m["Wg"][:, cs]))
@@ -302,11 +310,11 @@ def build_cc(p: ChainPlan, m):
     p.out("cy")
 
 
-def main(work: Path, with_cc=True, iters=20, fuse_mlp=False, fuse_qkv=False):
+def main(work: Path, with_cc=True, iters=20, fuse_mlp=False, fuse_qkv=False, fuse_o=False):
     m = make_model()
     ref = reference(m)
     p = ChainPlan(work / "plan")
-    build_direct(p, m, fuse_mlp=fuse_mlp, fuse_qkv=fuse_qkv)
+    build_direct(p, m, fuse_mlp=fuse_mlp, fuse_qkv=fuse_qkv, fuse_o=fuse_o)
     n_direct = p.nsteps()
     if with_cc:
         build_cc(p, m)
@@ -356,4 +364,5 @@ def main(work: Path, with_cc=True, iters=20, fuse_mlp=False, fuse_qkv=False):
 if __name__ == "__main__":
     sys.exit(main(Path(sys.argv[1]), with_cc="--no-cc" not in sys.argv,
                   fuse_mlp="--fuse-mlp" in sys.argv or "--fuse" in sys.argv,
-                  fuse_qkv="--fuse-qkv" in sys.argv or "--fuse" in sys.argv))
+                  fuse_qkv="--fuse-qkv" in sys.argv or "--fuse" in sys.argv,
+                  fuse_o="--fuse-o" in sys.argv or "--fuse" in sys.argv))

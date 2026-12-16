@@ -440,3 +440,58 @@ any future add chain.
 - `tools/hip_frontend.py` — `merge_partials()` (first-class host-side merge);
   `execute_splitk_plan` docstring points at it.
 - `docs/hip-frontend-design.md` — this section + risk #4 + status line.
+
+## 10. Phase 5 — direct-path decode block on trn1 (done, branch neff-direct)
+
+Goal: one transformer decode block through HIP-frontend emitters -> NEFF ->
+nrt with no neuronx-cc, correct vs numpy, timed against the neuronx-cc
+build of the same layer.
+
+Block (`tools/direct_block.py`): pre-norm, rms*g1 -> q/k/v -> rope -> sdpa
+over a 128-key KV cache -> o-proj -> +x -> rms*g2 -> SwiGLU -> +h1. H=512,
+4 q heads / 1 kv head (GQA 4:1), head dim 128 (rotate-half rope, theta 1e6),
+I=1024, eps 1e-6. Synthetic weights: per-column E4M3 codes dequantized to f32
+on the host (fp8-weight fallback; the native fp8 x fp8 matmul from
+`fp8_synth.py` runs on device but returns garbage: zeros/NaN, corr ~0).
+Shapes chosen to sit inside device-validated emitter domains: rmsg (128,512),
+matmul (64,512,128), ew/add/silu n=8192, sdpa (1,128,128,128).
+
+Runner: `tools/neurond/neffchain.cpp` (box) + `tools/neffchain_run.py`
+(local): loads every NEFF once, binds nrt tensor slices, runs the chain
+device-resident (no host round trip), then times N repetitions. Optional
+`plan/pre.sh` compiles the jax reference with neuronx-cc on the box.
+
+New ops (step 2):
+- rope (`tools/rope_synth.py`): rope(x) = x*C + rot(x)*S. rot() is a signed
+  column permutation folded into a second copy of the q/k weights (exact);
+  C/S are host sincos rows per position. Interface change vs ops.hip:
+  rope(x, xr, C, S). Wired: OPS_WIRE rope -> emit_rope, build_rope_plan.
+- GEMV M=1..16: zero-pad rows to the matmul synth domain (M=64); pad rows
+  stay exactly 0. rmsnorm_quant / silu_quant / rope_quant: still not done
+  (block stays f32).
+
+Fused graphs (step 3), all class A, built from the glm_synth instruction
+builders (`tools/glm_synth.py`, brought over from branch glm-nocc):
+- `qkv_rope_synth.py`: [rope(q)|rope(k)|v] = one graph (x^T transposes,
+  k-accumulated P^T tiles, DVE rope in transposed orientation, transposes
+  back). 82 us standalone, maxabs 4.9e-07.
+- `proj_res_synth.py`: out = xres + a @ W (o-proj + residual).
+- `glm_synth.emit` with L=3e38: SwiGLU MLP per F=512 slice.
+- DEVICE FINDING: DVE does not interlock read-after-write between its own
+  consecutive ops; producers must bump SEM_DVE and consumers wait on it.
+
+Device results (trn1 i-0adbefb8af607c610, 20 iters, same session as the
+neuronx-cc build; y = block output vs f64 numpy):
+
+| variant | executes | y maxabs | latency |
+|---|---|---|---|
+| per-op containers | 71 | 1.76e-06 | 6.80 ms |
+| + fused MLP (`--fuse-mlp`) | 38 | 1.58e-06 | 3.46 ms |
+| + fused qkv+rope (`--fuse-mlp --fuse-qkv`) | 13 + 2 copies | 1.70e-06 | 1.26 ms |
+| + fused o-proj+residual (`--fuse`) | 9 + 2 copies | 1.70e-06 | 0.96 ms |
+| neuronx-cc (jax, same layer) | 1 | 2.65e-06 | 0.185 ms |
+
+Per execute ~60 us back-to-back on the same NEFF, ~100-130 us when the NEFF
+changes (model switch). The direct path is launch bound; parity needs the
+whole block in one graph (rms and sdpa inside the glm-style program:
+row reduce, rsqrt, exp/max/sum, reciprocal - not yet built).

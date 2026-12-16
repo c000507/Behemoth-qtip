@@ -65,6 +65,12 @@ class NeffCache:
         return self._get(f"qkvrope_{M}_{H}_{RT}_{VT}",
                          lambda d: qkv_rope_synth.emit(d, M, H, RT, VT, name="qkvrope"))
 
+    def projres(self, M, K, N):
+        """Fused out = xres + a @ W, ONE graph (tools/proj_res_synth.py)."""
+        import proj_res_synth
+        return self._get(f"projres_{M}_{K}_{N}",
+                         lambda d: proj_res_synth.emit(d, M, K, N, name="projres"))
+
     def sdpa(self, h, M, S, d):
         return self._get(f"sdpa_{h}_{M}_{S}_{d}",
                          lambda o: lift_hip.emit_sdpa(o, h, M, S, d, name="sdpa"))
