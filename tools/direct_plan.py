@@ -71,11 +71,10 @@ class NeffCache:
         return self._get(f"projres_{M}_{K}_{N}",
                          lambda d: proj_res_synth.emit(d, M, K, N, name="projres"))
 
-    def block(self, H, NQ, I, POS, eps):
-        """Whole decode block, ONE graph (tools/block_synth.py)."""
+    def block(self, c):
+        """Whole decode block, ONE graph (tools/block_synth.py, Cfg c)."""
         import block_synth
-        return self._get(f"block_{H}_{NQ}_{I}_{POS}",
-                         lambda d: block_synth.emit(d, H, NQ, I, POS, eps, name="block"))
+        return self._get(f"block_{c.key()}", lambda d: block_synth.emit(d, c, name="block"))
 
     def sdpa(self, h, M, S, d):
         return self._get(f"sdpa_{h}_{M}_{S}_{d}",

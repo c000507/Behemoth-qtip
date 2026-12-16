@@ -255,12 +255,14 @@ def build_one(p: ChainPlan, m):
     """The whole block as ONE graph + 2 device copies of the new k/v rows into
     next-step cache buffers (the in-graph caches keep row POS empty)."""
     import block_synth
-    names = ["bx", "bwcat", "bcs", "bkc", "bvc", "bwo", "bwg", "bwu", "bwd", "bones", "bsel", "brot"]
-    for nm, a in zip(names, block_synth.pack_inputs(m, POS, THETA)):
+    c = block_synth.Cfg(H=H, NQ=NQ, NKV=NKV, S=S, I=I, POS=POS, eps=EPS, theta=THETA)
+    mm = dict(m, Kc=m["Kc"][None], Vc=m["Vc"][None])
+    names = ["bx", "bwcat", "bcs", "bkc", "bvc", "bwo", "bwg", "bwu", "bwd", "bones", "bsel", "brot", "bmask"]
+    for nm, a in zip(names, block_synth.pack_inputs(c, mm)):
         p.buf(nm, init=a)
     p.buf("BY", 2 * H * F)
     p.buf("BKV", 2 * 256 * F)
-    p.step(p.neffs.block(H, NQ, I, POS, EPS), [f"input{i}={nm}" for i, nm in enumerate(names)],
+    p.step(p.neffs.block(c), [f"input{i}={nm}" for i, nm in enumerate(names)],
            ["output0=BY", "output1=BKV"])
     KN = np.zeros((S, D), np.float32); KN[:POS] = m["Kc"]
     VN = np.zeros((S, D), np.float32); VN[:POS] = m["Vc"]
