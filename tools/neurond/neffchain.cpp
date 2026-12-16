@@ -1,0 +1,264 @@
+// neffchain: run a chain of NEFF containers on one NeuronCore with
+// device-resident buffers (no host round trip between steps).
+//
+//   neffchain PLAN.txt OUTDIR
+//
+// PLAN.txt (whitespace separated, one directive per line, '#' comments;
+// all paths relative to the plan's directory):
+//   buf  NAME BYTES [INITFILE]     device buffer (zeroed, or INITFILE bytes)
+//   view NAME BUF OFFSET BYTES     slice of BUF (nrt_tensor_allocate_slice)
+//                                  (every buf is also a view of itself)
+//   step NEFF IN1,IN2,.. OUT1,..   execute; inputs/outputs bound by the
+//                                  model's tensor-info order ("-" = none)
+//   copy SRC DST                   device->device nrt_tensor_copy (views)
+//   out  VIEW                      read back after the run -> OUTDIR/VIEW
+//   iters N                        timed chain repetitions (default 20)
+//
+// Semantics: the chain runs once (warm), outputs are read, then the chain
+// is re-run N times for timing. Steps must therefore be idempotent (no
+// step reads a buffer that a later step of the same chain writes, except
+// through identical recomputation). Prints per-step avg/min us and the
+// whole-chain avg/min us; writes OUTDIR/timing.txt + OUTDIR/<view>.
+//
+// Build (box): g++ -std=c++20 -O2 -I/opt/aws/neuron/include -o neffchain
+//              neffchain.cpp -L/opt/aws/neuron/lib -lnrt
+#include <nrt/nrt.h>
+#include <nrt/nrt_experimental.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+static std::string slurp(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot read " + p.string());
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+static std::vector<std::string> split(const std::string& s, char c) {
+    std::vector<std::string> out;
+    if (s == "-") return out;
+    std::stringstream ss(s);
+    std::string x;
+    while (std::getline(ss, x, c)) if (!x.empty()) out.push_back(x);
+    return out;
+}
+
+struct View { nrt_tensor_t* t; size_t bytes; };
+struct Step {
+    bool is_copy = false;
+    std::string neff, src, dst;
+    std::vector<std::string> ins, outs;
+    nrt_model_t* model = nullptr;
+    nrt_tensor_set_t* in = nullptr;
+    nrt_tensor_set_t* out = nullptr;
+    double total = 0, best = 1e30;
+};
+
+#define CHECK(expr, msg)                                                     \
+    do {                                                                     \
+        NRT_STATUS _s = (expr);                                              \
+        if (_s != NRT_SUCCESS) {                                             \
+            std::fprintf(stderr, "FAIL %s (status %d)\n", std::string(msg).c_str(), int(_s)); \
+            return 2;                                                        \
+        }                                                                    \
+    } while (0)
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: neffchain PLAN.txt OUTDIR\n");
+        return 1;
+    }
+    fs::path plan(argv[1]), dir = fs::path(argv[1]).parent_path(), outdir(argv[2]);
+    fs::create_directories(outdir);
+    CHECK(nrt_init(NRT_FRAMEWORK_TYPE_NO_FW, "", ""), "nrt_init");
+
+    std::map<std::string, View> views;
+    std::vector<Step> steps;
+    std::vector<std::string> outs;
+    long iters = 20;
+
+    std::ifstream pf(plan);
+    std::string line;
+    int lineno = 0;
+    while (std::getline(pf, line)) {
+        ++lineno;
+        auto h = line.find('#');
+        if (h != std::string::npos) line = line.substr(0, h);
+        std::stringstream ls(line);
+        std::string kw;
+        if (!(ls >> kw)) continue;
+        std::string where = "line " + std::to_string(lineno) + ": " + kw;
+        if (kw == "buf") {
+            std::string name, init;
+            size_t bytes;
+            ls >> name >> bytes >> init;
+            nrt_tensor_t* t = nullptr;
+            CHECK(nrt_tensor_allocate(NRT_TENSOR_PLACEMENT_DEVICE, 0, bytes, name.c_str(), &t), where);
+            if (!init.empty()) {
+                std::string d = slurp(dir / init);
+                if (d.size() != bytes) {
+                    std::fprintf(stderr, "FAIL %s: init %s is %zu B, want %zu\n",
+                                 where.c_str(), init.c_str(), d.size(), bytes);
+                    return 2;
+                }
+                CHECK(nrt_tensor_write(t, d.data(), 0, bytes), where + " write");
+            } else {
+                CHECK(nrt_tensor_memset(t, 0, 0, bytes), where + " memset");
+            }
+            views[name] = {t, bytes};
+        } else if (kw == "view") {
+            std::string name, buf;
+            size_t off, bytes;
+            ls >> name >> buf >> off >> bytes;
+            if (!views.count(buf) || off + bytes > views[buf].bytes) {
+                std::fprintf(stderr, "FAIL %s: bad base/range\n", where.c_str());
+                return 2;
+            }
+            nrt_tensor_t* t = nullptr;
+            CHECK(nrt_tensor_allocate_slice(views[buf].t, off, bytes, name.c_str(), &t), where);
+            views[name] = {t, bytes};
+        } else if (kw == "step") {
+            Step s;
+            std::string ins, outs_;
+            ls >> s.neff >> ins >> outs_;
+            s.ins = split(ins, ',');
+            s.outs = split(outs_, ',');
+            steps.push_back(std::move(s));
+        } else if (kw == "copy") {
+            Step s;
+            s.is_copy = true;
+            ls >> s.src >> s.dst;
+            steps.push_back(std::move(s));
+        } else if (kw == "out") {
+            std::string v;
+            ls >> v;
+            outs.push_back(v);
+        } else if (kw == "iters") {
+            ls >> iters;
+        } else {
+            std::fprintf(stderr, "FAIL unknown directive %s\n", where.c_str());
+            return 2;
+        }
+    }
+
+    // load + bind
+    std::map<std::string, nrt_model_t*> loaded;  // one load per distinct NEFF file
+    for (size_t si = 0; si < steps.size(); ++si) {
+        Step& s = steps[si];
+        std::string where = "step " + std::to_string(si) + " " + (s.is_copy ? "copy" : s.neff);
+        if (s.is_copy) {
+            if (!views.count(s.src) || !views.count(s.dst) ||
+                views[s.src].bytes != views[s.dst].bytes) {
+                std::fprintf(stderr, "FAIL %s: bad copy views\n", where.c_str());
+                return 2;
+            }
+            continue;
+        }
+        if (!loaded.count(s.neff)) {
+            std::string blob = slurp(dir / s.neff);
+            nrt_model_t* m = nullptr;
+            NRT_STATUS st = nrt_load(blob.data(), blob.size(), 0, 1, &m);
+            for (int a = 0; a < 2 && st != NRT_SUCCESS; ++a)
+                st = nrt_load(blob.data(), blob.size(), 0, 1, &m);
+            CHECK(st, where + " load");
+            loaded[s.neff] = m;
+        }
+        s.model = loaded[s.neff];
+        nrt_tensor_info_array_t* info = nullptr;
+        CHECK(nrt_get_model_tensor_info(s.model, &info), where + " info");
+        CHECK(nrt_allocate_tensor_set(&s.in), where);
+        CHECK(nrt_allocate_tensor_set(&s.out), where);
+        size_t ii = 0, oi = 0;
+        for (unsigned long long i = 0; i < info->tensor_count; ++i) {
+            const auto& t = info->tensor_array[i];
+            bool is_in = t.usage == NRT_TENSOR_USAGE_INPUT;
+            auto& lst = is_in ? s.ins : s.outs;
+            size_t& k = is_in ? ii : oi;
+            if (k >= lst.size() || !views.count(lst[k])) {
+                std::fprintf(stderr, "FAIL %s: no view for %s #%zu (%s)\n", where.c_str(),
+                             is_in ? "input" : "output", k, t.name);
+                return 2;
+            }
+            View& v = views[lst[k]];
+            if (v.bytes != t.size) {
+                std::fprintf(stderr, "FAIL %s: view %s %zu B != tensor %s %zu B\n",
+                             where.c_str(), lst[k].c_str(), v.bytes, t.name, (size_t)t.size);
+                return 2;
+            }
+            CHECK(nrt_add_tensor_to_tensor_set(is_in ? s.in : s.out, t.name, v.t), where + " bind");
+            ++k;
+        }
+        if (ii != s.ins.size() || oi != s.outs.size()) {
+            std::fprintf(stderr, "FAIL %s: arity mismatch (model %zu/%zu, plan %zu/%zu)\n",
+                         where.c_str(), ii, oi, s.ins.size(), s.outs.size());
+            return 2;
+        }
+        // info array intentionally not freed (process-lifetime)
+    }
+
+    auto run_once = [&](bool timed) -> int {
+        for (size_t si = 0; si < steps.size(); ++si) {
+            Step& s = steps[si];
+            auto t0 = std::chrono::steady_clock::now();
+            NRT_STATUS st = s.is_copy
+                ? nrt_tensor_copy(views[s.src].t, 0, views[s.dst].t, 0, views[s.src].bytes)
+                : nrt_execute(s.model, s.in, s.out);
+            auto t1 = std::chrono::steady_clock::now();
+            if (st != NRT_SUCCESS) {
+                std::fprintf(stderr, "FAIL exec step %zu %s status %d\n", si,
+                             s.is_copy ? "copy" : s.neff.c_str(), int(st));
+                return 2;
+            }
+            if (timed) {
+                double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+                s.total += us;
+                s.best = std::min(s.best, us);
+            }
+        }
+        return 0;
+    };
+
+    if (run_once(false)) return 2;
+    for (auto& v : outs) {
+        if (!views.count(v)) { std::fprintf(stderr, "FAIL out %s unknown\n", v.c_str()); return 2; }
+        std::string host(views[v].bytes, '\0');
+        CHECK(nrt_tensor_read(views[v].t, host.data(), 0, host.size()), "read " + v);
+        std::ofstream(outdir / v, std::ios::binary).write(host.data(), host.size());
+    }
+    double ctot = 0, cbest = 1e30;
+    for (long it = 0; it < iters; ++it) {
+        auto t0 = std::chrono::steady_clock::now();
+        if (run_once(true)) return 2;
+        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        ctot += us;
+        cbest = std::min(cbest, us);
+    }
+    std::ostringstream rep;
+    for (size_t si = 0; si < steps.size(); ++si) {
+        auto& s = steps[si];
+        char b[256];
+        std::snprintf(b, sizeof b, "step %3zu %-28s avg %9.1f us  min %9.1f us\n", si,
+                      s.is_copy ? ("copy " + s.src).c_str() : s.neff.c_str(),
+                      iters ? s.total / iters : 0.0, s.best);
+        rep << b;
+    }
+    char b[256];
+    std::snprintf(b, sizeof b, "chain steps=%zu iters=%ld avg %.1f us min %.1f us\n",
+                  steps.size(), iters, iters ? ctot / iters : 0.0, cbest);
+    rep << b;
+    std::ofstream(outdir / "timing.txt") << rep.str();
+    std::fputs(rep.str().c_str(), stdout);
+    std::printf("CHAIN OK\n");
+    return 0;
+}
