@@ -71,6 +71,9 @@ def main(work: Path):
     Wf = rng.standard_normal((128, 128)).astype(np.float32)
     Xf = rng.standard_normal((M, 128)).astype(np.float32)
     Wq, Xq = encode_e4m3(Wf).astype(np.uint8), encode_e4m3(Xf).astype(np.uint8)
+    if "--highcodes" in sys.argv:      # weight codes over the whole OCP range incl. 0x78..0x7e (>= 256)
+        Wq = rng.integers(0, 0x7f, (128, 128)).astype(np.uint8) | (rng.integers(0, 2, (128, 128)) * 0x80).astype(np.uint8)
+        Xq = encode_e4m3(Xf * 0.01).astype(np.uint8)
     W8, X8 = decode_e4m3(Wq).astype(np.float64), decode_e4m3(Xq).astype(np.float64)
     ref = (X8 @ W8).T                                        # [n, m]
     p = ChainPlan(work / "plan")
@@ -117,7 +120,15 @@ def main(work: Path):
         cor = np.corrcoef(np.where(fin, y, 0).ravel(), ref.ravel())[0, 1]
         ratio = (y[fin] * ref[fin]).sum() / max((ref[fin] ** 2).sum(), 1e-30)
         print(f"{name:24s} rel {d:.2e} corr {cor:+.4f} scale {ratio:.4f} nonfinite {(~fin).sum()}")
+        if "--highcodes" in sys.argv and name == "fp8_1pass_acc3":
+            # which decode explains the result: OCP (max 448) vs IEEE-style (0x78.. = inf/nan)
+            hi = (Wq & 0x7f) >= 0x78
+            Wo = W8.copy(); Wo[hi] = 0.0
+            print("   rows with no high code, rel:", end=" ")
+            ok_cols = ~hi.any(axis=0)
+            print(np.abs(y[ok_cols] - ref[ok_cols]).max() / np.abs(ref[ok_cols]).max() if ok_cols.any() else "n/a",
+                  "| treat high codes as 0, rel:", np.abs(y - (X8 @ Wo).T).max() / np.abs(ref).max())
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path([a for a in sys.argv[1:] if not a.startswith("--")][0]))
