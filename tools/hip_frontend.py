@@ -37,10 +37,12 @@ Phase 3 (this module) closes the two remaining gaps of the contract:
       build_splitk_plan() reproduces that: K is cut on split_width boundaries
       (code-group aligned, mult of 8), each partition is its own
       emit_matmul_synth step with the epilogue already folded, and the merge
-      is the sum of the partials. execute_splitk_plan() emits one NEFF per
-      partition; the driver runs each and merge_partials() sums the partials
-      host-side (a device-side multi-input add needs a DVE ADD op that is not
-      yet decoded, see docs/hip-frontend-design.md risk #4).
+       is the sum of the partials. execute_splitk_plan() emits one NEFF per
+       partition; the driver runs each and merge_partials() sums the partials
+       host-side. The device-side merge (op65 ADD chain over the partials,
+       no host round-trip) lives in tools/splitk_merge_synth.py and is
+       device-validated (trn1, maxdiff 9.775e-06, bit-identical to the
+       host-side merge).
 
 Phase 4 (this module) wires the ops.hip primitives that have existing
 class-A emitters (OPS_WIRE + build_op_plan + execute_op_plan):
@@ -679,10 +681,10 @@ def merge_partials(partials) -> np.ndarray:
     Accepts f32 arrays or paths to raw f32 out0 files (one per partition,
     merge order). Returns the summed [M, N] f32 array. The epilogue
     (xs * bs * ws) is already folded into the partitions by
-    build_splitk_plan, so the merge is a plain sum. A device-side multi-input
-    add needs a DVE ADD op that is not yet decoded (design doc risk #4);
-    device-validated host-side merge: 2 partitions of K=1024, maxdiff
-    9.775e-06 vs numpy (trn1, target < 1e-4).
+    build_splitk_plan, so the merge is a plain sum. Device-side alternative:
+    tools/splitk_merge_synth.py chains op65 ADDs over the partials on-device
+    (device-validated: 2 partitions of K=1024, maxdiff 9.775e-06 vs numpy,
+    bit-identical to this host-side merge; trn1, target < 1e-4).
     """
     total = None
     for p in partials:
@@ -699,8 +701,8 @@ def execute_splitk_plan(plan: EmitPlan, outdir: str | Path,
 
     Returns a list of {"neff", "in0", "in1", "M", "K", "N"} (one per partition,
     in merge order). The driver runs each and sums the partials with
-    merge_partials() (the merge); a device-side multi-input add needs a DVE
-    ADD op that is not yet decoded.
+    merge_partials() (host-side merge) or chains op65 ADDs over them on the
+    device (tools/splitk_merge_synth.py, device-side merge).
     """
     import lift_hip
     out = Path(outdir)
