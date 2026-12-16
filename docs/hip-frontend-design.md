@@ -301,7 +301,8 @@ class EmitPlan:
 4. **Split-K merge gap**: no multi-input add emitter. Only needed if a shape uses
    split-K; single-partition emit sidesteps it. **Partially closed (Phase 3b)**:
    the merge is done host-side (`merge_partials`, device-validated, section 9);
-   a device-side merge still needs the DVE ADD decode.
+   a device-side merge needs the DVE ADD decode — **now decoded** (op65 ALU
+   0x8004, device bit-exact; emitter `tools/neuron_asm/dve_add.hpp`).
 5. **M-domain**: emit_matmul_synth device-proven at M 32–64 families; M=1–16 (decode
    GEMV, the lane/sorted modes' target) not synth-supported. Frontend must guard.
 6. **Parser brittleness**: regex extraction breaks if kernel signatures change.
@@ -365,9 +366,9 @@ Registered in `OPS_WIRE` with `emitter=None` + a `needs` string (raised by
 
 | op | emitter work required | engine |
 |---|---|---|
-| `add` (residual) | DVE ADD (op65 arith twin; ALU code next to MUL 0x8006 — probe). State staged as both input and output; read-modify-write on one buffer races (memory 35) → ping-pong dst buffers. | DVE |
+| `add` (residual) | DVE ADD = op65 arith twin, ALU code **0x8004** (decoded from libnrt DWARF, device bit-exact vs a+b at n∈{1024,4096,8192}; SUB 0x8005 / MAX 0x8008 / MIN 0x8009 also bit-exact). Emitter `tools/neuron_asm/dve_add.hpp` + `tools/dve_add_synth.py`. State staged as both input and output; read-modify-write on one buffer races (memory 35) → ping-pong dst buffers. | DVE |
 | `scaled_add` | MUL + ADD chain: two DVE passes with ping-pong buffers, or one fused mul-then-add pass. | DVE |
-| `silu` | `silu(x)=x/(1+exp(-x))`: ACT exp pass on gate (exp LUT exists — softmax uses it) → DVE add-1 → DVE div → DVE mul by up. Alt: custom ACT function table. | ACT + DVE |
+| `silu` | `silu(x)=x/(1+exp(-x))`: ACT exp pass on gate (exp LUT exists — softmax uses it) → DVE add-1 (op65 ALU 0x8004, decoded) → DVE div → DVE mul by up. Alt: custom ACT function table. NOTE: op65 ALU 0x8007 DIVIDE executes but returns 0 — divide operand staging differs from add/mul, separate decode needed before silu div. | ACT + DVE |
 | `silu_quant` | silu chain + DVE row-max reduce (op66 max) + E4M3 encode (BITVEC op81/83 or ACT LUT) + scale writeback. | DVE + ACT |
 | `rmsnorm_quant` | `emit_rmsnorm` + quantize direction: DVE row-max reduce (op66 max) + E4M3 encode + scale writeback. | DVE + ACT |
 | `rope` | positions input + angle = pos·θ^(−2d/128): pow via exp/log LUT, sincos via custom ACT tables (or DVE polynomial), rotate-half = 2 DVE muls + add per pair. | SP + ACT + DVE |

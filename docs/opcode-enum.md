@@ -218,3 +218,11 @@ Oracle-used opcodes (15): 1, 2, 33, 35, 65, 66, 67, 72, 73, 160, 164, 177, 193, 
 - **177 discrepancy**: `docs/neff-isa.md` calls opcode 177 "BRANCH_PREFETCH_HINT". This libnrt DWARF defines **177 = SET_ORDERING_MODE**, **181 = BRANCH_PREFETCH_HINT** (verified raw). The oracle streams use byte 177 as the stream prologue, consistent with SET_ORDERING_MODE; the doc label is off. Table follows DWARF.
 - **204/205 discrepancy**: `docs/neff-isa.md` (line ~132) labels opcode 204 as "PSEUDO_TENSOR_STORE". This libnrt 2.33.10 DWARF defines **204 = PSEUDO_BRANCH_LABEL**, **205 = PSEUDO_TENSOR_STORE**, 206 = PSEUDO_TENSOR_LOAD (verified in raw DWARF, all CU copies). The oracle streams use byte 204 heavily as the stream terminator; the doc label appears to be an off-by-one error. This table follows the DWARF (authoritative).
 - Descriptions are derived from opcode names + repo knowledge; DWARF carries name+value only.
+- **op65 ALU code decoded** (2026-12-16): the op65 `op` field (u16 @ byte 14 of the
+  64B `NEURON_ISA_TPB_S3S3D3_TT_STRUCT`, i.e. DVE0 @206 in the ew template A) is
+  `0x8000 | NEURON_ISA_TPB_ALU_OP`. Full ALU enum from libnrt DWARF: 4 ADD, 5 SUBTRACT,
+  6 MULT, 7 DIVIDE, 8 MAX, 9 MIN, 10/11/12 AND/OR/XOR, 29 RSQRT, 196/197/198 ADD/MULT/SUB_INT.
+  Device bit-exact (trn1, f32, scale=1.0): **0x8004 ADD** y==a+b at n∈{1024,4096,8192};
+  0x8005 SUB, 0x8008 MAX, 0x8009 MIN also bit-exact (n=4096). 0x8007 DIVIDE executes but
+  returns 0 (divide operand staging differs — separate decode). Emitter:
+  `tools/neuron_asm/dve_add.hpp` + `tools/dve_add_synth.py`.
