@@ -495,3 +495,49 @@ Per execute ~60 us back-to-back on the same NEFF, ~100-130 us when the NEFF
 changes (model switch). The direct path is launch bound; parity needs the
 whole block in one graph (rms and sdpa inside the glm-style program:
 row reduce, rsqrt, exp/max/sum, reciprocal - not yet built).
+
+## 11. Phase 5b — the whole decode block as ONE graph (done)
+
+`tools/block_synth.py` builds the full block (rms -> qkv+rope -> sdpa ->
+o-proj+residual -> rms -> SwiGLU+residual) as one program from the
+`tools/nisa.py` builders (glm_synth builders + ACT scale/bias pointer
+modes, DVE reduce/reciprocal, Pool rsqrt). Everything is in the transposed
+orientation (features on partitions); see the module docstring. Device
+probes for every new builder: `tools/nisa_probe.py` (12/12).
+
+Rules learned on device:
+- DVE has no read-after-write interlock between its own ops -> `VeChain`
+  (every DVE op waits on all previous ones; external waits ride on a
+  1-element carrier op). Static regression: `tools/ve_raw_check.py`.
+- Never let an engine read a PSUM bank while PE is still writing any region
+  of it (PSUM_COLLISION, nrt status 1004, intermittent).
+- Issue input DMAs in order of first use (one late small DMA serialized the
+  whole program behind 10 MB of weights: 150 -> 121 us).
+- RSQRT is real on the Pool engine (ALU 29), a stub on DVE. ACT identity(1)
+  ignores the immediate bias, copy(0x80) honours it; the bias pointer works
+  in the b[32]=0xAA form.
+- Empty cache slots need a mask (exp bias pointer, -3e4).
+
+Same-session comparison (trn1, `tools/direct_block.py` sweep; one-graph
+and neuronx-cc numbers are 200 back-to-back executes; multi-NEFF chains
+are chain wall time, which includes the model-switch cost):
+
+| variant | launches | y maxabs vs f64 | latency | neuronx-cc (same session) |
+|---|---|---|---|---|
+| per-op containers | 71 | 1.76e-06 | 6977 us | 136 us |
+| + fused MLP | 38 | 1.58e-06 | 3529 us | 117 us |
+| + fused qkv+rope | 13 + 2 copies | 1.70e-06 | 1275 us | 117 us |
+| + fused o-proj+res | 9 + 2 copies | 1.70e-06 | 979 us | 118 us |
+| ONE graph (`--one`) | 1 (+2 cache-row copies, 5 us each) | 1.41e-06 | 115.7 us | 115.8 us |
+
+(The 185 us cc figure quoted in section 10 was measured right after a
+model switch; back-to-back cc is ~116 us.)
+
+Second shape (`tools/block_one_device.py large`): H=1024, 8 q heads, 2 kv
+heads, S=256 (POS=200, masked), I=1536: one graph 208.3 us vs neuronx-cc
+190.8 us, y maxabs 1.39e-06 (cc 2.65e-06).
+
+fp8: `tools/fp8_pe_probe.py` found the native E4M3 PE encoding (single pass,
+acc flags 3/1-0-2, LW end = +127 B, fp8 moving operand); bit-exact on a
+128x128x4 probe. Not yet used by the block (needs on-device activation
+quantization) nor folded back into fp8_synth.py.

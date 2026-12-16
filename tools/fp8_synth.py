@@ -17,6 +17,15 @@ synth_pool) for the native-fp8 geometry decoded in docs/fp8-staging-probe.md:
   * def.json input sizes in bytes (M*K, K*N), output0 = M*N*4; neff.json
     dltype = [float8_e4m3fn, float8_e4m3fn, float32].
 
+DEVICE STATUS (2026-12-16): this patched-fp32 emitter runs but returns
+zeros/NaN. tools/fp8_pe_probe.py found the working native-fp8 encoding:
+ONE pass per k-tile (byte 33 = 0; the fp32 two-pass structure kept here
+doubles the product), accumulate flags start|end = 3 for a single tile
+(1 / 0 / 2 across k-tiles), LW src_end = tile start + 127 bytes with num =
+128 elements, and the MOVING operand must be fp8 too (fp32 moving data with
+fp8 weights returns 0). Probe: K=N=128, M=4, bit-exact vs the decoded-E4M3
+f64 reference. This file has not been rewritten to that encoding yet.
+
 The numpy reference decodes the fp8 inputs with hip_frontend.decode_e4m3 and
 matmuls in f32, so maxdiff isolates device fp8 numerics from quantization.
 """

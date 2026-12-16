@@ -394,3 +394,11 @@ BOX: presigned PUT trick for big transfers (venv boto3 generate_presigned_url pu
 - fused graphs from glm_synth builders: qkv_rope_synth (q/k/v + rope), proj_res_synth (o-proj + residual), glm_synth MLP (L=3e38). DVE has NO read-after-write interlock between its own ops: chain DVE producers/consumers through SEM_DVE (silu_synth's MULT->MULT has no such wait: same hazard class, passes today).
 - native fp8 x fp8 matmul (fp8_synth, 64x384x128 / 64x512x128): executes (60 us) but output = zeros/NaN, corr ~0. Block uses host-dequant f32 weights.
 - Block results: 71 per-op executes 6.80 ms -> fused 9 executes + 2 copies 0.96 ms, y maxabs 1.7e-06 vs f64; neuronx-cc single NEFF of the same layer 185 us (2.65e-06). See docs/hip-frontend-design.md section 10.
+
+62. ONE-GRAPH DECODE BLOCK + PARITY WITH NEURONX-CC (2026-12-16, neff-direct):
+- tools/block_synth.py (Cfg H/NQ/NKV/S/I/POS) = the whole block in one NEFF; tools/nisa.py builders (+VeChain DVE RAW rule), tools/nisa_probe.py (12/12 device probes), tools/ve_raw_check.py (static RAW regression; silu_synth fixed).
+- small (H512 NQ4 NKV1 S128 I1024): 115.7 us vs cc 115.8 us back-to-back, y 1.41e-06. large (H1024 NQ8 NKV2 S256 I1536 POS200): 208.3 vs 190.8 us, y 1.39e-06.
+- Device rules: DVE no RAW interlock; no PSUM bank read while PE writes it (status 1004 PSUM_COLLISION); DMA issue order = first use; Pool RSQRT real (ALU 29); ACT identity ignores imm bias, copy honours it; bias ptr needs b[32]=0xAA; mask empty cache slots.
+- neuron-profile on box needs HOME=/home/ubuntu; `view --output-format summary-json` gives dma/pe/act active times (used to find the DMA-order stall).
+- cc back-to-back = ~116 us (earlier 185 us = measured right after a model switch).
+- fp8 PE: single pass (byte33=0), acc 3 single tile / 1,0,2 accumulate, LW end +127 B num 128, moving operand must be fp8 (fp32 moving -> 0). fp8_pe_probe.py bit-exact; fp8_synth.py still the broken 2-pass form.
