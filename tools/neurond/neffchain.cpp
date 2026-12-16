@@ -6,6 +6,7 @@
 // PLAN.txt (whitespace separated, one directive per line, '#' comments;
 // all paths relative to the plan's directory):
 //   buf  NAME BYTES [INITFILE]     device buffer (zeroed, or INITFILE bytes)
+//   hostbuf NAME BYTES [INITFILE]  host-placement buffer (NRT_TENSOR_PLACEMENT_HOST)
 //   view NAME BUF OFFSET BYTES     slice of BUF (nrt_tensor_allocate_slice)
 //                                  (every buf is also a view of itself)
 //   step NEFF IN1,IN2,.. OUT1,..   execute; inputs/outputs bound by the
@@ -46,8 +47,10 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <atomic>
 #include <thread>
 #include <vector>
 
@@ -120,12 +123,13 @@ int main(int argc, char** argv) {
         std::string kw;
         if (!(ls >> kw)) continue;
         std::string where = "line " + std::to_string(lineno) + ": " + kw;
-        if (kw == "buf") {
+        if (kw == "buf" || kw == "hostbuf") {
             std::string name, init;
             size_t bytes;
             ls >> name >> bytes >> init;
             nrt_tensor_t* t = nullptr;
-            CHECK(nrt_tensor_allocate(NRT_TENSOR_PLACEMENT_DEVICE, cur_core, bytes, name.c_str(), &t), where);
+            CHECK(nrt_tensor_allocate(kw == "hostbuf" ? NRT_TENSOR_PLACEMENT_HOST : NRT_TENSOR_PLACEMENT_DEVICE,
+                                      cur_core, bytes, name.c_str(), &t), where);
             if (!init.empty()) {
                 std::string d = slurp(dir / init);
                 if (d.size() != bytes) {
@@ -324,6 +328,34 @@ int main(int argc, char** argv) {
         }
         return st;
     };
+    // Persistent workers: one spinning thread per NeuronCore runs that core's
+    // step of a 'par' group (no thread create/join per group).
+    struct Worker {
+        std::atomic<long> seq{0}, done{0};
+        std::atomic<bool> quit{false};
+        size_t job = 0;
+        NRT_STATUS st = NRT_SUCCESS;
+        double dur = 0;
+        std::thread th;
+    };
+    std::vector<std::unique_ptr<Worker>> workers;
+    for (int k = 0; k < 2; ++k) workers.emplace_back(new Worker());
+    for (auto& wp : workers) {
+        Worker* w = wp.get();
+        w->th = std::thread([&, w] {
+            long seen = 0;
+            while (!w->quit.load(std::memory_order_acquire)) {
+                long q = w->seq.load(std::memory_order_acquire);
+                if (q == seen) continue;
+                auto t0 = std::chrono::steady_clock::now();
+                w->st = exec_one(steps[w->job]);
+                w->dur = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                seen = q;
+                w->done.store(q, std::memory_order_release);
+            }
+        });
+        w->th.detach();      // failure paths return from main without joining
+    }
     auto run_once = [&](bool timed) -> int {
         for (size_t si = 0; si < steps.size();) {
             size_t sj = si + 1;
@@ -339,9 +371,18 @@ int main(int argc, char** argv) {
             if (sj - si == 1) {
                 work(si);
             } else {
-                std::vector<std::thread> th;
-                for (size_t k = si; k < sj; ++k) th.emplace_back(work, k);
-                for (auto& t : th) t.join();
+                for (size_t k = si; k < sj; ++k) {
+                    Worker* w = workers[size_t(steps[k].core)].get();
+                    w->job = k;
+                    w->seq.fetch_add(1, std::memory_order_acq_rel);
+                }
+                for (size_t k = si; k < sj; ++k) {
+                    Worker* w = workers[size_t(steps[k].core)].get();
+                    long want = w->seq.load(std::memory_order_acquire);
+                    while (w->done.load(std::memory_order_acquire) != want) {}
+                    sts[k - si] = w->st;
+                    dur[k - si] = w->dur;
+                }
             }
             for (size_t k = si; k < sj; ++k) {
                 Step& s = steps[k];
@@ -408,5 +449,6 @@ int main(int argc, char** argv) {
     std::ofstream(outdir / "timing.txt") << rep.str();
     std::fputs(rep.str().c_str(), stdout);
     std::printf("CHAIN OK\n");
+    for (auto& w : workers) w->quit = true;
     return 0;
 }
