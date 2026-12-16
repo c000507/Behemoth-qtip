@@ -31,8 +31,9 @@ DVE work is needed:
 DVE ops follow the RAW rule (nisa.VeChain): every DVE op waits for all
 previous DVE ops; cross-engine waits ride on 1-element carrier ops.
 
-Inputs:  x [M,H], Wcat [H,(2RT+1)*128], CS [128,2TP], Kc [S,D], Vc [S,D],
-         Wo [NQ*D,H], Wg [H,I], Wu [H,I], Wd [I,H], ones [128,128], sel [128,128]
+Inputs:  x [M,H], Wcat [H,(RT+1)*128] (= Wq|Wk|Wv), CS [128,2TP], Kc [S,D],
+         Vc [S,D], Wo [NQ*D,H], Wg [H,I], Wu [H,I], Wd [I,H], ones [128,128],
+         sel [128,128], R [128,128] (rotate-half matrix)
 Outputs: y [M,H], kv [M,2*128] (new k row | new v row, for the cache update)
 """
 from __future__ import annotations
@@ -96,20 +97,21 @@ class Prog:
 def layout(H, NQ, I):
     KT, FT = H // 128, I // 128
     RT, VT = NQ + 1, 1
-    NC = (2 * RT + VT) * 128
+    NC = (RT + VT) * 128
     TP = qr.tpad(M, RT)
     # SB: big operands top-down under the identity, scratch upward
     top = n.IDENT
     big = {}
     for name, per_part in (("x", 4 * H), ("wcat", KT * 4 * NC), ("wo", NQ * 4 * H),
                            ("wg", KT * 4 * I), ("wu", KT * 4 * I), ("wd", FT * 4 * H),
-                           ("kc", 4 * D), ("vc", 4 * D), ("ones", 512), ("sel", 512)):
+                           ("kc", 4 * D), ("vc", 4 * D), ("ones", 512), ("sel", 512),
+                           ("rot", 512)):
         top -= _align(per_part)
         big[name] = top
     s = n.SCRATCH0 + 64
     lay = dict(big)
     for name, size in (("sc", 1), ("xT", KT * M), ("sq", KT * M), ("ms", M), ("r1", M),
-                       ("xn", KT * M), ("cs", 2 * TP), ("PT", (2 * RT + VT) * M),
+                       ("xn", KT * M), ("cs", 2 * TP), ("PT", (RT + VT) * M), ("PTr", RT * M),
                        ("t1", RT * M), ("t2", RT * M), ("rq", RT * M), ("KT", S),
                        ("e", NQ * M), ("rs", NQ * M), ("p", NQ * M), ("oc", NQ * M),
                        ("tmp", NQ * M), ("o", NQ * M), ("Po", KT * M), ("h1", KT * M),
@@ -122,10 +124,10 @@ def layout(H, NQ, I):
     if s > top:
         raise ValueError(f"SB overflow: scratch to {s:#x}, operands from {top:#x}")
     B = [n.PSUM + n.BANK * i for i in range(n.NBANKS)]
-    lay.update(p_xT=B[0], p_xs=B[0] + 1024, p_hs=B[0] + 1536, p_qkv=B[1], p_KT=B[2],
+    lay.update(p_xT=B[0], p_xs=B[0] + 1024, p_hs=B[0] + 1536, p_qkv=B[1], p_rot=B[1] + 1024, p_KT=B[2],
                p_sc=B[3], p_es=B[3] + 512, p_pv=B[3] + 1024, p_pp=B[2] + 1024,
                p_op=B[4], p_g=B[5], p_u=B[5] + 1024, p_dn=B[6], p_kv=B[6] + 1024, p_y=B[7])
-    assert 4 * M * KT <= 1024 and 4 * M * (2 * RT + VT) <= n.BANK and 4 * M * FT <= 1024
+    assert 4 * M * KT <= 1024 and 4 * M * (RT + VT) <= 1024 and 4 * M * FT <= 1024
     assert 4 * H <= n.BANK, "output transposes need H <= 512 per bank"
     return lay, dict(KT=KT, FT=FT, RT=RT, VT=VT, NC=NC, TP=TP)
 
@@ -137,7 +139,7 @@ def build(H, NQ, I, POS, eps):
     P = Prog(L["sc"])
     ve = P.ve
     SD = {nm: n.SEM_DMA0 + i for i, nm in enumerate(
-        ("x", "wcat", "cs", "kc", "vc", "wo", "wg", "wu", "wd", "ones", "sel", "y", "kv"))}
+        ("x", "wcat", "cs", "kc", "vc", "wo", "wg", "wu", "wd", "ones", "sel", "rot", "y", "kv"))}
     ID = n.IDENT
     tile = lambda base, t: base + 4 * M * t            # [128, M] tile t of a region
 
@@ -165,15 +167,23 @@ def build(H, NQ, I, POS, eps):
     # ---------------- qkv + rope (as qkv_rope_synth)
     P.pe_wait(SD["wcat"], 16)
     P.pe_wait(SD["cs"], 16)
-    NTq = 2 * RT + VT
+    NTq = RT + VT
     for t in range(NTq):
         c_qkv = P.pe_group([(L["wcat"] + kt * 4 * NC + t * 512 + 0x1FC, tile(L["xn"], kt))
                             for kt in range(KT)], (n.SEM_DVE, d_xn) if t == 0 else None,
                            128, 128, M, tile(L["p_qkv"], t), M, 3, False, signal=t == NTq - 1)
     a_PT = P.act_op(L["p_qkv"], L["PT"], NTq * M, n.F_COPY, wait=(n.SEM_PE, c_qkv))
+    # rot(q/k)^T = R^T-tile x q^T-tile (R = rotate-half signed permutation, one
+    # 128x128 LW per tile) instead of folding R into a second copy of Wq/Wk
+    # (saves (NQ+1)*128 weight columns of DMA + projection work)
+    P.pe_wait(SD["rot"], 16)
+    for t in range(RT):
+        c_rot = P.pe_group([(L["rot"] + 0x1FC, tile(L["PT"], t))], (n.SEM_ACT, a_PT) if t == 0 else None,
+                           128, 128, M, tile(L["p_rot"], t), M, 3, False, signal=t == RT - 1)
+    a_rot = P.act_op(L["p_rot"], L["PTr"], RT * M, n.F_COPY, wait=(n.SEM_PE, c_rot))
     CT, ST = L["cs"], L["cs"] + 4 * TP
-    ve.op(n.tensor_tensor, L["PT"], CT, L["t1"], RT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_PT))
-    ve.op(n.tensor_tensor, tile(L["PT"], RT), ST, L["t2"], RT * M, n.ALU_MUL)
+    ve.op(n.tensor_tensor, L["PT"], CT, L["t1"], RT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_rot))
+    ve.op(n.tensor_tensor, L["PTr"], ST, L["t2"], RT * M, n.ALU_MUL)
     ve.op(n.tensor_tensor, L["t1"], L["t2"], L["rq"], RT * M, n.ALU_ADD)
     d_rope = ve.n
     # new k column (row 0 of the k tile) into K^T column POS
@@ -197,7 +207,7 @@ def build(H, NQ, I, POS, eps):
     c_pp = P.pe_group([(L["sel"] + 0x1FC, L["p"])], None, 128, 128, QC, L["p_pp"], QC, 3, False)
     a_oc = P.act_op(L["p_pv"], L["oc"], QC, n.F_COPY, wait=(n.SEM_PE, c_pv))
     a_tmp = P.act_op(L["p_pp"], L["tmp"], QC, n.F_COPY, wait=(n.SEM_PE, c_pp),
-                     scale_ptr=tile(L["PT"], 2 * RT))            # v^T[d] (v tile, row 0)
+                     scale_ptr=tile(L["PT"], RT))                # v^T[d] (v tile, row 0)
     ve.op(n.tensor_tensor, L["oc"], L["tmp"], L["o"], QC, n.ALU_ADD, ext=(n.SEM_ACT, a_tmp))
     d_o = ve.n
 
@@ -250,7 +260,7 @@ def build(H, NQ, I, POS, eps):
     for t in range(KT):
         P.pe_group([(tile(L["y"], t) + 4 * M - 4, ID)], (n.SEM_DVE, d_y) if t == 0 else None,
                    128, M, 128, L["p_y"] + 512 * t, 128, 2, True, signal=t == KT - 1)
-    srcs = [tile(L["rq"], NQ), tile(L["PT"], 2 * RT)]          # k (roped), v
+    srcs = [tile(L["rq"], NQ), tile(L["PT"], RT)]              # k (roped), v
     for j, src in enumerate(srcs):
         c_end = P.pe_group([(src + 4 * M - 4, ID)], None, 128, M, 128, L["p_kv"] + 512 * j, 128, 2,
                            True, signal=j == 1)
@@ -269,22 +279,26 @@ def build(H, NQ, I, POS, eps):
             pool_in += n.dma(SD[name], n.hbm(idx), (128 * rowbytes, rowbytes, rows // 128, 128),
                              n.sbuf(dst), (rowbytes, n.PART_STRIDE, rows // 128, 128), rowbytes)
 
+    # issue order = order of first use (the PE waits on them in this order; a
+    # late small DMA, e.g. the ones matrix, would otherwise stall everything
+    # behind the whole 10 MB of weights)
     din("x", 0, M, 4 * H, L["x"])
-    din("wcat", 1, H, 4 * NC, L["wcat"], False)
-    din("cs", 2, 128, 8 * TP, L["cs"])
     din("kc", 3, S, 4 * D, L["kc"])
+    din("ones", 9, 128, 512, L["ones"])
+    din("cs", 2, 128, 8 * TP, L["cs"])
+    din("rot", 11, 128, 512, L["rot"])
+    din("wcat", 1, H, 4 * NC, L["wcat"], False)
     din("vc", 4, S, 4 * D, L["vc"])
+    din("sel", 10, 128, 512, L["sel"])
     din("wo", 5, NQ * D, 4 * H, L["wo"], False)
     din("wg", 6, H, 4 * I, L["wg"], False)
     din("wu", 7, H, 4 * I, L["wu"], False)
     din("wd", 8, I, 4 * H, L["wd"], False)
-    din("ones", 9, 128, 512, L["ones"])
-    din("sel", 10, 128, 512, L["sel"])
     compute = P.pool
     P.pool = bytearray(n.PROLOGUE) + pool_in + compute[len(n.PROLOGUE):]
-    P.pool += n.dma(SD["y"], n.sbuf(L["yo"]), (n.PART_STRIDE, 1, M, 1), n.hbm(11), (4 * H, 1, M, 1),
+    P.pool += n.dma(SD["y"], n.sbuf(L["yo"]), (n.PART_STRIDE, 1, M, 1), n.hbm(12), (4 * H, 1, M, 1),
                     4 * H, wait=(n.SEM_ACT, a_end))
-    P.pool += n.dma(SD["kv"], n.sbuf(L["kvo"]), (n.PART_STRIDE, 1, M, 1), n.hbm(12), (1024, 1, M, 1),
+    P.pool += n.dma(SD["kv"], n.sbuf(L["kvo"]), (n.PART_STRIDE, 1, M, 1), n.hbm(13), (1024, 1, M, 1),
                     1024, wait=(n.SEM_ACT, a_end))
     P.pool += n.slot(164, wait=(SD["y"], 16))[:32] + bytes(32)
     P.pool += n.slot(164, wait=(SD["kv"], 16))[:32] + bytes(32)
@@ -302,7 +316,7 @@ def emit(outdir, H, NQ, I, POS, eps=1e-6, name="block"):
     streams, sp_dma, g = build(H, NQ, I, POS, eps)
     NC = g["NC"]
     ins = [(M, H), (H, NC), (128, 2 * g["TP"]), (S, D), (S, D), (NQ * D, H), (H, I), (H, I), (I, H),
-           (128, 128), (128, 128)]
+           (128, 128), (128, 128), (128, 128)]
     return qr.container(outdir, streams, sp_dma, ins, [(M, H), (M, 256)], name, act_set="exp")
 
 
@@ -313,8 +327,10 @@ def pack_inputs(m, POS, theta):
     Wq = m["Wq"] * m["g1"][:, None] / np.sqrt(D)
     Wk = m["Wk"] * m["g1"][:, None]
     Wv = m["Wv"] * m["g1"][:, None]
-    Wcat, RT, VT = qr.pack_weights(Wq, Wk, Wv)
+    Wcat = np.concatenate([Wq, Wk, Wv], 1)
+    RT = NQ + 1
     CS = qr.pack_tables([POS], theta, M, RT)
+    R = rope_synth.fold_rot_weights(np.eye(D))     # x^T-tile -> rot(x)^T-tile
     x = np.zeros((M, m["x0"].shape[0]), np.float32)
     x[0] = m["x0"]
     Kc = np.zeros((S, D), np.float32); Kc[:POS] = m["Kc"]
@@ -323,7 +339,7 @@ def pack_inputs(m, POS, theta):
     f32 = lambda a: np.ascontiguousarray(a, np.float32)
     return [f32(x), f32(Wcat), f32(CS), Kc, Vc, f32(m["Wo"]),
             f32(m["Wg"] * m["g2"][:, None]), f32(m["Wu"] * m["g2"][:, None]), f32(m["Wd"]),
-            np.ones((128, 128), np.float32), sel]
+            np.ones((128, 128), np.float32), sel, f32(R)]
 
 
 def dve_streams_for_check():

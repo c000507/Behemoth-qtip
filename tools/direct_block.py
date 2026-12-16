@@ -255,7 +255,7 @@ def build_one(p: ChainPlan, m):
     """The whole block as ONE graph + 2 device copies of the new k/v rows into
     next-step cache buffers (the in-graph caches keep row POS empty)."""
     import block_synth
-    names = ["bx", "bwcat", "bcs", "bkc", "bvc", "bwo", "bwg", "bwu", "bwd", "bones", "bsel"]
+    names = ["bx", "bwcat", "bcs", "bkc", "bvc", "bwo", "bwg", "bwu", "bwd", "bones", "bsel", "brot"]
     for nm, a in zip(names, block_synth.pack_inputs(m, POS, THETA)):
         p.buf(nm, init=a)
     p.buf("BY", 2 * H * F)
