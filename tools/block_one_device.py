@@ -2,7 +2,8 @@
 """One-graph decode block (tools/block_synth.py) on trn1 vs f64 numpy and vs
 neuronx-cc compiling the same layer from jax, in one device session.
 
-usage: python3 tools/block_one_device.py WORKDIR [small|large] [--no-cc]
+usage: python3 tools/block_one_device.py WORKDIR [small|large|h2048] [--no-cc] [--stream]
+  --stream: tools/block_stream.py (weights streamed through an SB ring)
 """
 import sys
 from pathlib import Path
@@ -62,8 +63,12 @@ cp cc.neff ../cc.neff
 '''
 
 
-def main(work: Path, which="small", with_cc=True):
-    c = b.Cfg(**(b.SMALL if which == "small" else b.LARGE))
+CFGS = {"small": b.SMALL, "large": b.LARGE,
+        "h2048": dict(H=2048, NQ=16, NKV=8, S=128, I=6144, POS=127)}
+
+
+def main(work: Path, which="small", with_cc=True, stream=False):
+    c = b.Cfg(**CFGS[which])
     m = b.make_model(c)
     ref = b.reference(c, m)
     p = ChainPlan(work / "plan")
@@ -72,7 +77,12 @@ def main(work: Path, which="small", with_cc=True):
         p.buf(nm, init=a)
     p.buf("BY", 2 * c.H * 4)
     p.buf("BKV", 2 * 2 * c.NKV * 128 * 4)
-    p.step(p.neffs.block(c), [f"input{i}={nm}" for i, nm in enumerate(names)],
+    if stream:
+        import block_stream
+        neff = p.neffs._get(f"blockstream_{c.key()}", lambda d: block_stream.emit(d, c, name="blockstream"))
+    else:
+        neff = p.neffs.block(c)
+    p.step(neff, [f"input{i}={nm}" for i, nm in enumerate(names)],
            ["output0=BY", "output1=BKV"])
     p.out("BY"); p.out("BKV")
     if with_cc:
@@ -115,4 +125,5 @@ def main(work: Path, which="small", with_cc=True):
 
 if __name__ == "__main__":
     a = [x for x in sys.argv[1:] if not x.startswith("--")]
-    sys.exit(main(Path(a[0]), a[1] if len(a) > 1 else "small", "--no-cc" not in sys.argv))
+    sys.exit(main(Path(a[0]), a[1] if len(a) > 1 else "small", "--no-cc" not in sys.argv,
+                  "--stream" in sys.argv))
