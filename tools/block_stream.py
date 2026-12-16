@@ -282,17 +282,46 @@ RING_CHOICES = ((32 * 1024, 4), (24 * 1024, 4), (20 * 1024, 4), (16 * 1024, 4), 
                 (8 * 1024, 4))
 
 
+# Measured crossover (trn1, fp8, 100 back-to-back, rows_sweep):
+#   MLP blocks per projection  768 (H2048 I6144): transposed 312 us < rows 340 us
+#                             2048 (H2048 I16384): rows 594 us < transposed 749 us
+#                             5120 (H4096 I16384): rows 1088 us < transposed 2240 us
+#   q/k/v + o in rows on top of MLP rows: +6..12 us at H1024..H4096 (qkv <= 1536 blocks)
+ROWS_MIN_BLOCKS = 1536          # MLP projections (gate/up/down)
+ROWS_MIN_BLOCKS_ATTN = 4096     # q/k/v and o projections
+
+
+def rows_select(c: Cfg, rows, min_blocks=None):
+    names = {"wcat": (c.KT, (c.RT + c.VT)), "wo": (c.NQ, c.KT), "wg": (c.KT, c.FT), "wu": (c.KT, c.FT),
+             "wd": (c.FT, c.KT)}
+    if rows is True:
+        return set(names)
+    if not rows:
+        return set()
+    if isinstance(rows, (set, frozenset, list, tuple)):
+        return set(rows)
+    mb = ROWS_MIN_BLOCKS if min_blocks is None else min_blocks
+    sel = {w for w, (kt, nt) in names.items()
+           if kt * nt >= (ROWS_MIN_BLOCKS_ATTN if w in ("wcat", "wo") else mb)}
+    if "wg" in sel or "wu" in sel:
+        sel |= {"wg", "wu"}
+    return sel
+
+
 def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gdev=False,
-          attn=True, mlp=True, rows=False):
+          attn=True, mlp=True, rows="auto", rows_min_blocks=None):
     """gdev: the rms weights g1/g2 are applied on device (inputs gw1/gw2 =
     [128, KT*M] tiles) instead of being folded into the weights - keeps real
     checkpoint fp8 codes untouched.
     attn/mlp: build only the attention half (output y = h1) or only the MLP
     half (input x = h1, output y = h1 + MLP) - for layers whose single program
     would exceed the per-engine instruction budget.
-    rows (fp8 only): the MLP projections use the weights-moving orientation
-    (Prog.proj_rows) - ~6x fewer PE instructions."""
-    rows = rows and fp8
+    rows (fp8 only): which projections use the weights-moving orientation
+    (Prog.proj_rows): True = all, False = none, "auto" = those with at least
+    rows_min_blocks 128x128 weight blocks (ROWS_MIN_BLOCKS, measured
+    crossover), or a set of weight names ("wcat", "wo", "wg", "wu", "wd")."""
+    ROWS = rows_select(c, rows if fp8 else False, rows_min_blocks)
+    rows = bool(ROWS)
     """slot_bytes/nslots default: the first of RING_CHOICES that fits SB
     (h2048 sweep, trn1: 32K x 4 = 913 us vs 40K x 3 = 953 us vs cc 898 us)."""
     if slot_bytes is None:
@@ -306,7 +335,7 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     cmax = cmax or (32 if fp8 else 8)
     KT, FT, RT, VT, NC, TP, QC, G, ST = c.KT, c.FT, c.RT, c.VT, c.NC, c.TP, c.QC, c.G, c.ST
     H, I, S, POS, NQ, NKV = c.H, c.I, c.S, c.POS, c.NQ, c.NKV
-    KSEG = 64 if (FT > 64 and not rows) else None    # down-proj accumulation segments
+    KSEG = 64 if (FT > 64 and "wd" not in ROWS) else None    # down-proj accumulation segments
     NSEG = -(-FT // 64) if KSEG else 1
     small = ("x", "kc", "const", "vc")
     SD = {nm: n.SEM_DMA0 + i for i, nm in enumerate(small + ("y", "kv"))}
@@ -322,7 +351,7 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     for w, idx, K, N in (("wcat", 1, H, NC), ("wo", 5, NQ * D, H), ("wg", 6, H, I), ("wu", 7, H, I),
                          ("wd", 8, I, H)):
         if (w in ("wcat", "wo") and attn) or (w in ("wg", "wu", "wd") and mlp):
-            if rows and w in ("wg", "wu", "wd"):
+            if w in ROWS:
                 ring.plan_rows(w, idx, K, N, GCOLS)
             else:
                 ring.plan(w, idx, K, N)
@@ -406,8 +435,12 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         NTq = RT + VT
         if fp8:
             a_q, s_q = quantize(L["xn"], KT * M, L["xq8"], (n.SEM_DVE, d_xn))
-            c_qkv = P.proj("wcat", KT, NTq, lambda k: L["xq8"] + M * k, lambda t: tile(L["p_qkv"], t),
-                           first_wait=(n.SEM_ACT, a_q), fp8=True)
+            if "wcat" in ROWS:       # group banks B2..B7 (K^T already copied out by ACT)
+                c_qkv = P.proj_rows("wcat", KT, NC, GCOLS, lambda k: L["xq8"] + M * k, L["banks"][2:8],
+                                    lambda t: tile(L["p_qkv"], t), L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
+            else:
+                c_qkv = P.proj("wcat", KT, NTq, lambda k: L["xq8"] + M * k, lambda t: tile(L["p_qkv"], t),
+                               first_wait=(n.SEM_ACT, a_q), fp8=True)
             a_PTs = P.act_op(L["p_qkv"], L["PTs"], NTq * M, n.F_COPY, wait=(n.SEM_PE, c_qkv), scale_ptr=s_q)
             ve.op(n.tensor_tensor, L["PTs"], L["wsq"], L["PT"], NTq * M, n.ALU_MUL, ext=(n.SEM_ACT, a_PTs))
             pt_ready = (n.SEM_DVE, ve.n)
@@ -472,8 +505,12 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         # ---------------- o-proj (streamed) + residual, rms2
         if fp8:
             a_q, s_o = quantize(L["o"], QC, L["o8"], (n.SEM_DVE, d_o))
-            c_op = P.proj("wo", NQ, KT, lambda h: L["o8"] + M * h, lambda t: tile(L["p_op"], t),
-                          first_wait=(n.SEM_ACT, a_q), fp8=True)
+            if "wo" in ROWS:         # group banks B2..B7 (scores/PV/p_pp read out by now)
+                c_op = P.proj_rows("wo", NQ, H, GCOLS, lambda h: L["o8"] + M * h, L["banks"][2:8],
+                                   lambda t: tile(L["p_op"], t), L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
+            else:
+                c_op = P.proj("wo", NQ, KT, lambda h: L["o8"] + M * h, lambda t: tile(L["p_op"], t),
+                              first_wait=(n.SEM_ACT, a_q), fp8=True)
             a_Pos = P.act_op(L["p_op"], L["Pos"], KT * M, n.F_COPY, wait=(n.SEM_PE, c_op), scale_ptr=s_o)
             ve.op(n.tensor_tensor, L["Pos"], L["wso"], L["Po"], KT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_Pos))
             ve.op(n.tensor_tensor, L["Po"], L["xT"], L["h1"], KT * M, n.ALU_ADD)
@@ -501,7 +538,7 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         # ---------------- MLP (streamed)
         if fp8:
             a_q, s_h = quantize(L["hn"], KT * M, L["hn8"], (n.SEM_DVE, d_hn))
-            if rows:
+            if "wg" in ROWS:
                 RB = L["banks"][:6]
                 P.proj_rows("wg", KT, I, GCOLS, lambda k: L["hn8"] + M * k, RB, lambda f: tile(L["p_g"], f),
                             L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
@@ -528,7 +565,7 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         d_a = ve.n
         if fp8:
             a_q, s_a = quantize(L["a"], FT * M, L["a8"], (n.SEM_DVE, d_a))
-            if rows:
+            if "wd" in ROWS:
                 c_dn = P.proj_rows("wd", FT, H, GCOLS, lambda f: L["a8"] + M * f, L["banks"][:6],
                                    lambda t: tile(L["p_dseg"], t), L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
             else:
