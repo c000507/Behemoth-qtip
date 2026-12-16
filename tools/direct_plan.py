@@ -59,6 +59,12 @@ class NeffCache:
         return self._get(f"mlp_{M}_{H}_{F}",
                          lambda d: glm_synth.emit(d, M, H, F, L, name="mlp"))
 
+    def qkvrope(self, M, H, RT, VT):
+        """Fused q/k/v projection + rope, ONE graph (tools/qkv_rope_synth.py)."""
+        import qkv_rope_synth
+        return self._get(f"qkvrope_{M}_{H}_{RT}_{VT}",
+                         lambda d: qkv_rope_synth.emit(d, M, H, RT, VT, name="qkvrope"))
+
     def sdpa(self, h, M, S, d):
         return self._get(f"sdpa_{h}_{M}_{S}_{d}",
                          lambda o: lift_hip.emit_sdpa(o, h, M, S, d, name="sdpa"))

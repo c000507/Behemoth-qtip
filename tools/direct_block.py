@@ -33,6 +33,9 @@ row-independent except sdpa, whose K/V views only see rows < S).
 usage: python3 tools/direct_block.py WORKDIR [--no-cc] [--fuse-mlp]
   --fuse-mlp: MLP half as 2 fused glm_synth SwiGLU graphs (F=512 slices) +
               2 adds instead of 36 per-op containers.
+  --fuse-qkv: q/k/v projection + rope as ONE graph (qkv_rope_synth) + 2
+              device copies of the new k/v rows, instead of 26 containers.
+  --fuse:     both.
 """
 import sys
 from pathlib import Path
@@ -41,6 +44,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import neffchain_run  # noqa: E402
+import qkv_rope_synth  # noqa: E402
 import rope_synth  # noqa: E402
 from direct_plan import ChainPlan, read_out  # noqa: E402
 from hip_frontend import decode_e4m3, encode_e4m3  # noqa: E402
@@ -110,7 +114,7 @@ def reference(m):
     return {"y": y[0], "h1": h1[0], "q": q, "k": k[0], "v": v[0], "a": a[0]}
 
 
-def build_direct(p: ChainPlan, m, fuse_mlp=False):
+def build_direct(p: ChainPlan, m, fuse_mlp=False, fuse_qkv=False):
     nc = p.neffs
     mm = nc.matmul(64, 512, 128)
     mul, add, silu = nc.mul(TILE), nc.add(TILE), nc.silu(TILE)
@@ -163,20 +167,40 @@ def build_direct(p: ChainPlan, m, fuse_mlp=False):
 
     # ---- attention half
     p.step(rmsg, ["X", "G1"], ["XN0", "XN"])
-    for h in range(NQ):
-        p.view(f"QO{h}", "QB", h * D * F, T)
-        p.step(mm, ["XN64", f"Wq{h}"], ["Q"])
-        p.step(mm, ["XN64", f"Wqr{h}"], ["QR"])
+    if fuse_qkv:
+        # one graph: [rope(q) | rope(k) | v] for 2 rows (row 1 = pad), written
+        # at the start of a [128,128] buffer whose rows 0..NQ-1 are then the
+        # stacked q heads for sdpa; k/v rows copied into the cache at POS.
+        Wcat, RT, VT = qkv_rope_synth.pack_weights(m["Wq"], m["Wk"], m["Wv"])
+        p.buf("Wcat", init=Wcat)
+        p.buf("CS", init=qkv_rope_synth.pack_tables([POS], THETA, 2, RT))
+        p.view("XN2", "XN", 0, 2 * H * F)
+        p.buf("QF", 128 * D * F)
+        p.view("QFO", "QF", 0, 2 * (RT + VT) * 128 * F)
+        p.step(nc.qkvrope(2, H, RT, VT), ["XN2", "Wcat", "CS"], ["QFO"])
+        p.view("QFK", "QF", NQ * D * F, D * F)
+        p.view("QFV", "QF", (NQ + NKV) * D * F, D * F)
+        p.view("KR", "KB", POS * D * F, D * F)
+        p.view("VR", "VB", POS * D * F, D * F)
+        p.copy("QFK", "KR")
+        p.copy("QFV", "VR")
+        qv = "QF"
+    else:
+        for h in range(NQ):
+            p.view(f"QO{h}", "QB", h * D * F, T)
+            p.step(mm, ["XN64", f"Wq{h}"], ["Q"])
+            p.step(mm, ["XN64", f"Wqr{h}"], ["QR"])
+            p.step(mul, ["Q", "C"], ["T1"])
+            p.step(mul, ["QR", "S"], ["T2"])
+            p.step(add, ["T1", "T2"], [f"QO{h}"])
+        p.step(mm, ["XN64", "Wk"], ["Q"])
+        p.step(mm, ["XN64", "Wkr"], ["QR"])
         p.step(mul, ["Q", "C"], ["T1"])
         p.step(mul, ["QR", "S"], ["T2"])
-        p.step(add, ["T1", "T2"], [f"QO{h}"])
-    p.step(mm, ["XN64", "Wk"], ["Q"])
-    p.step(mm, ["XN64", "Wkr"], ["QR"])
-    p.step(mul, ["Q", "C"], ["T1"])
-    p.step(mul, ["QR", "S"], ["T2"])
-    p.step(add, ["T1", "T2"], ["KO"])
-    p.step(mm, ["XN64", "Wv"], ["VO"])
-    p.step(sdpa, ["QV", "KV", "VV"], ["AS"])
+        p.step(add, ["T1", "T2"], ["KO"])
+        p.step(mm, ["XN64", "Wv"], ["VO"])
+        qv = "QV"
+    p.step(sdpa, [qv, "KV", "VV"], ["AS"])
     for j in range(H // 128):
         p.view(f"OO{j}", "OB", j * 128 * F, T)
         p.step(mm, ["AB", f"Wo{j}"], [f"OO{j}"])
@@ -214,7 +238,7 @@ def build_direct(p: ChainPlan, m, fuse_mlp=False):
             p.step(mm, [f"DB1", f"Wd{j}_1"], ["P1"])
             p.step(add, ["P0", "P1"], [f"DO{j}"])
         p.step(add, ["H116", "DO16"], ["Y"])
-    for o in ("Y", "H1", "QB", "KB", "VB", "AB"):
+    for o in ("Y", "H1", qv if fuse_qkv else "QB", "KB", "VB", "AB"):
         p.out(o)
 
 
@@ -278,11 +302,11 @@ def build_cc(p: ChainPlan, m):
     p.out("cy")
 
 
-def main(work: Path, with_cc=True, iters=20, fuse_mlp=False):
+def main(work: Path, with_cc=True, iters=20, fuse_mlp=False, fuse_qkv=False):
     m = make_model()
     ref = reference(m)
     p = ChainPlan(work / "plan")
-    build_direct(p, m, fuse_mlp=fuse_mlp)
+    build_direct(p, m, fuse_mlp=fuse_mlp, fuse_qkv=fuse_qkv)
     n_direct = p.nsteps()
     if with_cc:
         build_cc(p, m)
@@ -300,7 +324,7 @@ def main(work: Path, with_cc=True, iters=20, fuse_mlp=False):
         return d, rel
 
     print("direct path vs f64 reference:")
-    QB = read_out(out, "QB", (-1, D))
+    QB = read_out(out, "QF" if fuse_qkv else "QB", (-1, D))
     KB = read_out(out, "KB", (-1, D))
     VB = read_out(out, "VB", (-1, D))
     rep("q (rope, 4 heads)", QB[:NQ], ref["q"])
@@ -331,4 +355,5 @@ def main(work: Path, with_cc=True, iters=20, fuse_mlp=False):
 
 if __name__ == "__main__":
     sys.exit(main(Path(sys.argv[1]), with_cc="--no-cc" not in sys.argv,
-                  fuse_mlp="--fuse-mlp" in sys.argv))
+                  fuse_mlp="--fuse-mlp" in sys.argv or "--fuse" in sys.argv,
+                  fuse_qkv="--fuse-qkv" in sys.argv or "--fuse" in sys.argv))
