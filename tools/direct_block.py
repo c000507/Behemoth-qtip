@@ -37,6 +37,7 @@ usage: python3 tools/direct_block.py WORKDIR [--no-cc] [--fuse-mlp]
               device copies of the new k/v rows, instead of 26 containers.
   --fuse-o:   o-proj + residual as ONE graph (proj_res_synth) instead of 5.
   --fuse:     all three.
+  --one:      the whole block as ONE graph (block_synth) + 2 k/v cache copies.
 """
 import sys
 from pathlib import Path
@@ -250,6 +251,28 @@ def build_direct(p: ChainPlan, m, fuse_mlp=False, fuse_qkv=False, fuse_o=False):
         p.out(o)
 
 
+def build_one(p: ChainPlan, m):
+    """The whole block as ONE graph + 2 device copies of the new k/v rows into
+    next-step cache buffers (the in-graph caches keep row POS empty)."""
+    import block_synth
+    names = ["bx", "bwcat", "bcs", "bkc", "bvc", "bwo", "bwg", "bwu", "bwd", "bones", "bsel"]
+    for nm, a in zip(names, block_synth.pack_inputs(m, POS, THETA)):
+        p.buf(nm, init=a)
+    p.buf("BY", 2 * H * F)
+    p.buf("BKV", 2 * 256 * F)
+    p.step(p.neffs.block(H, NQ, I, POS, EPS), [f"input{i}={nm}" for i, nm in enumerate(names)],
+           ["output0=BY", "output1=BKV"])
+    KN = np.zeros((S, D), np.float32); KN[:POS] = m["Kc"]
+    VN = np.zeros((S, D), np.float32); VN[:POS] = m["Vc"]
+    p.buf("KN", init=KN); p.buf("VN", init=VN)
+    p.view("BK", "BKV", 0, D * F); p.view("BV", "BKV", D * F, D * F)
+    p.view("KNr", "KN", POS * D * F, D * F); p.view("VNr", "VN", POS * D * F, D * F)
+    p.copy("BK", "KNr")
+    p.copy("BV", "VNr")
+    for o in ("BY", "BKV", "KN", "VN"):
+        p.out(o)
+
+
 CC_GEN = r'''
 import io, os, sys
 import jax, jax.numpy as jnp
@@ -310,15 +333,19 @@ def build_cc(p: ChainPlan, m):
     p.out("cy")
 
 
-def main(work: Path, with_cc=True, iters=20, fuse_mlp=False, fuse_qkv=False, fuse_o=False):
+def main(work: Path, with_cc=True, iters=20, fuse_mlp=False, fuse_qkv=False, fuse_o=False,
+         one=False):
     m = make_model()
     ref = reference(m)
     p = ChainPlan(work / "plan")
-    build_direct(p, m, fuse_mlp=fuse_mlp, fuse_qkv=fuse_qkv, fuse_o=fuse_o)
+    if one:
+        build_one(p, m)
+    else:
+        build_direct(p, m, fuse_mlp=fuse_mlp, fuse_qkv=fuse_qkv, fuse_o=fuse_o)
     n_direct = p.nsteps()
     if with_cc:
         build_cc(p, m)
-    p.write(iters=iters)
+    p.write(iters=iters, bench=200)
     print(f"plan: {n_direct} direct steps, {len(p.neffs.paths)} distinct direct NEFFs"
           + (" + 1 neuronx-cc NEFF" if with_cc else ""))
     out = work / "out"
@@ -332,21 +359,32 @@ def main(work: Path, with_cc=True, iters=20, fuse_mlp=False, fuse_qkv=False, fus
         return d, rel
 
     print("direct path vs f64 reference:")
-    QB = read_out(out, "QF" if fuse_qkv else "QB", (-1, D))
-    KB = read_out(out, "KB", (-1, D))
-    VB = read_out(out, "VB", (-1, D))
-    rep("q (rope, 4 heads)", QB[:NQ], ref["q"])
-    rep("k new row (rope)", KB[POS], ref["k"])
-    rep("v new row", VB[POS], ref["v"])
-    rep("attn out (sdpa rows 0-3)", read_out(out, "AB")[:NQ * D], ref["a"])
-    rep("h1 = x + o", read_out(out, "H1")[:H], ref["h1"])
-    d, rel = rep("y = block output", read_out(out, "Y")[:H], ref["y"])
+    if one:
+        BKV = read_out(out, "BKV", (2, 256))
+        rep("k new row (rope)", BKV[0, :D], ref["k"])
+        rep("v new row", BKV[0, D:], ref["v"])
+        rep("k row in next cache", read_out(out, "KN", (S, D))[POS], ref["k"])
+        d, rel = rep("y = block output", read_out(out, "BY")[:H], ref["y"])
+    else:
+        QB = read_out(out, "QF" if fuse_qkv else "QB", (-1, D))
+        KB = read_out(out, "KB", (-1, D))
+        VB = read_out(out, "VB", (-1, D))
+        rep("q (rope, 4 heads)", QB[:NQ], ref["q"])
+        rep("k new row (rope)", KB[POS], ref["k"])
+        rep("v new row", VB[POS], ref["v"])
+        rep("attn out (sdpa rows 0-3)", read_out(out, "AB")[:NQ * D], ref["a"])
+        rep("h1 = x + o", read_out(out, "H1")[:H], ref["h1"])
+        d, rel = rep("y = block output", read_out(out, "Y")[:H], ref["y"])
     ok = rel < 1e-4
     if with_cc and (out / "cy").exists():
         print("neuronx-cc path vs f64 reference:")
         rep("y (cc)", read_out(out, "cy"), ref["y"])
-        rep("y direct vs cc", read_out(out, "Y")[:H], read_out(out, "cy"))
-    lines = (out / "timing.txt").read_text().splitlines()
+        rep("y direct vs cc", read_out(out, "BY" if one else "Y")[:H], read_out(out, "cy"))
+    alllines = (out / "timing.txt").read_text().splitlines()
+    lines = [l for l in alllines if not l.startswith("bench")]
+    for l in alllines:
+        if l.startswith("bench"):
+            print(" ", l)
     tot = sum(float(l.split("avg")[1].split()[0]) for l in lines[:n_direct])
     print(f"direct chain: {n_direct} executes, sum of step avgs {tot:.1f} us")
     for l in lines[n_direct:]:
@@ -365,4 +403,5 @@ if __name__ == "__main__":
     sys.exit(main(Path(sys.argv[1]), with_cc="--no-cc" not in sys.argv,
                   fuse_mlp="--fuse-mlp" in sys.argv or "--fuse" in sys.argv,
                   fuse_qkv="--fuse-qkv" in sys.argv or "--fuse" in sys.argv,
-                  fuse_o="--fuse-o" in sys.argv or "--fuse" in sys.argv))
+                  fuse_o="--fuse-o" in sys.argv or "--fuse" in sys.argv,
+                  one="--one" in sys.argv))

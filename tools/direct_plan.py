@@ -71,6 +71,12 @@ class NeffCache:
         return self._get(f"projres_{M}_{K}_{N}",
                          lambda d: proj_res_synth.emit(d, M, K, N, name="projres"))
 
+    def block(self, H, NQ, I, POS, eps):
+        """Whole decode block, ONE graph (tools/block_synth.py)."""
+        import block_synth
+        return self._get(f"block_{H}_{NQ}_{I}_{POS}",
+                         lambda d: block_synth.emit(d, H, NQ, I, POS, eps, name="block"))
+
     def sdpa(self, h, M, S, d):
         return self._get(f"sdpa_{h}_{M}_{S}_{d}",
                          lambda o: lift_hip.emit_sdpa(o, h, M, S, d, name="sdpa"))
@@ -115,8 +121,9 @@ class ChainPlan:
         self.outs.append(v)
         self.lines.append(f"out {v}")
 
-    def write(self, iters: int = 20) -> Path:
-        (self.root / "plan.txt").write_text("\n".join(self.lines + [f"iters {iters}"]) + "\n")
+    def write(self, iters: int = 20, bench: int = 0) -> Path:
+        extra = [f"iters {iters}"] + ([f"bench {bench}"] if bench else [])
+        (self.root / "plan.txt").write_text("\n".join(self.lines + extra) + "\n")
         return self.root
 
     def nsteps(self) -> int:

@@ -52,7 +52,7 @@ def reaches(g, fn, seen=None):
 def classify():
     report = []
     for src in ("lift_hip.py", "tile_ir.py", "glm_synth.py", "rope_synth.py",
-                "qkv_rope_synth.py", "proj_res_synth.py"):
+                "qkv_rope_synth.py", "proj_res_synth.py", "block_synth.py", "nisa.py"):
         p = TOOLS / src
         if not p.exists(): continue
         tree = module_fns(p)

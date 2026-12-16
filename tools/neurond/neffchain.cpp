@@ -14,6 +14,8 @@
 //   copy SRC DST                   device->device nrt_tensor_copy (views)
 //   out  VIEW                      read back after the run -> OUTDIR/VIEW
 //   iters N                        timed chain repetitions (default 20)
+//   bench N                        additionally time every step alone, N
+//                                  back-to-back executes (no model switch)
 //
 // Semantics: the chain runs once (warm), outputs are read, then the chain
 // is re-run N times for timing. Steps must therefore be idempotent (no
@@ -88,7 +90,7 @@ int main(int argc, char** argv) {
     std::map<std::string, View> views;
     std::vector<Step> steps;
     std::vector<std::string> outs;
-    long iters = 20;
+    long iters = 20, bench = 0;
 
     std::ifstream pf(plan);
     std::string line;
@@ -148,6 +150,8 @@ int main(int argc, char** argv) {
             outs.push_back(v);
         } else if (kw == "iters") {
             ls >> iters;
+        } else if (kw == "bench") {
+            ls >> bench;
         } else {
             std::fprintf(stderr, "FAIL unknown directive %s\n", where.c_str());
             return 2;
@@ -276,6 +280,22 @@ int main(int argc, char** argv) {
                       s.is_copy ? ("copy " + s.src).c_str() : s.neff.c_str(),
                       iters ? s.total / iters : 0.0, s.best);
         rep << b;
+    }
+    for (size_t si = 0; si < steps.size() && bench > 0; ++si) {
+        auto& s = steps[si];
+        if (s.is_copy) continue;
+        double tot = 0, best = 1e30;
+        for (long it = 0; it < bench; ++it) {
+            auto t0 = std::chrono::steady_clock::now();
+            NRT_STATUS st = nrt_execute(s.model, s.in, s.out);
+            double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            if (st != NRT_SUCCESS) { std::fprintf(stderr, "FAIL bench step %zu\n", si); return 2; }
+            tot += us; best = std::min(best, us);
+        }
+        char bb[256];
+        std::snprintf(bb, sizeof bb, "bench %3zu %-28s avg %9.1f us  min %9.1f us  (%ld back-to-back)\n",
+                      si, s.neff.c_str(), tot / bench, best, bench);
+        rep << bb;
     }
     char b[256];
     std::snprintf(b, sizeof b, "chain steps=%zu iters=%ld avg %.1f us min %.1f us\n",

@@ -129,7 +129,8 @@ class VeChain:
 
     def op(self, builder, *a, ext=None, **kw):
         if ext is not None:
-            self._emit(ts(self.scratch, self.scratch, 1, ALU_BYPASS, 0.0, ALU_BYPASS, 0.0,
+            # carrier: reads the (never DVE-written) identity, writes the scratch word
+            self._emit(ts(IDENT, self.scratch, 1, ALU_BYPASS, 0.0, ALU_BYPASS, 0.0,
                           wait=ext, upd=SEM_DVE))
         w = (SEM_DVE, self.n) if self.n else None
         return self._emit(builder(*a, wait=w, upd=SEM_DVE, **kw))
