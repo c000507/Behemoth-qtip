@@ -1169,3 +1169,27 @@ def emit_rmsnorm(outdir: Path, M: int, K: int, eps: float = 1e-6,
                     str(out), str(out / f"{name}.neff"), "--name", f"{name}.neff"],
                    check=True, capture_output=True)
     return out / f"{name}.neff"
+
+
+def emit_residual_add(outdir: Path, n: int, name: str = "resadd") -> Path:
+    """residual_add: y = a + b via op65 DVE ADD (0x8004).
+
+    Thin wrapper over resadd_synth.emit_residual_add (dve_add_synth
+    template A, ACT scale 1.0). input0 = a, input1 = b, output0 = y
+    (separate buffer; RMW ping-pong contract, memory 35).
+    """
+    import resadd_synth
+    return resadd_synth.emit_residual_add(outdir, n, name=name)
+
+
+def emit_residual_add_scaled(outdir: Path, n: int, scale, width: int | None = None,
+                             name: str = "resadd_scaled") -> dict:
+    """residual_add_scaled: y = a + scale*b, two-container chain.
+
+    Thin wrapper over resadd_synth.emit_residual_add_scaled:
+    mul (ew MULT, t = b*s_tiled) -> add (op65 ADD, y = a+t).
+    Returns {"mul", "add", "s_tiled", "dir"} paths.
+    """
+    import resadd_synth
+    return resadd_synth.emit_residual_add_scaled(outdir, n, scale, width,
+                                                 name=name)

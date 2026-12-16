@@ -143,6 +143,7 @@ void usage() {
     std::cerr <<
         "usage: emit_neff <family> [params...] --out FILE --tables DIR [--name NAME]\n"
         "  elementwise  <n> [scale]\n"
+        "  add          <n>                          (y = a + b, op65 ADD)\n"
         "  matmul       <M> <K> <N>\n"
         "  rms          <M> <K> [eps]\n"
         "  rmsg         <M> <K> [eps]\n"
@@ -178,6 +179,11 @@ int main(int argc, char** argv) {
             auto tables = load_tables(tables_dir, tables_ew_family());
             nb = ncont::build_elementwise(n, scale, tables,
                                           name.empty() ? "elementwise" : name);
+        } else if (family == "add") {
+            if (pos.size() < 1) { usage(); return 2; }
+            int n = std::stoi(pos[0]);
+            auto tables = load_tables(tables_dir, tables_ew_family());
+            nb = ncont::build_add(n, tables, name.empty() ? "resadd" : name);
         } else if (family == "matmul") {
             if (pos.size() < 3) { usage(); return 2; }
             int M = std::stoi(pos[0]), K = std::stoi(pos[1]), N = std::stoi(pos[2]);

@@ -263,18 +263,10 @@ KERNELS: dict[str, KernelSpec] = {
               "writeback. Engine: DVE + ACT."),
     "residual_kernel": KernelSpec("residual_kernel", "add", "ops.hip",
                                   "state += x",
-                                  needs="DVE ADD (op65 arith twin; ALU code "
-                                  "next to MUL 0x8006 - probe required) + "
-                                  "state staged as both input and output. "
-                                  "Read-modify-write on one buffer races "
-                                  "(memory 35) -> ping-pong dst buffers. "
-                                  "Engine: DVE."),
+                                  emitter="emit_residual_add"),
     "residual_scaled_kernel": KernelSpec("residual_scaled_kernel", "scaled_add", "ops.hip",
                                          "state += bf16(x * scale[col])",
-                                         needs="MUL + ADD chain: two DVE "
-                                         "passes with ping-pong buffers, or "
-                                         "one fused pass if the DVE ALU "
-                                         "supports mul-then-add. Engine: DVE."),
+                                         emitter="emit_residual_add_scaled"),
     "silu_kernel": KernelSpec("silu_kernel", "silu", "ops.hip",
                                "y = silu(gate) * up",
                                needs="silu(x) = x/(1+exp(-x)): ACT exp pass "
@@ -334,14 +326,8 @@ OPS_WIRE: dict[str, OpWire] = {
         "emit_rmsnorm + quantize direction: DVE row-max reduce (op66 max "
         "twin) + E4M3 encode (BITVEC op81/83 or ACT LUT) + scale writeback. "
         "Engine: DVE + ACT."),
-    "add": OpWire("add", None,
-        "DVE ADD (op65 arith twin; ALU code next to MUL 0x8006 - probe "
-        "required) + state staged as both input and output. "
-        "Read-modify-write on one buffer races (memory 35) -> ping-pong dst "
-        "buffers. Engine: DVE."),
-    "scaled_add": OpWire("scaled_add", None,
-        "MUL + ADD chain: two DVE passes with ping-pong buffers, or one "
-        "fused pass if the DVE ALU supports mul-then-add. Engine: DVE."),
+    "add": OpWire("add", "emit_residual_add"),
+    "scaled_add": OpWire("scaled_add", "emit_residual_add_scaled"),
     "silu": OpWire("silu", None,
         "silu(x) = x/(1+exp(-x)): ACT exp pass on gate (exp LUT exists - "
         "softmax uses it) -> DVE add-1 -> DVE div -> DVE mul by up. "
@@ -915,7 +901,57 @@ _OP_BUILDERS = {
                                        p.get("scale", 1.0)),
     "dequant": lambda p: build_dequant_plan(p["M"], p["K"], p["q"], p["s"]),
     "softmax": lambda p: build_softmax_plan(p["M"], p["K"], p.get("x")),
+    "add": lambda p: build_add_plan(p["n"], p["a"], p["b"]),
+    "scaled_add": lambda p: build_scaled_add_plan(p["n"], p["a"], p["b"],
+                                                  p["scale"], p.get("width")),
 }
+
+
+def build_add_plan(n: int, a, b) -> tuple[EmitPlan, dict]:
+    """residual_add: y = a + b (op65 DVE ADD 0x8004, single container).
+
+    RMW contract (memory 35): output0 is a separate HBM variable. Runtime
+    state += x feeds input0=state, input1=x, reads output0, then
+    state <- output0 (copy or buffer swap). Never alias state as input and
+    output (in-stream write-then-read races).
+    """
+    import resadd_synth
+    resadd_synth.check_domain(n)
+    a = np.ascontiguousarray(np.asarray(a, dtype=np.float32))
+    b = np.ascontiguousarray(np.asarray(b, dtype=np.float32))
+    if a.shape != (n,) or b.shape != (n,):
+        raise ValueError(f"hip_frontend: add a/b shape {a.shape}/{b.shape} "
+                         f"!= ({n},)")
+    y_ref = resadd_synth.residual_add_ref(a, b)
+    step = EmitStep(emitter="emit_residual_add", args={"n": n},
+                    tensors={"input0": a, "input1": b})
+    plan = EmitPlan(steps=[step], shapes={"n": n}, op="add")
+    return plan, {"a": a, "b": b, "y_ref": y_ref}
+
+
+def build_scaled_add_plan(n: int, a, b, scale, width: int | None = None
+                          ) -> tuple[EmitPlan, dict]:
+    """residual_add_scaled: y = a + b*scale[col], two-container chain.
+
+    mul: t = b * s_tiled (ew MULT) -> add: y = a + t (op65 ADD).
+    s_tiled = per-column scale tiled to n (n = rows*width), or scalar
+    broadcast. Ping-pong via HBM: mul output0 feeds add input1.
+    """
+    import resadd_synth
+    resadd_synth.check_domain(n)
+    a = np.ascontiguousarray(np.asarray(a, dtype=np.float32))
+    b = np.ascontiguousarray(np.asarray(b, dtype=np.float32))
+    if a.shape != (n,) or b.shape != (n,):
+        raise ValueError(f"hip_frontend: scaled_add a/b shape "
+                         f"{a.shape}/{b.shape} != ({n},)")
+    s_tiled = resadd_synth.tile_scale(scale, n, width)
+    y_ref = resadd_synth.residual_add_scaled_ref(a, b, scale, width)
+    step = EmitStep(emitter="emit_residual_add_scaled",
+                    args={"n": n, "scale": scale, "width": width},
+                    tensors={"input0": a, "input1": b, "s_tiled": s_tiled})
+    plan = EmitPlan(steps=[step], shapes={"n": n, "width": width or 0},
+                    op="scaled_add")
+    return plan, {"a": a, "b": b, "s_tiled": s_tiled, "y_ref": y_ref}
 
 
 def build_op_plan(op: str, **params) -> tuple[EmitPlan, dict]:
@@ -946,6 +982,7 @@ _OP_INPUT_DTYPES = {
     "emit_softmax": {"input0": "f32"},
     "emit_dequant": {"input0": "u8", "input1": "f32"},
     "emit_elementwise": {"input0": "f32", "input1": "f32"},
+    "emit_residual_add": {"input0": "f32", "input1": "f32"},
     "emit_matmul_synth": {"input0": "f32", "input1": "f32"},
 }
 _DTYPE_NP = {"f32": np.float32, "u8": np.uint8}
@@ -974,4 +1011,28 @@ def execute_op_plan(plan: EmitPlan, outdir: str | Path,
         p.write_bytes(np.ascontiguousarray(t, _DTYPE_NP[dt]).tobytes())
         inputs[iname] = p
     return {"neff": neff, "inputs": inputs, "dtypes": dtypes,
+            "op": plan.op, "shapes": plan.shapes}
+
+
+def execute_scaled_add_plan(plan: EmitPlan, outdir: str | Path,
+                            name: str = "resadd_scaled") -> dict:
+    """Emit the residual_add_scaled two-container chain; write raw inputs.
+
+    Returns {"chain": [mul_neff, add_neff], "inputs": {a,b,s_tiled}, ...}.
+    Driver feed order: mul(input1=b, input1=s_tiled) -> t;
+    add(input0=a, input1=t) -> y. Compare y against the plan's y_ref.
+    """
+    import lift_hip
+    assert len(plan.steps) == 1 and plan.op == "scaled_add"
+    step = plan.steps[0]
+    out = Path(outdir)
+    out.mkdir(parents=True, exist_ok=True)
+    r = lift_hip.emit_residual_add_scaled(outdir=out, name=name, **step.args)
+    inputs = {}
+    for iname in ("input0", "input1", "s_tiled"):
+        p = out / f"{iname}.f32"
+        p.write_bytes(np.ascontiguousarray(step.tensors[iname],
+                                           np.float32).tobytes())
+        inputs[iname] = p
+    return {"chain": [r["mul"], r["add"]], "inputs": inputs,
             "op": plan.op, "shapes": plan.shapes}

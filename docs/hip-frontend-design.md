@@ -96,8 +96,8 @@ The frontend extracts semantics (op + shapes + scales) and discards the mechanis
 | `cast_kernel` / `cast_scaled` | `y = bf16(x * scale[i%width])` | **WIRED** `emit_elementwise` (scale folded into w input; bf16 cast = host boundary) |
 | `norm_kernel` / `rms_norm` | RMSNorm: `y = x * rsqrt(mean(x²)+eps) * w` | **WIRED** `emit_rmsnorm` (unweighted; w = compose `emit_elementwise`) |
 | `norm_quantize_kernel` | RMSNorm + per-row max + FP8 quant + scale out | **unimplemented** (quantize direction) |
-| `residual_kernel` / `residual_add` | `state += x` | **unimplemented** (no add emitter) |
-| `residual_scaled_kernel` | `state += bf16(x*scale)` | **unimplemented** |
+| `residual_kernel` / `residual_add` | `state += x` | **WIRED** `emit_residual_add` (op65 DVE ADD 0x8004; output0 separate → RMW ping-pong contract) |
+| `residual_scaled_kernel` | `state += bf16(x*scale)` | **WIRED** `emit_residual_add_scaled` (MULT→ADD two-container chain) |
 | `silu_kernel` / `silu_multiply` | `y = silu(gate) * up` | **unimplemented** (ACT exp LUT exists; silu pass new) |
 | `silu_quantize_kernel` | silu + row-max + FP8 quant | **unimplemented** |
 | `rope_kernel` / `rope_quantize` | rotate-half sincos + optional quant | **unimplemented** (needs positions input, pow/sincos) |
@@ -339,6 +339,8 @@ builders + a single-step executor, on top of the Phase 1 registry/parser.
 | `scale` (cast) | `emit_elementwise` | n ≤ ~524160 | `scale * x * w` |
 | `dequant` | `emit_dequant` | `deq_synth.VALIDATED` | `q.cast(f32) * s[col]` |
 | `softmax` | `emit_softmax` | `sf_synth.VALIDATED` (8 shapes) | rowwise softmax |
+| `add` (residual) | `emit_residual_add` | `resadd_synth.VALIDATED` (n>128, P≤4095) | `a + b` (op65 ADD 0x8004) |
+| `scaled_add` | `emit_residual_add_scaled` | same domain | `a + b*scale[col]` (MULT→ADD chain) |
 
 - `build_op_plan(op, **params)` dispatches to the builder; unimplemented ops
   raise `UnimplementedOpError` naming the emitter work required.
@@ -355,9 +357,11 @@ builders + a single-step executor, on top of the Phase 1 registry/parser.
 | rmsnorm | (128,128) eps 1e-6 | 67.0 µs | 7.15e-07 | < 1e-4 ✓ |
 | dequant | (128,128) | 67.0 µs | 0.0 (bit-exact) | < 1e-4 ✓ |
 | softmax | (128,128) | 66.1 µs | 3.32e-07 | < 1e-4 ✓ |
+| resadd (add) | n=1024 | 66.0 µs | 0.0 (bit-exact) | < 1e-4 ✓ |
+| resadd_scaled (chain) | n=1024, width=256 | 66.5 µs | 0.0 (bit-exact) | < 1e-4 ✓ |
 
-Driver: `tools/hip_frontend_ops_device.sh`. Local suite: `hip_frontend_test.py`
-(`test_ops_wiring` + `build_test_ops`).
+Driver: `tools/hip_frontend_ops_device.sh` + `tools/resadd_device.sh`. Local
+suite: `hip_frontend_test.py` (`test_ops_wiring` + `build_test_ops`).
 
 ### 8.3 Unimplemented ops — emitter work each requires
 
@@ -366,8 +370,8 @@ Registered in `OPS_WIRE` with `emitter=None` + a `needs` string (raised by
 
 | op | emitter work required | engine |
 |---|---|---|
-| `add` (residual) | DVE ADD = op65 arith twin, ALU code **0x8004** (decoded from libnrt DWARF, device bit-exact vs a+b at n∈{1024,4096,8192}; SUB 0x8005 / MAX 0x8008 / MIN 0x8009 also bit-exact). Emitter `tools/neuron_asm/dve_add.hpp` + `tools/dve_add_synth.py`. State staged as both input and output; read-modify-write on one buffer races (memory 35) → ping-pong dst buffers. | DVE |
-| `scaled_add` | MUL + ADD chain: two DVE passes with ping-pong buffers, or one fused mul-then-add pass. | DVE |
+| `add` (residual) | **IMPLEMENTED** — `emit_residual_add` (op65 ALU 0x8004, device bit-exact n∈{1024,4096,8192}; SUB 0x8005 / MAX 0x8008 / MIN 0x8009 also bit-exact). Emitters `tools/neuron_asm/dve_add.hpp` + `tools/dve_add_synth.py` + `tools/resadd_synth.py`; C++ family `build_add` (container.hpp) + `emit_neff add <n>`. RMW: output0 separate HBM var; state += x feeds input0=state, input1=x, reads output0, then state ← output0 (ping-pong, memory 35). | DVE |
+| `scaled_add` | **IMPLEMENTED** — `emit_residual_add_scaled`: two-container chain mul (ew MULT, t = b·s_tiled) → add (op65 ADD, y = a + t), ping-pong via HBM. Checked alternatives: op67 (TENSOR_SCALAR_ARITH) is template-B only (n≤128, no P pass field) → cannot fold scalar at n>128; op65 scalar src1 has no scalar carrier in template A (op10 @224 is template-B only). Per-column scale tiled host-side (`resadd_synth.tile_scale`). | DVE |
 | `silu` | `silu(x)=x/(1+exp(-x))`: ACT exp pass on gate (exp LUT exists — softmax uses it) → DVE add-1 (op65 ALU 0x8004, decoded) → DVE div → DVE mul by up. Alt: custom ACT function table. NOTE: op65 ALU 0x8007 DIVIDE executes but returns 0 — divide operand staging differs from add/mul, separate decode needed before silu div. | ACT + DVE |
 | `silu_quant` | silu chain + DVE row-max reduce (op66 max) + E4M3 encode (BITVEC op81/83 or ACT LUT) + scale writeback. | DVE + ACT |
 | `rmsnorm_quant` | `emit_rmsnorm` + quantize direction: DVE row-max reduce (op66 max) + E4M3 encode + scale writeback. | DVE + ACT |
@@ -382,6 +386,11 @@ Registered in `OPS_WIRE` with `emitter=None` + a `needs` string (raised by
   softmax}_plan`, `build_op_plan`, `execute_op_plan`, `EmitPlan.op`.
 - `tools/hip_frontend_test.py` — `test_ops_wiring`, `build_test_ops`.
 - `tools/hip_frontend_ops_device.sh` — device driver (new).
+- `tools/resadd_synth.py` — residual_add/scaled_add emitters + refs + guards (new).
+- `tools/resadd_device.sh` — residual device driver (new).
+- `tools/neuron_asm/container.hpp` — `ew_assembly` (shared) + `build_add`.
+- `tools/neuron_asm/emit_neff.cpp` — `add <n>` family.
+- `tools/lift_hip.py` — `emit_residual_add` / `emit_residual_add_scaled` wrappers.
 - `docs/hip-frontend-design.md` — this section + §2 status.
 
 ---

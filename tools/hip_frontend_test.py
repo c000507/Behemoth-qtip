@@ -359,10 +359,12 @@ def test_ops_wiring() -> None:
     # wired ops bind to class-A emitters
     wired = {op: w.emitter for op, w in hf.OPS_WIRE.items() if w.emitter}
     if wired != {"rmsnorm": "emit_rmsnorm", "scale": "emit_elementwise",
-                 "dequant": "emit_dequant", "softmax": "emit_softmax"}:
+                 "dequant": "emit_dequant", "softmax": "emit_softmax",
+                 "add": "emit_residual_add",
+                 "scaled_add": "emit_residual_add_scaled"}:
         fail(f"unexpected wired set: {wired}")
     # unimplemented ops raise UnimplementedOpError with a needs message
-    for op in ("add", "scaled_add", "silu", "silu_quant", "rope",
+    for op in ("silu", "silu_quant", "rope",
                "rope_quant", "gather", "rmsnorm_quant"):
         try:
             hf.build_op_plan(op, M=128, K=128)
@@ -399,6 +401,35 @@ def test_ops_wiring() -> None:
     y = (e / e.sum(axis=1, keepdims=True)).astype(np.float32)
     if np.abs(y - ref["y_ref"]).max() > 1e-6:
         fail("softmax y_ref mismatch")
+    # residual_add / residual_add_scaled plan builders
+    n = 1024
+    ra = rng.standard_normal(n).astype(np.float32)
+    rb = rng.standard_normal(n).astype(np.float32)
+    plan, ref = hf.build_op_plan("add", n=n, a=ra, b=rb)
+    y = (ra + rb).astype(np.float32)
+    if np.abs(y - ref["y_ref"]).max() > 0:
+        fail("add y_ref mismatch")
+    width = 256
+    rsc = rng.standard_normal(width).astype(np.float32)
+    plan, ref = hf.build_op_plan("scaled_add", n=n, a=ra, b=rb, scale=rsc,
+                                  width=width)
+    s_tiled = np.tile(rsc, n // width)
+    y = (ra + rb * s_tiled).astype(np.float32)
+    if np.abs(y - ref["y_ref"]).max() > 0:
+        fail("scaled_add y_ref mismatch")
+    # scalar scale broadcast
+    plan, ref = hf.build_op_plan("scaled_add", n=n, a=ra, b=rb, scale=2.5)
+    y = (ra + rb * 2.5).astype(np.float32)
+    if np.abs(y - ref["y_ref"]).max() > 0:
+        fail("scaled_add scalar y_ref mismatch")
+    # domain guards
+    try:
+        hf.build_op_plan("add", n=128, a=np.zeros(128, np.float32),
+                         b=np.zeros(128, np.float32))
+    except ValueError:
+        pass
+    else:
+        fail("add n=128 should raise (template A requires n>128)")
     # domain guards
     try:
         hf.build_rmsnorm_plan(64, 64)
@@ -453,14 +484,35 @@ def build_test_ops(outdir: Path) -> dict:
     r = hf.execute_op_plan(plan, outdir / "cast", name="cast")
     np.save(outdir / "cast" / "y_ref.npy", ref["y_ref"])
     ops_out["cast"] = r
+    # residual_add (op65 ADD, y = a + b)
+    n = 1024
+    ra = rng.standard_normal(n).astype(np.float32)
+    rb = rng.standard_normal(n).astype(np.float32)
+    plan, ref = hf.build_op_plan("add", n=n, a=ra, b=rb)
+    r = hf.execute_op_plan(plan, outdir / "resadd", name="resadd")
+    np.save(outdir / "resadd" / "y_ref.npy", ref["y_ref"])
+    ops_out["resadd"] = r
     manifest = {"maxdiff_target": MAXDIFF_TARGET,
                 "ops": {k: {"neff": str(v["neff"]),
                             "inputs": {n2: str(p) for n2, p in v["inputs"].items()},
                             "dtypes": v["dtypes"]}
                         for k, v in ops_out.items()}}
+    # residual_add_scaled (two-container chain: mul -> add)
+    width = 256
+    rsc = rng.standard_normal(width).astype(np.float32)
+    plan, ref = hf.build_op_plan("scaled_add", n=n, a=ra, b=rb, scale=rsc,
+                                 width=width)
+    r2 = hf.execute_scaled_add_plan(plan, outdir / "resadd_scaled",
+                                     name="resadd_scaled")
+    np.save(outdir / "resadd_scaled" / "y_ref.npy", ref["y_ref"])
+    manifest["scaled_add"] = {
+        "chain": [str(p) for p in r2["chain"]],
+        "inputs": {n2: str(p) for n2, p in r2["inputs"].items()},
+        "feed": {"mul": ["input1", "s_tiled"], "add": ["input0", "MUL_OUT"]},
+    }
     (outdir / "manifest.json").write_text(json.dumps(manifest, indent=1))
-    print(f"[ops-device] emitted {len(ops_out)} ops: "
-          f"{sorted(ops_out)} -> {outdir}")
+    print(f"[ops-device] emitted {len(ops_out) + 1} ops: "
+          f"{sorted(ops_out) + ['resadd_scaled']} -> {outdir}")
     return manifest
 
 

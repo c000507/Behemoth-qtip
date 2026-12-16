@@ -25,6 +25,7 @@
 
 #include "act.hpp"
 #include "deq.hpp"
+#include "dve_add.hpp"
 #include "ew.hpp"
 #include "gather.hpp"
 #include "hexbytes.hpp"
@@ -398,14 +399,11 @@ inline NeffBuild finalize(std::vector<nasm::NeffFile> files,
 
 // ------------------------------------------------------------- families ----
 
-// elementwise(n, scale): y = scale*x*w over n f32. Streams = ew synth.
-inline NeffBuild build_elementwise(int n, float scale, const TableSet& tables,
-                                   const std::string& name = "elementwise") {
-    int P = (n + 127) / 128;
-    if (n <= 0 || P > 4095)
-        throw std::invalid_argument(
-            "n out of supported numerics range (1..~524160; P*16 must fit u16)");
-    auto streams = new_::synth_streams(n, scale);
+// Shared assembly for the ew template-A container family (elementwise,
+// add): streams + ref tables + sg texts + def/neff/kelf/metrics/info.
+inline NeffBuild ew_assembly(
+    const std::map<std::string, std::vector<uint8_t>>& streams, int n,
+    const TableSet& tables, const std::string& name) {
     Members m;
     for (const auto& [fn, data] : streams) m.add_sg(fn, data);
     m.add_tables(tables, {"act_info.json", "exp_and_others.json",
@@ -453,6 +451,37 @@ inline NeffBuild build_elementwise(int n, float scale, const TableSet& tables,
     m.add_text("metrics.json", "[]");
     m.add_text("info.json", info_text(name + ".neff"));
     return finalize(std::move(m.files), name + ".neff");
+}
+
+// elementwise(n, scale): y = scale*x*w over n f32. Streams = ew synth.
+inline NeffBuild build_elementwise(int n, float scale, const TableSet& tables,
+                                   const std::string& name = "elementwise") {
+    int P = (n + 127) / 128;
+    if (n <= 0 || P > 4095)
+        throw std::invalid_argument(
+            "n out of supported numerics range (1..~524160; P*16 must fit u16)");
+    auto streams = new_::synth_streams(n, scale);
+    return ew_assembly(streams, n, tables, name);
+}
+
+// add(n): y = a + b over n f32 (residual_add / split-K merge primitive).
+// Streams = ew template A with the op65 ALU code patched to ADD (0x8004);
+// ACT scale 1.0 makes the activate pass an f32 bit-exact passthrough.
+// Template A requires n > 128.
+// RMW contract (memory 35): output0 is a SEPARATE HBM variable, never
+// aliased to input0/input1. Runtime state += x: input0 = state, input1 = x,
+// read output0, then state <- output0 (copy or buffer swap = ping-pong).
+inline NeffBuild build_add(int n, const TableSet& tables,
+                           const std::string& name = "resadd") {
+    if (n <= 128)
+        throw std::invalid_argument(
+            "build_add: op65 TT arith requires n>128 (template A)");
+    int P = (n + 127) / 128;
+    if (P > 4095)
+        throw std::invalid_argument(
+            "build_add: n out of supported numerics range (P*16 must fit u16)");
+    auto streams = dve_add::synth_add_streams(n);
+    return ew_assembly(streams, n, tables, name);
 }
 
 // matmul(M, K, N): y = x @ w. Streams = mm synth PE/Pool + act synth +
