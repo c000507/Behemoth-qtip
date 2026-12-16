@@ -14,6 +14,10 @@
 //   copy SRC DST                   device->device nrt_tensor_copy (views)
 //   out  VIEW                      read back after the run -> OUTDIR/VIEW
 //   iters N                        timed chain repetitions (default 20)
+//   core N                         NeuronCore for the following buf / step lines
+//                                  (NEFFs load once per (file, core))
+//   hcopy SRC DST                  copy through host memory (read + write;
+//                                  for views on different NeuronCores)
 //   bench N                        additionally time every step alone, N
 //                                  back-to-back executes (no model switch)
 //
@@ -61,6 +65,8 @@ static std::vector<std::string> split(const std::string& s, char c) {
 struct View { nrt_tensor_t* t; size_t bytes; };
 struct Step {
     bool is_copy = false;
+    bool host = false;
+    int core = 0;
     std::string neff, src, dst;
     std::vector<std::string> ins, outs;
     nrt_model_t* model = nullptr;
@@ -91,6 +97,7 @@ int main(int argc, char** argv) {
     std::vector<Step> steps;
     std::vector<std::string> outs;
     long iters = 20, bench = 0;
+    int cur_core = 0;
 
     std::ifstream pf(plan);
     std::string line;
@@ -108,7 +115,7 @@ int main(int argc, char** argv) {
             size_t bytes;
             ls >> name >> bytes >> init;
             nrt_tensor_t* t = nullptr;
-            CHECK(nrt_tensor_allocate(NRT_TENSOR_PLACEMENT_DEVICE, 0, bytes, name.c_str(), &t), where);
+            CHECK(nrt_tensor_allocate(NRT_TENSOR_PLACEMENT_DEVICE, cur_core, bytes, name.c_str(), &t), where);
             if (!init.empty()) {
                 std::string d = slurp(dir / init);
                 if (d.size() != bytes) {
@@ -136,8 +143,17 @@ int main(int argc, char** argv) {
             Step s;
             std::string ins, outs_;
             ls >> s.neff >> ins >> outs_;
+            s.core = cur_core;
             s.ins = split(ins, ',');
             s.outs = split(outs_, ',');
+            steps.push_back(std::move(s));
+        } else if (kw == "core") {
+            ls >> cur_core;
+        } else if (kw == "hcopy") {
+            Step s;
+            s.is_copy = true;
+            s.host = true;
+            ls >> s.src >> s.dst;
             steps.push_back(std::move(s));
         } else if (kw == "copy") {
             Step s;
@@ -171,16 +187,17 @@ int main(int argc, char** argv) {
             }
             continue;
         }
-        if (!loaded.count(s.neff)) {
+        const std::string key = s.neff + "@" + std::to_string(s.core);
+        if (!loaded.count(key)) {
             std::string blob = slurp(dir / s.neff);
             nrt_model_t* m = nullptr;
-            NRT_STATUS st = nrt_load(blob.data(), blob.size(), 0, 1, &m);
+            NRT_STATUS st = nrt_load(blob.data(), blob.size(), s.core, 1, &m);
             for (int a = 0; a < 2 && st != NRT_SUCCESS; ++a)
-                st = nrt_load(blob.data(), blob.size(), 0, 1, &m);
+                st = nrt_load(blob.data(), blob.size(), s.core, 1, &m);
             CHECK(st, where + " load");
-            loaded[s.neff] = m;
+            loaded[key] = m;
         }
-        s.model = loaded[s.neff];
+        s.model = loaded[key];
         nrt_tensor_info_array_t* info = nullptr;
         CHECK(nrt_get_model_tensor_info(s.model, &info), where + " info");
         CHECK(nrt_allocate_tensor_set(&s.in), where);
@@ -235,13 +252,21 @@ int main(int argc, char** argv) {
         // info array intentionally not freed (process-lifetime)
     }
 
+    std::vector<char> hbuf;
     auto run_once = [&](bool timed) -> int {
         for (size_t si = 0; si < steps.size(); ++si) {
             Step& s = steps[si];
             auto t0 = std::chrono::steady_clock::now();
-            NRT_STATUS st = s.is_copy
-                ? nrt_tensor_copy(views[s.src].t, 0, views[s.dst].t, 0, views[s.src].bytes)
-                : nrt_execute(s.model, s.in, s.out);
+            NRT_STATUS st;
+            if (s.is_copy && s.host) {
+                hbuf.resize(views[s.src].bytes);
+                st = nrt_tensor_read(views[s.src].t, hbuf.data(), 0, hbuf.size());
+                if (st == NRT_SUCCESS) st = nrt_tensor_write(views[s.dst].t, hbuf.data(), 0, hbuf.size());
+            } else {
+                st = s.is_copy
+                    ? nrt_tensor_copy(views[s.src].t, 0, views[s.dst].t, 0, views[s.src].bytes)
+                    : nrt_execute(s.model, s.in, s.out);
+            }
             auto t1 = std::chrono::steady_clock::now();
             if (st != NRT_SUCCESS) {
                 std::fprintf(stderr, "FAIL exec step %zu %s status %d\n", si,
@@ -277,7 +302,7 @@ int main(int argc, char** argv) {
         auto& s = steps[si];
         char b[256];
         std::snprintf(b, sizeof b, "step %3zu %-28s avg %9.1f us  min %9.1f us\n", si,
-                      s.is_copy ? ("copy " + s.src).c_str() : s.neff.c_str(),
+                      s.is_copy ? ((s.host ? "hcopy " : "copy ") + s.src).c_str() : s.neff.c_str(),
                       iters ? s.total / iters : 0.0, s.best);
         rep << b;
     }

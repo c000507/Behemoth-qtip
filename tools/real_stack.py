@@ -11,7 +11,9 @@ box-side by real_prep.py stack-prep (f64 causal forward over the 128-token
 context gives each layer's KV cache and the reference); logits through the
 real final norm + lm_head are compared box-side (stack-post).
 
-usage: python3 tools/real_stack.py WORKDIR L
+usage: python3 tools/real_stack.py WORKDIR L [CORES]
+  CORES=2: layers 0..L/2-1 on NeuronCore 0, the rest on core 1 (serial
+  pipeline, hidden row handed over through host memory)
 """
 import json
 import shutil
@@ -41,24 +43,29 @@ rm -f ./*.bin
 '''
 
 
-def main(work: Path, L: int):
+def main(work: Path, L: int, cores: int = 1):
     c = b.Cfg(H=5120, NQ=32, NKV=8, S=128, I=32768, POS=127, eps=1e-5, theta=1e9)
     p = ChainPlan(work / "plan")
     for mname in rl.MODULES:
         shutil.copy(rl.TOOLS / mname, p.root / mname)
     sizes = {}
 
-    def buf(name, shape, init=True):
+    def buf(name, shape, init=True, file=None):
         nbytes = 4 * int(np.prod(shape))
-        sizes[name] = nbytes
-        p.lines.append(f"buf {name} {nbytes}" + (f" {name}.bin" if init else ""))
+        if file is None:
+            sizes[name] = nbytes
+        p.lines.append(f"buf {name} {nbytes}" + (f" {file or name}.bin" if init else ""))
         p.sizes[name] = nbytes
 
     sh8 = b.in_shapes(c, fp8=True, gdev=True)
     NC = (c.NQ + 2 * c.NKV) * 128
     neff = p.neffs._get("stack8", lambda d: b.emit(d, c, name="stack8", fp8=True, gdev=True, rows=True))
-    buf("c_c", (64,)); buf("c_s", (64,))
+    core_of = lambda l: (l * cores) // L          # contiguous halves: core 0 = layers 0..L/2-1
+    for k in range(cores):
+        p.lines.append(f"core {k}")
+        buf(f"c_c{k}", (64,), file="c_c"); buf(f"c_s{k}", (64,), file="c_s")
     for l in range(L):
+        p.lines.append(f"core {core_of(l)}")
         for i, s in enumerate(sh8):
             buf(f"L{l}_p8_{i}", s, init=(i != 0 or l == 0))
         for name, s in (("c_g1", (c.H,)), ("c_g2", (c.H,)), ("c_kc", (c.NKV, c.POS, 128)),
@@ -71,12 +78,16 @@ def main(work: Path, L: int):
         p.buf(f"L{l}_cy", c.H * 4)
     (p.root / "sizes.json").write_text(json.dumps(sizes))
     # ours: layer l -> copy row 0 of its output into layer l+1's x
+    # hand-off between NeuronCores: nrt_tensor_copy across cores fails
+    # (status 2), so the 20 KB row goes through host memory (hcopy, ~16 us)
+    hand = lambda l: "hcopy" if core_of(l) != core_of(l + 1) else "copy"
     for l in range(L):
+        p.lines.append(f"core {core_of(l)}")
         p.step(neff, [f"input{i}=L{l}_p8_{i}" for i in range(len(sh8))], [f"output0=L{l}_y", f"output1=L{l}_kv"])
         if l + 1 < L:
             p.view(f"L{l}_yrow", f"L{l}_y", 0, c.H * 4)
             p.view(f"L{l + 1}_xrow", f"L{l + 1}_p8_0", 0, c.H * 4)
-            p.copy(f"L{l}_yrow", f"L{l + 1}_xrow")
+            p.lines.append(f"{hand(l)} L{l}_yrow L{l + 1}_xrow")
     p.view("YS", f"L{L - 1}_y", 0, c.H * 4)
     p.out("YS")
     # neuronx-cc stack (same scheme, jax e4m3), same chaining
@@ -85,11 +96,12 @@ def main(work: Path, L: int):
     for l in range(L):
         order = [f"L{l}_c_x", f"L{l}_c_g1", f"L{l}_c_g2", f"L{l}_p8_1", f"L{l}_c_wsq", f"L{l}_p8_5", f"L{l}_c_wso",
                  f"L{l}_p8_6", f"L{l}_c_wsg", f"L{l}_p8_7", f"L{l}_c_wsu", f"L{l}_p8_8", f"L{l}_c_wsd",
-                 f"L{l}_c_kc", f"L{l}_c_vc", "c_c", "c_s"]
+                 f"L{l}_c_kc", f"L{l}_c_vc", f"c_c{core_of(l)}", f"c_s{core_of(l)}"]
+        p.lines.append(f"core {core_of(l)}")
         p.lines.append("step cc8.neff " + ",".join(f"input{i}={nm}" for i, nm in enumerate(order))
                        + f" output0=L{l}_cy")
         if l + 1 < L:
-            p.copy(f"L{l}_cy", f"L{l + 1}_c_x")
+            p.lines.append(f"{hand(l)} L{l}_cy L{l + 1}_c_x")
     p.view("CYS", f"L{L - 1}_cy", 0, c.H * 4)
     p.out("CYS")
     (p.root / "pre.sh").write_text(PRE.format(L=L))
@@ -117,4 +129,4 @@ def main(work: Path, L: int):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), int(sys.argv[2]))
+    main(Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 1)
