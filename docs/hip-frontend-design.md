@@ -673,3 +673,35 @@ is launch- and small-op-bound - fusing it with the previous layer's MLP half
 is blocked only by the all-reduce between them, so (2) also enables one
 graph per core per layer. The exchange is not the bottleneck: the MLP weight
 stream is.
+
+### 12.5 Persistent workers, in-graph exchange (done); device collectives (not done)
+
+| 40 real layers, TP=2, batch 1 | per token | tokens/s | per layer |
+|---|---|---|---|
+| host exchange, thread per launch (12.4) | 65.75 ms | 15.2 | 1644 us |
+| host exchange, persistent spinning worker per core | 63.99 ms | 15.6 | 1600 us |
+| exchange inside the graphs via host-placement rows (`--combine`) | **60.65 ms** | **16.5** | 1516 us |
+| serial 2-core pipeline (12.3) | 94.6 ms | 10.6 | 2358 us |
+| serving engine | ~58.7 ms | ~17 | |
+
+`--combine`: each graph writes its row output to an NRT_TENSOR_PLACEMENT_HOST
+tensor; the next graphs on both cores DMA both partial rows (and their own
+previous state row) into partitions 0..5 of the x region and one
+LW(6 rows) x MM([-I; I; I]) per k-tile gives the summed x^T. The host only
+queues launches (2 concurrent pairs per layer). Per layer: attention launch
+337 us, MLP launch 1176 us (slower core of each pair); the in-graph PCIe
+reads cost ~30 us per launch vs 47 us per host exchange. Accuracy after 40
+layers vs f64: y rel-L2 6.2e-2, logits rel-L2 7.7e-2, top-1 ==, top-5 4/5,
+top-10 9/10 (fp8 noise; the host-exchange run: 5.3e-2 / 9.1e-2 / 10/10).
+
+Cross-core probes: binding a core-0 DEVICE tensor into a core-1 NEFF fails
+(`NMGR:dlr_check_tensor_set_on_same_vtpb_v2 Tensor input0 allocated on HBM 0
+was passed to a model loaded on lnc 1. That is not supported.`, status 2);
+`nrt_tensor_copy` across cores fails (status 2); HOST-placement tensors work
+as one core's output and the other's input. One graph per core per layer
+(attention + MLP with the all-reduce in the middle) needs a cross-core
+barrier inside the stream, i.e. the runtime collectives (P14: cc_streams +
+PSEUDO_TRIGGER_COLLECTIVE from the dec1_128 oracle, nrt_load_collectives);
+not attempted here - a wrong collective hangs both cores and needs an
+instance stop/start. Expected gain: one launch (~60-100 us) per layer =
+2.5-4 ms/token, which would pass the engine.
