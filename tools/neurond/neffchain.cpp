@@ -9,7 +9,8 @@
 //   view NAME BUF OFFSET BYTES     slice of BUF (nrt_tensor_allocate_slice)
 //                                  (every buf is also a view of itself)
 //   step NEFF IN1,IN2,.. OUT1,..   execute; inputs/outputs bound by the
-//                                  model's tensor-info order ("-" = none)
+//                                  model's tensor-info order ("-" = none);
+//                                  "TNAME=VIEW" binds by model tensor name
 //   copy SRC DST                   device->device nrt_tensor_copy (views)
 //   out  VIEW                      read back after the run -> OUTDIR/VIEW
 //   iters N                        timed chain repetitions (default 20)
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -179,29 +181,51 @@ int main(int argc, char** argv) {
         CHECK(nrt_get_model_tensor_info(s.model, &info), where + " info");
         CHECK(nrt_allocate_tensor_set(&s.in), where);
         CHECK(nrt_allocate_tensor_set(&s.out), where);
-        size_t ii = 0, oi = 0;
+        // Binding: entries "TENSORNAME=VIEW" bind by model tensor name; plain
+        // "VIEW" entries bind positionally (tensor-info order) to the rest.
+        auto split_named = [](const std::vector<std::string>& l,
+                              std::map<std::string, std::string>& named,
+                              std::vector<std::string>& pos) {
+            for (auto& e : l) {
+                auto q = e.find('=');
+                if (q == std::string::npos) pos.push_back(e);
+                else named[e.substr(0, q)] = e.substr(q + 1);
+            }
+        };
+        std::map<std::string, std::string> nin, nout;
+        std::vector<std::string> pin, pout;
+        split_named(s.ins, nin, pin);
+        split_named(s.outs, nout, pout);
+        size_t ii = 0, oi = 0, used_named = 0;
         for (unsigned long long i = 0; i < info->tensor_count; ++i) {
             const auto& t = info->tensor_array[i];
             bool is_in = t.usage == NRT_TENSOR_USAGE_INPUT;
-            auto& lst = is_in ? s.ins : s.outs;
+            if (std::getenv("NEFFCHAIN_VERBOSE"))
+                std::fprintf(stderr, "  %s tensor %llu %s %s %zu B\n", where.c_str(), i,
+                             is_in ? "in" : "out", t.name, (size_t)t.size);
+            auto& named = is_in ? nin : nout;
+            auto& lst = is_in ? pin : pout;
             size_t& k = is_in ? ii : oi;
-            if (k >= lst.size() || !views.count(lst[k])) {
-                std::fprintf(stderr, "FAIL %s: no view for %s #%zu (%s)\n", where.c_str(),
-                             is_in ? "input" : "output", k, t.name);
+            std::string vname;
+            if (named.count(t.name)) { vname = named[t.name]; ++used_named; }
+            else if (k < lst.size()) vname = lst[k++];
+            if (vname.empty() || !views.count(vname)) {
+                std::fprintf(stderr, "FAIL %s: no view for %s %s ('%s')\n", where.c_str(),
+                             is_in ? "input" : "output", t.name, vname.c_str());
                 return 2;
             }
-            View& v = views[lst[k]];
+            View& v = views[vname];
             if (v.bytes != t.size) {
                 std::fprintf(stderr, "FAIL %s: view %s %zu B != tensor %s %zu B\n",
-                             where.c_str(), lst[k].c_str(), v.bytes, t.name, (size_t)t.size);
+                             where.c_str(), vname.c_str(), v.bytes, t.name, (size_t)t.size);
                 return 2;
             }
             CHECK(nrt_add_tensor_to_tensor_set(is_in ? s.in : s.out, t.name, v.t), where + " bind");
-            ++k;
         }
-        if (ii != s.ins.size() || oi != s.outs.size()) {
-            std::fprintf(stderr, "FAIL %s: arity mismatch (model %zu/%zu, plan %zu/%zu)\n",
-                         where.c_str(), ii, oi, s.ins.size(), s.outs.size());
+        if (ii != pin.size() || oi != pout.size() || used_named != nin.size() + nout.size()) {
+            std::fprintf(stderr, "FAIL %s: arity mismatch (positional used %zu/%zu of %zu/%zu, named %zu/%zu)\n",
+                         where.c_str(), ii, oi, pin.size(), pout.size(), used_named,
+                         nin.size() + nout.size());
             return 2;
         }
         // info array intentionally not freed (process-lifetime)

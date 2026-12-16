@@ -4,7 +4,9 @@
     python3 tools/neffchain_run.py PLANDIR OUTDIR [--timeout S]
 
 PLANDIR holds plan.txt + the NEFFs + init files it references (see
-tools/neurond/neffchain.cpp for the plan format). Transport:
+tools/neurond/neffchain.cpp for the plan format). An optional PLANDIR/pre.sh
+runs on the box first (cwd = the plan dir; e.g. an offline neuronx-cc
+reference compile). Transport:
   local  -> s3://<bucket>/nd_direct/<id>.tgz        (local aws cli)
   box    <- aws s3 cp (box role GET), builds neffchain from the shipped
             source if missing/stale, runs, tars OUTDIR
@@ -95,9 +97,11 @@ if [ ! -x {BOXDIR}/neffchain ] || ! cmp -s neffchain.cpp {BOXDIR}/neffchain.cpp;
   g++ -std=c++20 -O2 -I/opt/aws/neuron/include -o {BOXDIR}/neffchain {BOXDIR}/neffchain.cpp \\
       -L/opt/aws/neuron/lib -lnrt -Wl,-rpath,/opt/aws/neuron/lib 2>&1 | tail -5
 fi
-timeout {timeout} {BOXDIR}/neffchain plan/plan.txt out > stdout.txt 2> stderr.txt
+mkdir -p out
+if [ -f plan/pre.sh ]; then (cd plan && timeout {timeout} bash pre.sh) > out/pre.log 2>&1; echo "pre rc=$?"; tail -5 out/pre.log; fi
+NEFFCHAIN_VERBOSE=1 timeout {timeout} {BOXDIR}/neffchain plan/plan.txt out > stdout.txt 2> stderr.txt
 echo "rc=$?"
-mkdir -p out; cp stdout.txt stderr.txt out/ 2>/dev/null
+cp stdout.txt stderr.txt out/ 2>/dev/null
 tar czf out.tgz out
 U=$(echo {url_b64} | base64 -d)
 curl -sS -X PUT -T out.tgz "$U" >/dev/null && echo PUT_OK
