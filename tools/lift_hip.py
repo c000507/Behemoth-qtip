@@ -1195,6 +1195,14 @@ def emit_residual_add_scaled(outdir: Path, n: int, scale, width: int | None = No
                                                  name=name)
 
 
+def emit_rope(outdir: Path, n: int, name: str = "rope") -> dict:
+    """rope = mul(x,C) + mul(xr,S): emits the mul + add NEFFs of the chain
+    (tools/rope_synth.py; class A - reuses emit_elementwise/emit_residual_add).
+    Returns {"mul": path, "add": path}."""
+    import rope_synth
+    return rope_synth.emit_rope(outdir, n)
+
+
 def emit_silu(outdir: Path, n: int, name: str = "silu") -> Path:
     """silu: y = silu(gate) * up via ACT sigmoid LUT + DVE MULT chain.
 

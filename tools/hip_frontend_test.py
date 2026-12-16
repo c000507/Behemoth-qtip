@@ -362,11 +362,11 @@ def test_ops_wiring() -> None:
                  "dequant": "emit_dequant", "softmax": "emit_softmax",
                  "add": "emit_residual_add",
                  "scaled_add": "emit_residual_add_scaled",
-                 "gather": "emit_gather", "silu": "emit_silu"}:
+                 "gather": "emit_gather", "silu": "emit_silu",
+                 "rope": "emit_rope"}:
         fail(f"unexpected wired set: {wired}")
     # unimplemented ops raise UnimplementedOpError with a needs message
-    for op in ("silu_quant", "rope",
-               "rope_quant", "rmsnorm_quant"):
+    for op in ("silu_quant", "rope_quant", "rmsnorm_quant"):
         try:
             hf.build_op_plan(op, M=128, K=128)
         except hf.UnimplementedOpError as e:

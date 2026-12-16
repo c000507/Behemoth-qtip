@@ -285,11 +285,7 @@ KERNELS: dict[str, KernelSpec] = {
                                        "writeback. Engine: DVE + ACT."),
     "rope_kernel": KernelSpec("rope_kernel", "rope", "ops.hip",
                                "rotate-half sincos in place",
-                               needs="positions input + angle = pos * "
-                               "theta^(-2d/128): pow via exp/log LUT, "
-                               "sincos via custom ACT tables (or DVE "
-                               "polynomial), rotate-half = 2 DVE muls + "
-                               "add per pair. Engine: SP + ACT + DVE."),
+                               emitter="emit_rope"),
     "rope_quantize_kernel": KernelSpec("rope_quantize_kernel", "rope_quant", "ops.hip",
                                        "rope q/k + per-head E4M3 quant of q",
                                        needs="rope chain + per-head max "
@@ -334,10 +330,10 @@ OPS_WIRE: dict[str, OpWire] = {
     "silu_quant": OpWire("silu_quant", None,
         "silu chain + DVE row-max reduce (op66 max) + E4M3 encode "
         "(BITVEC op81/83 or ACT LUT) + scale writeback. Engine: DVE + ACT."),
-    "rope": OpWire("rope", None,
-        "positions input + angle = pos * theta^(-2d/128): pow via exp/log "
-        "LUT, sincos via custom ACT tables (or DVE polynomial), rotate-half "
-        "= 2 DVE muls + add per pair. Engine: SP + ACT + DVE."),
+    # rope: host sincos tables + weight-folded rotate-half (tools/rope_synth.py).
+    # Interface change vs ops.hip: rope(x, xr, C, S) with xr = h @ fold(W),
+    # C/S = per-position cos/sin rows. Chain = mul, mul, add (class A).
+    "rope": OpWire("rope", "emit_rope"),
     "rope_quant": OpWire("rope_quant", None,
         "rope chain + per-head max reduce + E4M3 encode of q (k stays "
         "bf16). Engine: SP + ACT + DVE."),
@@ -904,7 +900,44 @@ _OP_BUILDERS = {
     "gather": lambda p: build_gather_plan(p["N"], p["K"], p["M"],
                                            p["table"], p["indices"]),
     "silu": lambda p: build_silu_plan(p["n"], p["gate"], p["up"]),
+    "rope": lambda p: build_rope_plan(p["x"], p["xr"], p["positions"],
+                                      p.get("theta", 1e6)),
 }
+
+
+def build_rope_plan(x, xr, positions, theta: float = 1e6
+                    ) -> tuple[EmitPlan, dict]:
+    """rope_kernel -> 3-container chain (tools/rope_synth.py):
+        t1 = x * C  (emit_elementwise), t2 = xr * S (emit_elementwise),
+        y = t1 + t2 (emit_residual_add).
+    x [rows, heads*128] = projection output, xr = the same projection with
+    rope_synth.fold_rot_weights(W) (= rot_half(x) exactly). positions [R]
+    (R <= rows; padded rows get zero tables). C/S built host-side.
+    Device-verified (tools/direct_ops_device.py): rows 64, R 16, pos to
+    131071, maxabs 6.4e-07 vs the HIP rope math.
+    """
+    import rope_synth
+    x = np.ascontiguousarray(np.asarray(x, dtype=np.float32))
+    xr = np.ascontiguousarray(np.asarray(xr, dtype=np.float32))
+    if x.shape != xr.shape or x.ndim != 2 or x.shape[1] % rope_synth.HEAD_DIM:
+        raise ValueError(f"hip_frontend: rope x/xr shapes {x.shape}/{xr.shape}")
+    rows, width = x.shape
+    n = rows * width
+    if n not in rope_synth.VALIDATED:
+        raise ValueError(f"hip_frontend: rope n={n} outside {sorted(rope_synth.VALIDATED)}")
+    C, S = rope_synth.rope_tables(positions, theta, heads=width // rope_synth.HEAD_DIM,
+                                  rows=rows)
+    pos = np.asarray(positions)
+    y_ref = np.zeros((rows, width), np.float32)
+    y_ref[:len(pos)] = rope_synth.rope_ref(x[:len(pos)], pos, theta)
+    steps = [EmitStep("emit_elementwise", {"n": n, "scale": 1.0},
+                      {"input0": x.ravel(), "input1": C.ravel()}),
+             EmitStep("emit_elementwise", {"n": n, "scale": 1.0},
+                      {"input0": xr.ravel(), "input1": S.ravel()}),
+             EmitStep("emit_residual_add", {"n": n},
+                      {"input0": None, "input1": None})]  # device: t1, t2
+    plan = EmitPlan(steps=steps, shapes={"rows": rows, "width": width, "n": n}, op="rope")
+    return plan, {"C": C, "S": S, "y_ref": y_ref}
 
 
 def build_add_plan(n: int, a, b) -> tuple[EmitPlan, dict]:
