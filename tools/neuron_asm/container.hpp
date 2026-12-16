@@ -30,6 +30,7 @@
 #include "mm.hpp"
 #include "mm_universal.hpp"
 #include "neff_writer.hpp"
+#include "nsdpa.hpp"
 #include "nrmsg.hpp"
 #include "rms.hpp"
 #include "sf.hpp"
@@ -106,13 +107,14 @@ inline Json dma_queue_dynamic(const std::vector<int>& sems) {
     return j;
 }
 
-inline Json dma_queue_data(const std::string& owner, const std::vector<int>& sems) {
+inline Json dma_queue_data(const std::string& owner, const std::vector<int>& sems,
+                           const std::string& type = "data") {
     Json j = Json::object();
     j.set("fabric_path", Json::str("main"));
     j.set("num_queues", Json::number(16));
     j.set("owner", Json::str(owner));
     j.set("semaphore_set", int_list(sems));
-    j.set("type", Json::str("data"));
+    j.set("type", Json::str(type));
     return j;
 }
 
@@ -738,6 +740,158 @@ inline NeffBuild build_softmax(int M, int K, const TableSet& tables,
     m.add_text("neff.json",
                neff_text(nodes, {0}, {{1, 0, 0}}, {{M, K}, {M, K}},
                          {"float32", "float32"}, {0, 1}, {0, 1, 2}, sig));
+    m.add_text("kelf-0.json", kelf_text());
+    m.add_text("metrics.json", "[]");
+    m.add_text("info.json", info_text(name + ".neff"));
+    return finalize(std::move(m.files), name + ".neff");
+}
+
+// sdpa(h, M, S, d): y = softmax(q @ k^T * scale, axis=-1) @ v, 3 inputs
+// (q/k/v) + 1 output. Streams = nsdpa synth (5 engines, byte-exact vs the
+// 29 frozen oracles). def.json mirrors the oracle exactly: var order
+// DGETable0/SB/identity_<id>_sg0000/input0/input1/input2/output0, DGE
+// list [1,2,3,4] var_id 6, every dbg list populated, qPoolDynamic +
+// qSPSpillReload0 (+ qPoolIO0/qSPIO0 for the 250x200 spill-reload
+// variant). SP0.json carries the oracle spill/reload dma descs; the
+// identity npy (all 29 byte-identical = eye(128) f32) is generated.
+// tensor_map.json mirrors the oracle (io entries + identity CRSM entry).
+inline NeffBuild build_sdpa(int h, int M, int S, int d, const TableSet& tables,
+                            const std::string& name = "sdpa") {
+    if (!nsdpa::validated(h, M, S, d))
+        throw std::invalid_argument(
+            "sdpa synth validated only for the 29 frozen oracles");
+    auto streams = nsdpa::synth_streams(h, M, S, d);
+    auto meta = nsdpa::shape_meta(h, M, S, d);
+    std::string id = std::to_string(meta.identity_id);
+    std::string idfile = "value_sg0000_identity_" + id + "_CRSM.npy";
+    Members m;
+    for (const auto& [fn, data] : streams) m.add_sg(fn, data);
+    m.add_tables(tables, {"act_info.json", "exp_and_others.json",
+                          "exp_and_others_bkt.bin", "exp_and_others_ctrl.bin",
+                          "default_opcode_table.bin", "default_control_table.bin",
+                          "default_datapath_table.bin"});
+    m.add_sg(idfile, nmmu::identity_npy());
+    m.add_sg_text("PE0.json", jtext(engine_json("PE0.json", "PE0.bin")));
+    // Pool0.json: 250x200 carries the output0 spill desc (qPoolIO0);
+    // every other shape has dma = [].
+    auto dma_arr = [](const nsdpa::DmaDesc* descs, int n,
+                      const char* to_var) {
+        Json dma = Json::array();
+        for (int i = 0; i < n; ++i) {
+            const auto& e = descs[i];
+            Json desc = Json::object();
+            desc.set("from", Json::str(e.from));
+            desc.set("from_dtype", Json::str("float32"));
+            desc.set("from_off", Json::number(e.from_off));
+            desc.set("from_sizes", int_list({e.from_sizes[0], e.from_sizes[1]}));
+            desc.set("from_steps", int_list({e.from_steps[0], e.from_steps[1]}));
+            desc.set("num_tiling_dimensions", Json::number(1));
+            desc.set("op", Json::str("copy"));
+            desc.set("to", Json::str(to_var));
+            desc.set("to_dtype", Json::str("float32"));
+            desc.set("to_off", Json::number(e.to_off));
+            desc.set("to_sizes", int_list({e.to_sizes[0], e.to_sizes[1]}));
+            desc.set("to_steps", int_list({e.to_steps[0], e.to_steps[1]}));
+            Json darr = Json::array();
+            darr.arr.push_back(desc);
+            Json entry = Json::object();
+            entry.set("#comment", Json::str(e.comment));
+            entry.set("desc", darr);
+            entry.set("id", Json::number(0));
+            entry.set("queue", Json::str(e.queue));
+            entry.set("semaphore", Json::number(e.semaphore));
+            dma.arr.push_back(entry);
+        }
+        return dma;
+    };
+    m.add_sg_text("Pool0.json",
+                  jtext(engine_json("Pool0.json", "Pool0.bin",
+                                    dma_arr(meta.pool_descs, meta.npool_descs,
+                                            "output0"))));
+    m.add_sg_text("DVE0.json", jtext(dve_json(true)));
+    m.add_sg_text("Activation0.json", jtext(act_json({"exp_and_others"})));
+
+    // SP0.json: oracle spill/reload dma descs (op "copy", to SB, f32).
+    m.add_sg_text("SP0.json",
+                  jtext(engine_json("SP0.json", "SP0.bin",
+                                    dma_arr(meta.sp_descs, meta.nsp_descs,
+                                            "SB"))));
+
+    Json var = Json::object();
+    var.set("DGETable0", dge_table({1, 2, 3, 4}, 6));
+    var.set("SB", sb_var());
+    var.set("identity_" + id + "_sg0000", file_var(idfile, 5));
+    var.set("input0", io_var(uint64_t(h) * M * d * 4, "input", 1));
+    var.set("input1", io_var(uint64_t(h) * S * d * 4, "input", 2));
+    var.set("input2", io_var(uint64_t(h) * S * d * 4, "input", 3));
+    var.set("output0", io_var(uint64_t(h) * M * d * 4, "output", 4));
+    Json dq = Json::object();
+    dq.set("qPoolDynamic", dma_queue_dynamic(range(8, 24)));
+    if (meta.extra_queues) {
+        dq.set("qPoolIO0", dma_queue_data("pool", range(56, 72), "in"));
+        dq.set("qSPIO0", dma_queue_data("sp", range(40, 56), "in"));
+    }
+    dq.set("qSPSpillReload0", dma_queue_data("sp", range(24, 40)));
+    DbgLists g;
+    g.act_asm = {"debug_info_asm_Activation.dbg"};
+    g.act = {"debug_info_backend_Activation.dbg"};
+    g.dve_asm = {"debug_info_asm_DVE.dbg"};
+    g.dve = {"debug_info_backend_DVE.dbg"};
+    g.pe_asm = {"debug_info_asm_PE.dbg"};
+    g.pe = {"debug_info_backend_PE.dbg"};
+    g.pool_asm = {"debug_info_asm_Pool.dbg"};
+    g.pool = {"debug_info_backend_Pool.dbg"};
+    g.sp_asm = {"debug_info_asm_SP.dbg"};
+    g.sp = {"debug_info_backend_SP.dbg"};
+    g.dma = {"debug_info_backend_DMA.dbg"};
+    m.add_sg_text("def.json", jtext(def_json(dq, g, var)));
+
+    // tensor_map.json: io entries (NHC) + identity CRSM entry.
+    auto tm_io = [](const char* layer, const std::vector<int>& shape,
+                    const char* kind) {
+        Json e = Json::object();
+        e.set("dtype", Json::str("float32"));
+        e.set("is_const", Json::boolean(false));
+        e.set("kind", Json::str(kind));
+        e.set("layer_name", Json::str(layer));
+        e.set("sim_format", Json::str("NHC"));
+        e.set("sim_shape", int_list(shape));
+        e.set("tf_file", Json::str(std::string("value_") + layer + ".npy"));
+        e.set("tf_format", Json::str("NHC"));
+        e.set("tf_shape", int_list(shape));
+        return e;
+    };
+    Json tm = Json::object();
+    tm.set("input0", tm_io("input0", {h, M, d}, "input"));
+    tm.set("input1", tm_io("input1", {h, S, d}, "input"));
+    tm.set("input2", tm_io("input2", {h, S, d}, "input"));
+    tm.set("output0", tm_io("output0", {h, M, d}, "output"));
+    Json ei = Json::object();
+    ei.set("dtype", Json::str("float32"));
+    ei.set("is_const", Json::boolean(true));
+    ei.set("layer_name", Json::str("sg0000_identity_" + id + "_CRSM"));
+    ei.set("sim_format", Json::str("CRSM"));
+    ei.set("sim_shape", int_list({128, 128, 1, 1}));
+    ei.set("split_axis", Json::number(0));
+    ei.set("split_indices_or_sections", int_list({64}));
+    ei.set("tf_file", Json::str(idfile));
+    ei.set("tf_format", Json::str("CRSM"));
+    ei.set("tf_shape", int_list({128, 128, 1, 1}));
+    tm.set("sg0000_identity_" + id + "_CRSM", ei);
+    m.add_sg_text("tensor_map.json", jtext(tm));
+
+    std::vector<Json> nodes = {null_node("input0"), null_node("input1"),
+                               null_node("input2"),
+                               tvm_node(3, {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}})};
+    Json sig = Json::object();
+    sig.set("input0", sig_input(0, "float32", {h, M, d}));
+    sig.set("input1", sig_input(1, "float32", {h, S, d}));
+    sig.set("input2", sig_input(2, "float32", {h, S, d}));
+    m.add_text("neff.json",
+               neff_text(nodes, {0, 1, 2}, {{3, 0, 0}},
+                         {{h, M, d}, {h, S, d}, {h, S, d}, {h, M, d}},
+                         {"float32", "float32", "float32", "float32"},
+                         {0, 1, 2, 3}, {0, 1, 2, 3, 4}, sig));
     m.add_text("kelf-0.json", kelf_text());
     m.add_text("metrics.json", "[]");
     m.add_text("info.json", info_text(name + ".neff"));

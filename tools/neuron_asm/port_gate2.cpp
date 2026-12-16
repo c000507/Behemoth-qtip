@@ -1,7 +1,8 @@
 // port_gate2.cpp: byte-exact acceptance test for the C++ ports of the
-// elementwise / activation / rmsnorm / dequant / softmax / rmsg stream
-// synthesizers (tools/{ew,act,rms,deq,sf,rmsg}_synth.py) vs the
-// compiler-oracle streams dumped in oracle_ref2.txt (by dump_oracle2.py).
+// elementwise / activation / rmsnorm / dequant / softmax / rmsg / sdpa
+// stream synthesizers (tools/{ew,act,rms,deq,sf,rmsg,sdpa}_synth.py) vs
+// the compiler-oracle streams dumped in oracle_ref2.txt (by
+// dump_oracle2.py).
 // Exception: deq64x128 / deq64x256 ground truth = the Python synth (the
 // compiler lowers those shapes into a distinct bucket; see dump_oracle2.py).
 // Sibling of port_gate.cpp (mm).
@@ -19,6 +20,7 @@
 #include "deq.hpp"
 #include "ew.hpp"
 #include "hexbytes.hpp"
+#include "nsdpa.hpp"
 #include "nrmsg.hpp"
 #include "rms.hpp"
 #include "sf.hpp"
@@ -85,6 +87,12 @@ int main() {
                 auto it = m.find(engine + ".bin");
                 if (it != m.end()) { got = it->second; have = true; }
                 // SP0 not emitted by the rmsg synth -> skipped below
+            } else if (name.rfind("sdpa_", 0) == 0) {
+                int h = 0, M = 0, S = 0, d = 0;
+                std::sscanf(name.c_str() + 5, "%d_%d_%d_%d", &h, &M, &S, &d);
+                auto m = nsdpa::synth_streams(h, M, S, d);
+                auto it = m.find(engine + ".bin");
+                if (it != m.end()) { got = it->second; have = true; }
             }
         } catch (const std::exception& e) {
             std::cout << "SKIP " << name << " " << engine << ": " << e.what() << "\n";

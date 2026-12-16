@@ -3,8 +3,8 @@
 
     y = softmax(q @ k^T * scale, axis=-1) @ v
 
-Frozen oracles in tools/oracle_sg00/: sdpa_1_128_128_64 (base), plus
-sdpa_1_64_128_64, sdpa_1_256_128_64, sdpa_1_128_256_64 (M/S sweeps).
+Frozen oracles in tools/oracle_sg00/: 29 sdpa_<h>_<M>_<S>_<d> dirs with
+streams (VALIDATED); 3 more dirs are empty (no frozen streams).
 
 Decoded structure (vs softmax128, the softmax-only reference):
   SP0  [177][204][193]; op193 carries ASCII "qSPSpillReload0".
@@ -99,11 +99,17 @@ import struct
 import pathlib
 
 BASE = pathlib.Path(__file__).resolve().parent / "oracle_sg00"
-VALIDATED = {(1, 128, 128, 64), (1, 64, 128, 64),
-             (1, 256, 128, 64), (1, 128, 256, 64),
-             (1, 128, 128, 32), (1, 128, 128, 128),
-              (2, 128, 128, 64)}  # (h, M, S, d); N1/N2 laws derived,
-# synth fns still template-clone (see n1_groups/n2_pairs)
+VALIDATED = {(1, 32, 128, 64), (1, 64, 64, 64), (1, 64, 128, 64), (1, 64, 256, 64),
+             (1, 64, 384, 64), (1, 96, 128, 64), (1, 96, 256, 64), (1, 100, 50, 64),
+             (1, 128, 64, 64), (1, 128, 128, 32), (1, 128, 128, 64), (1, 128, 128, 128),
+             (1, 128, 192, 64), (1, 128, 256, 64), (1, 128, 384, 64), (1, 136, 150, 64),
+             (1, 150, 200, 64), (1, 192, 128, 64), (1, 192, 192, 64), (1, 200, 150, 64),
+             (1, 200, 192, 64), (1, 200, 200, 64), (1, 250, 200, 64), (1, 256, 64, 64),
+             (1, 256, 128, 64), (1, 256, 200, 64), (1, 256, 256, 64), (1, 384, 128, 64),
+             (2, 128, 128, 64)}  # (h, M, S, d); all 29 frozen oracle dirs
+# with streams. N1/N2 laws derived; synth fns template-clone (see
+# n1_groups/n2_pairs). The 3 empty dirs (sdpa_1_256_384_64,
+# sdpa_1_320_256_64, sdpa_1_384_256_64) have no frozen streams.
 
 PSUM = 0x4000
 SHIFT = 0x200  # PSUM scratch slot stride

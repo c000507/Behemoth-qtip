@@ -42,6 +42,9 @@ CASES = [
     ("dequant", ["128", "256"], dict(M=128, K=256), "dequant"),
     ("softmax", ["128", "128"], dict(M=128, K=128), "softmax"),
     ("softmax", ["96", "384"], dict(M=96, K=384), "softmax"),
+    ("sdpa", ["1", "128", "128", "64"], dict(h=1, M=128, S=128, d=64), "sdpa"),
+    ("sdpa", ["2", "128", "128", "64"], dict(h=2, M=128, S=128, d=64), "sdpa"),
+    ("sdpa", ["1", "250", "200", "64"], dict(h=1, M=250, S=200, d=64), "sdpa"),
 ]
 
 
@@ -117,6 +120,8 @@ def run_case(family: str, args, pykw, name: str) -> bool:
         lift_hip.emit_rms_g(case / "pydir", name=name, **pykw)
     elif family == "softmax":
         lift_hip.emit_softmax(case / "pydir", name=name, **pykw)
+    elif family == "sdpa":
+        lift_hip.emit_sdpa(case / "pydir", name=name, **pykw)
     else:
         lift_hip.emit_dequant(case / "pydir", name=name, **pykw)
     shutil.copy(case / "pydir" / f"{name}.neff", py_neff)

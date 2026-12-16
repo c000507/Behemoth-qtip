@@ -8,12 +8,15 @@
 //   rmsg         <M> <K> [eps]              (2-output rms, eps default 1e-6)
 //   dequant      <M> <K>
 //   softmax      <M> <K>
+//   sdpa         <h> <M> <S> <d>
 //
 // --tables DIR = tools/ref_tables (frozen engine tables; container.hpp is
 // I/O-free, this CLI does the file reading). Streams come from the existing
-// byte-exact ports (ew.hpp / mm.hpp / act.hpp / rms.hpp / deq.hpp / sf.hpp).
-// softmax PE0/SP0 + act LUT tables load from the frozen oracle sg00 dir
-// (tools/oracle_sg00/<softmax dir>/, relative to --tables).
+// byte-exact ports (ew.hpp / mm.hpp / act.hpp / rms.hpp / deq.hpp / sf.hpp /
+// nsdpa.hpp). softmax PE0/SP0 + act LUT tables load from the frozen oracle
+// sg00 dir (tools/oracle_sg00/<softmax dir>/, relative to --tables); sdpa
+// act LUT tables load from the frozen oracle sg00 dir too (streams +
+// identity npy are embedded/generated in C++).
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -109,6 +112,22 @@ std::vector<std::pair<std::string, std::string>> tables_softmax(int M, int K) {
     };
 }
 
+// sdpa: act LUT family + default tables from the frozen oracle sg00 dir
+// (streams + identity npy are embedded/generated in C++, not loaded).
+std::vector<std::pair<std::string, std::string>> tables_sdpa(int h, int M,
+                                                             int S, int d) {
+    std::string base = "../oracle_sg00/" + nsdpa::oracle_dir(h, M, S, d) + "/";
+    return {
+        {"act_info.json", base + "act_info.json"},
+        {"exp_and_others.json", base + "exp_and_others.json"},
+        {"exp_and_others_bkt.bin", base + "exp_and_others_bkt.bin"},
+        {"exp_and_others_ctrl.bin", base + "exp_and_others_ctrl.bin"},
+        {"default_opcode_table.bin", base + "default_opcode_table.bin"},
+        {"default_control_table.bin", base + "default_control_table.bin"},
+        {"default_datapath_table.bin", base + "default_datapath_table.bin"},
+    };
+}
+
 void usage() {
     std::cerr <<
         "usage: emit_neff <family> [params...] --out FILE --tables DIR [--name NAME]\n"
@@ -117,7 +136,8 @@ void usage() {
         "  rms          <M> <K> [eps]\n"
         "  rmsg         <M> <K> [eps]\n"
         "  dequant      <M> <K>\n"
-        "  softmax      <M> <K>\n";
+        "  softmax      <M> <K>\n"
+        "  sdpa         <h> <M> <S> <d>\n";
 }
 
 }  // namespace
@@ -178,6 +198,13 @@ int main(int argc, char** argv) {
             auto tables = load_tables(tables_dir, tables_softmax(M, K));
             nb = ncont::build_softmax(M, K, tables,
                                       name.empty() ? "softmax" : name);
+        } else if (family == "sdpa") {
+            if (pos.size() < 4) { usage(); return 2; }
+            int h = std::stoi(pos[0]), M = std::stoi(pos[1]);
+            int S = std::stoi(pos[2]), d = std::stoi(pos[3]);
+            auto tables = load_tables(tables_dir, tables_sdpa(h, M, S, d));
+            nb = ncont::build_sdpa(h, M, S, d, tables,
+                                   name.empty() ? "sdpa" : name);
         } else {
             std::cerr << "emit_neff: unknown family '" << family << "'\n";
             usage();

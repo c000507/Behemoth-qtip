@@ -17,6 +17,8 @@ names:
     sf128 / sf96x384       softmax (M=128 K=128 / M=96 K=384)
     rmsg<tag>              2-output rms; tag = 128 | <M>x<K> over the 8
                            frozen oracles (rmsg128, rmsg256x128, ...)
+    sdpa_<h>_<M>_<S>_<d>   sdpa (attention) streams, all 29 frozen
+                           oracle dirs with streams
 """
 import json
 from pathlib import Path
@@ -59,6 +61,9 @@ def main():
     for tag in ("128", "256x128", "384x128", "512x128",
                 "128x256", "128x384", "128x512", "256x256"):
         emit(lines, f"rmsg{tag}", TOOLS / f"oracle_sg00/rmsg{tag}")
+    for d in sorted((TOOLS / "oracle_sg00").glob("sdpa_*")):
+        if (d / "PE0.bin").exists():
+            emit(lines, d.name, d)
     OUT.write_text("\n".join(lines) + "\n")
     print(f"wrote {OUT} ({len(lines)} streams)")
 

@@ -740,6 +740,71 @@ def emit_softmax(outdir: Path, M: int, K: int, name: str = "softmax") -> Path:
 
 
 
+def emit_sdpa(outdir: Path, h: int, M: int, S: int, d: int,
+              name: str = "sdpa") -> Path:
+    """Emit y = softmax(q @ k^T * scale, axis=-1) @ v (OWN SYNTH).
+
+    Streams = sdpa_synth.synth_streams (template-clone, byte-exact vs
+    the 29 frozen oracle dirs). The container json (def/SP0/tensor_map/
+    engine jsons) + identity npy + act LUT tables = the frozen oracle
+    sg00 dir of the exact shape (compiler output; C++ build_sdpa
+    regenerates the same members - verify_container compares the two).
+    """
+    import sdpa_synth
+    if (h, M, S, d) not in sdpa_synth.VALIDATED:
+        raise ValueError(f"sdpa ({h},{M},{S},{d}) not validated; "
+                         f"VALIDATED = the 29 frozen oracle shapes")
+    sgdir = Path(sdpa_synth.BASE) / sdpa_synth.oracle_dir(h, M, S, d)
+    out = Path(outdir)
+    sg = out / "sg00"
+    shutil.rmtree(out, ignore_errors=True)
+    sg.mkdir(parents=True)
+    for fn, data in sdpa_synth.synth_streams(h, M, S, d).items():
+        (sg / fn).write_bytes(data)
+    defj = _json.loads((sgdir / "def.json").read_text())
+    idvar = next(k for k in defj["var"] if k.startswith("identity_"))
+    idfile = defj["var"][idvar]["file_name"]
+    for f in ("def.json", "SP0.json", "tensor_map.json", "PE0.json",
+              "Pool0.json", "DVE0.json", "Activation0.json", idfile,
+              "act_info.json", "exp_and_others.json",
+              "exp_and_others_bkt.bin", "exp_and_others_ctrl.bin",
+              "default_opcode_table.bin", "default_control_table.bin",
+              "default_datapath_table.bin"):
+        shutil.copy(sgdir / f, sg)
+    nj = {"nodes": [
+        {"op": "null", "name": "input0", "inputs": [], "output_names": ["input0"], "is_param": "0"},
+        {"op": "null", "name": "input1", "inputs": [], "output_names": ["input1"], "is_param": "0"},
+        {"op": "null", "name": "input2", "inputs": [], "output_names": ["input2"], "is_param": "0"},
+        {"op": "tvm_op", "name": "sg_coreV10",
+         "attrs": {"func_name": "__kelf", "flatten_data": "0", "num_inputs": "3",
+                    "kelf": "kelf-0.json", "num_outputs": "1"},
+         "inputs": [[0, 0, 0], [1, 0, 0], [2, 0, 0]], "output_names": ["output0"]}],
+        "arg_nodes": [0, 1, 2], "heads": [[3, 0, 0]],
+        "attrs": {"shape": ["list_shape", [[h, M, d], [h, S, d], [h, S, d], [h, M, d]]],
+                  "dltype": ["list_str", ["float32", "float32", "float32", "float32"]],
+                  "storage_id": ["list_int", [0, 1, 2, 3]]},
+        "node_row_ptr": [0, 1, 2, 3, 4],
+        "metadata": {"signatures": {"default": {
+            "inputs": {"input0": {"id": 0, "dtype": "float32", "shape": [h, M, d]},
+                        "input1": {"id": 1, "dtype": "float32", "shape": [h, S, d]},
+                        "input2": {"id": 2, "dtype": "float32", "shape": [h, S, d]}},
+            "outputs": {}}}}}
+    (out / "neff.json").write_text(_json.dumps(nj))
+    (out / "kelf-0.json").write_text(_json.dumps(
+        {"graphs": [{"definition": "sg00/def.json", "name": "sg00"}],
+         "version": "0.5", "target": "sunda", "revision": ""}))
+    (out / "metrics.json").write_text("[]")
+    (out / "info.json").write_text(_json.dumps({
+        "tool_version": "behemoth-reverse-0.1", "kelp_version": "Dynamic",
+        "name": f"{name}.neff", "num_tpb": 1, "num_tpb_requested": 1,
+        "num_tpb_per_node": [1] + [0] * 63}))
+    subprocess.run([sys.executable, str(Path(__file__).parent / "neff_emit.py"),
+                    str(out), str(out / f"{name}.neff"), "--name", f"{name}.neff"],
+                   check=True, capture_output=True)
+    return out / f"{name}.neff"
+
+
+
 def _dequant_wrapper(out: Path, M: int, K: int, name: str) -> Path:
     """Write neff.json/kelf/metrics/info + pack the dequant container."""
     nj = {"nodes": [
