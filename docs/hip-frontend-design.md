@@ -101,7 +101,7 @@ The frontend extracts semantics (op + shapes + scales) and discards the mechanis
 | `silu_kernel` / `silu_multiply` | `y = silu(gate) * up` | **unimplemented** (ACT exp LUT exists; silu pass new) |
 | `silu_quantize_kernel` | silu + row-max + FP8 quant | **unimplemented** |
 | `rope_kernel` / `rope_quantize` | rotate-half sincos + optional quant | **unimplemented** (needs positions input, pow/sincos) |
-| `embed_kernel` / `embed` / `select_rows` | row gather by index | **unimplemented** (pool-indirect gather op218/op167 proven on device, not emitted) |
+| `embed_kernel` / `embed` / `select_rows` | row gather by index | **emitted** (`emit_gather`, class A pool-indirect synth, device bit-exact 8/8); not yet frontend-wired |
 
 Plus two host-level ops outside ops.hip, wired in the same phase:
 `dequant` → `emit_dequant`, `softmax` → `emit_softmax`.
@@ -213,7 +213,7 @@ source grows; the registry interface stays the same.
 | `silu_kernel` | `Silu(gate,up)` | **gap** | ACT exp LUT exists; silu pass new |
 | `residual_kernel` | `Add` | **gap** | |
 | `rope_kernel` | `RoPE` | **gap** | positions input + sincos |
-| `embed_kernel` | `Gather` | **gap** | pool-indirect gather proven, not emitted |
+| `embed_kernel` | `Gather` | **emitted** | `emit_gather` class A, device bit-exact 8/8; not frontend-wired |
 | hipBLASLt mode | — | skip | host path |
 | autotune/timing | — | skip | no device math |
 
@@ -373,7 +373,7 @@ Registered in `OPS_WIRE` with `emitter=None` + a `needs` string (raised by
 | `rmsnorm_quant` | `emit_rmsnorm` + quantize direction: DVE row-max reduce (op66 max) + E4M3 encode + scale writeback. | DVE + ACT |
 | `rope` | positions input + angle = pos·θ^(−2d/128): pow via exp/log LUT, sincos via custom ACT tables (or DVE polynomial), rotate-half = 2 DVE muls + add per pair. | SP + ACT + DVE |
 | `rope_quant` | rope chain + per-head max reduce + E4M3 encode of q (k stays bf16). | SP + ACT + DVE |
-| `gather` (embed/select_rows) | pool-indirect gather (op218/op167 + op83 + op3) device-proven (memory 34) but not emitted. | Pool + DVE |
+| `gather` (embed/select_rows) | pool-indirect gather (op218/op167 + op83 + op3) EMITTED via `emit_gather` (class A, device bit-exact 8/8); not frontend-wired. | Pool + DVE |
 
 ### 8.4 Files changed (Phase 4)
 
