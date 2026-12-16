@@ -128,7 +128,7 @@ inline int tiles(int n) { return (n + 127) / 128; }
 // Returns (I_groups, W_groups, B_groups, N1); N1 = 2*(I+W+B).
 // F (B-phase orientation doubling) = 2 iff M > S, or mh==sh==1 and
 // M != S. M-partial refinement (mh==1, M%128!=0, sh>=2): W tracks sh,
-// I gains sh extra identity-staging groups.
+// B doubles (split into B1+B2 sub-families); I stays at base.
 inline std::array<int, 4> n1_groups(int h, int M, int S) {
     int mh = tiles(M), sh = tiles(S);
     bool mp = M % 128 != 0;
@@ -141,7 +141,7 @@ inline std::array<int, 4> n1_groups(int h, int M, int S) {
     int B = h * mh * sh * F;
     if (mp && mh == 1 && sh >= 2) {
         W = h * sh;
-        I = h * (mh + 2 * sh);
+        B = 2 * h * mh * sh * F;
     }
     return {I, W, B, 2 * (I + W + B)};
 }

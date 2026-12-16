@@ -68,10 +68,11 @@ Decoded structure (vs softmax128, the softmax-only reference):
               phrasing was refuted by 100x50 (both partial, M != S -> F=2).
           (2) M-partial x multi-S-tile (mh==1, M%128!=0, sh>=2):
               observed 9 groups / N1=18 vs formula 6 / 12. W tracks sh
-              (=2, not min(mh,sh)=1); I gains sh extra identity-staging
-              groups (I = mh+2*sh = 5). B unchanged (mh*sh*F = 2).
-              CONFIRMED 2026-12: 64x384 (I=7 W=3 B=3, N1=26) + 96x256
-              (I=5 W=2 B=2, N1=18) match the branch exactly; oracles
+              (=2, not min(mh,sh)=1); B doubles (B = 2*mh*sh*F = 4,
+              split into B1+B2 sub-families of sh each); I stays at base
+              (mh+sh = 3).  N1 total unchanged.
+              CONFIRMED 2026-12: 64x384 (I=4 W=3 B=6, N1=26) + 96x256
+              (I=3 W=2 B=4, N1=18) match the corrected branch; oracles
               sdpa_1_64_384_64 / sdpa_1_96_256_64 frozen in oracle_sg00.
           (3) B-phase orientation doubling CLOSED 2026-12: for mh>=2 the
               B-phase emits BOTH q@k^T and k@q^T orientations (F=2, B=2*mh*sh)
@@ -143,8 +144,9 @@ def n1_groups(h, M, S):
         so M > S <=> Mrem > Srem. M <= S stays 1.
 
     M-partial refinement (mh==1, M%128!=0, sh>=2; evidence: 64x256,
-    64x384, 96x256 -- all three match): W tracks sh (not min(mh,sh))
-    and I gains sh extra identity-staging groups.  CONFIRMED.
+    64x384, 96x256 -- all three match): W tracks sh (not min(mh,sh));
+    B doubles (B = 2*mh*sh*F, split into B1+B2 sub-families of sh each);
+    I stays at base (mh+sh).  N1 total unchanged.  CONFIRMED 2026-12.
     """
     mh, sh = _tiles(M), _tiles(S)
     mp = M % 128 != 0
@@ -159,7 +161,7 @@ def n1_groups(h, M, S):
     B = h * mh * sh * F
     if mp and mh == 1 and sh >= 2:
         W = h * sh
-        I = h * (mh + 2 * sh)
+        B = 2 * h * mh * sh * F
     return I, W, B, 2 * (I + W + B)
 
 

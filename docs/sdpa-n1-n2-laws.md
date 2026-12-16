@@ -126,22 +126,35 @@ it predicts 6 groups / N1=12 for 64x256; the oracle shows 9 groups /
 N1=18. Refinement:
 
 ```
-W -> h * sh            (W tracks sh, not min(mh, sh))
-I -> h * (mh + 2*sh)   (I gains sh extra identity-staging groups)
-B unchanged           (mh * sh * F)
+W -> h * sh              (W tracks sh, not min(mh, sh))
+I unchanged             (h * (mh + sh), base formula)
+B -> 2 * h * mh * sh * F (B doubles)
 ```
+
+N1 total unchanged by the correction: base N1 = 2h(mh + 3sh + mh*sh*F)
+vs corrected N1 = 2h(mh + 2sh + 2*mh*sh*F); equal iff mh*F = 1, which
+always holds in this branch (mh = 1, and F = 1 since M < S is forced).
 
 CONFIRMED 2026-12 on three oracles, all matching the branch exactly:
 
 | shape | mh | sh | I | W | B | N1 (formula = oracle) |
 |---|---|---|---|---|---|---|
-| 64x256 | 1 | 2 | 5 | 2 | 2 | 18 |
-| 64x384 | 1 | 3 | 7 | 3 | 3 | 26 |
-| 96x256 | 1 | 2 | 5 | 2 | 2 | 18 |
+| 64x256 | 1 | 2 | 3 | 2 | 4 | 18 |
+| 64x384 | 1 | 3 | 4 | 3 | 6 | 26 |
+| 96x256 | 1 | 2 | 3 | 2 | 4 | 18 |
 
 Oracles: `sdpa_1_64_256_64`, `sdpa_1_64_384_64`, `sdpa_1_96_256_64`.
-Byte-level: the extra identity-staging groups read LW from a separate
-region (0x18xxx family instead of 0x2fxxx) and reuse PSUM dst 0x02000000.
+Byte-level (re-decoded 2026-12, raw PE0.bin authoritative): blocks stay
+contiguous I -> W -> B, no interleaving. The I block keeps the base count
+mh + sh but splits its LW source across two regions: sh groups stage q
+from 0x18xxx (dst 0x800/0xa00/..., u6 = 0x4080) and one M-tail group
+reads the 0x2fxxx identity region (dst 0x00000, lw_num = M, u6 = 0x4040).
+The extra groups that lift N1 from 12 to 18 are NOT extra I groups: they
+are in B, which emits two sub-families of sh groups each:
+B1 (lw_num = M, MM 128x128, dst stride 0x200, u6 = 0x4080) and
+B2 (lw_num = 128, MM MxM, dst stride 4M, u6 = 0x8040). The earlier
+"I gains sh extra identity-staging groups" phrasing mis-assigned these
+sh B groups to I; W = sh was already correct.
 
 ## 6. Oracle examples
 
@@ -154,10 +167,10 @@ formula on every row.
 | 1, 32, 128, 64 | 1 | 1 | 2 | 2 | 1 | 2 | 10 | 10 | 2 | 2 |
 | 1, 64, 64, 64 | 1 | 1 | 1 | 2 | 1 | 1 | 8 | 8 | 2 | 2 |
 | 1, 64, 128, 64 | 1 | 1 | 2 | 2 | 1 | 2 | 10 | 10 | 2 | 2 |
-| 1, 64, 256, 64 | 1 | 2 | 1 | 5* | 2* | 2 | 18 | 18 | 4 | 4 |
-| 1, 64, 384, 64 | 1 | 3 | 1 | 7* | 3* | 3 | 26 | 26 | 6 | 6 |
+| 1, 64, 256, 64 | 1 | 2 | 1 | 3 | 2* | 4* | 18 | 18 | 4 | 4 |
+| 1, 64, 384, 64 | 1 | 3 | 1 | 4 | 3* | 6* | 26 | 26 | 6 | 6 |
 | 1, 96, 128, 64 | 1 | 1 | 2 | 2 | 1 | 2 | 10 | 10 | 2 | 2 |
-| 1, 96, 256, 64 | 1 | 2 | 1 | 5* | 2* | 2 | 18 | 18 | 4 | 4 |
+| 1, 96, 256, 64 | 1 | 2 | 1 | 3 | 2* | 4* | 18 | 18 | 4 | 4 |
 | 1, 100, 50, 64 | 1 | 1 | 2 | 2 | 1 | 2 | 10 | 10 | 2 | 2 |
 | 1, 128, 64, 64 | 1 | 1 | 2 | 2 | 1 | 2 | 10 | 10 | 2 | 2 |
 | 1, 128, 128, 32 | 1 | 1 | 1 | 2 | 1 | 1 | 8 | 8 | 2 | 2 |
@@ -184,7 +197,7 @@ formula on every row.
 | 1, 384, 256, 64 | 3 | 2 | 2 | 5 | 2 | 12 | 38 | 38 | 12 | 12 |
 | 2, 128, 128, 64 | 1 | 1 | 1 | 4 | 2 | 2 | 16 | 16 | 4 | 4 |
 
-\* M-partial branch (section 5): W = h*sh, I = h*(mh + 2*sh).
+\* M-partial branch (section 5): W = h*sh, B = 2*h*mh*sh*F; I unchanged.
 
 The 16 distinct (effM, S) data points the N1 law was derived from:
 
@@ -230,9 +243,10 @@ alone triggers it. The mh==sh==1 branch (M != S) is confirmed by 100x50
   region (`base = 0x42 + (M*S)//4096`) but the second-region delta
   (sum-reduce/normalize, delta in {0,2,4}) is not closed.
 - The I/W/B group split is a counting model: in the M-partial branch
-  the physical stream order differs from the naive I-then-W-then-B
-  layout (extra identity-staging groups appear ahead of the W group),
-  though `N1 = 2*(I+W+B)` holds exactly.
+  the physical stream order is contiguous I-then-W-then-B (re-decoded
+  2026-12 from raw PE0.bin); the earlier "extra identity-staging groups
+  ahead of the W group" reading mis-assigned sh B groups to I.
+  `N1 = 2*(I+W+B)` holds exactly.
 
 ## 8. Status in tools/sdpa_synth.py
 
