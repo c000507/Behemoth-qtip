@@ -98,10 +98,10 @@ The frontend extracts semantics (op + shapes + scales) and discards the mechanis
 | `norm_quantize_kernel` | RMSNorm + per-row max + FP8 quant + scale out | **unimplemented** (quantize direction) |
 | `residual_kernel` / `residual_add` | `state += x` | **WIRED** `emit_residual_add` (op65 DVE ADD 0x8004; output0 separate → RMW ping-pong contract) |
 | `residual_scaled_kernel` | `state += bf16(x*scale)` | **WIRED** `emit_residual_add_scaled` (MULT→ADD two-container chain) |
-| `silu_kernel` / `silu_multiply` | `y = silu(gate) * up` | **unimplemented** (ACT exp LUT exists; silu pass new) |
+| `silu_kernel` / `silu_multiply` | `y = silu(gate) * up` | **WIRED** `emit_silu` (ACT sigmoid LUT func 5 → DVE MULT chain; device-verified n∈{1024,4096,8192}) |
 | `silu_quantize_kernel` | silu + row-max + FP8 quant | **unimplemented** |
 | `rope_kernel` / `rope_quantize` | rotate-half sincos + optional quant | **unimplemented** (needs positions input, pow/sincos) |
-| `embed_kernel` / `embed` / `select_rows` | row gather by index | **emitted** (`emit_gather`, class A pool-indirect synth, device bit-exact 8/8); not yet frontend-wired |
+| `embed_kernel` / `embed` / `select_rows` | row gather by index | **WIRED** `emit_gather` (class A pool-indirect synth, device bit-exact 8/8) |
 
 Plus two host-level ops outside ops.hip, wired in the same phase:
 `dequant` → `emit_dequant`, `softmax` → `emit_softmax`.
@@ -210,10 +210,10 @@ source grows; the registry interface stays the same.
 | `norm_kernel` | `RmsNorm(M,K,eps)` | `emit_rmsnorm` | direct |
 | `cast_kernel` | `Scale(n)` | `emit_elementwise` | bf16 output = gap (f32 only today) |
 | `norm_quantize_kernel` | `RmsNorm` + `RowQuant` | **gap** | quantize direction |
-| `silu_kernel` | `Silu(gate,up)` | **gap** | ACT exp LUT exists; silu pass new |
-| `residual_kernel` | `Add` | **gap** | |
+| `silu_kernel` | `Silu(gate,up)` | `emit_silu` | ACT sigmoid LUT func 5 → DVE MULT; device-verified |
+| `residual_kernel` | `Add` | `emit_residual_add` | op65 ADD 0x8004, device bit-exact |
 | `rope_kernel` | `RoPE` | **gap** | positions input + sincos |
-| `embed_kernel` | `Gather` | **emitted** | `emit_gather` class A, device bit-exact 8/8; not frontend-wired |
+| `embed_kernel` | `Gather` | `emit_gather` | class A, device bit-exact 8/8; frontend-wired |
 | hipBLASLt mode | — | skip | host path |
 | autotune/timing | — | skip | no device math |
 
@@ -341,6 +341,8 @@ builders + a single-step executor, on top of the Phase 1 registry/parser.
 | `softmax` | `emit_softmax` | `sf_synth.VALIDATED` (8 shapes) | rowwise softmax |
 | `add` (residual) | `emit_residual_add` | `resadd_synth.VALIDATED` (n>128, P≤4095) | `a + b` (op65 ADD 0x8004) |
 | `scaled_add` | `emit_residual_add_scaled` | same domain | `a + b*scale[col]` (MULT→ADD chain) |
+| `gather` (embed/select_rows) | `emit_gather` | `gather_synth.VALIDATED` (8 (N,K,M) shapes) | `y[M,K] = table[indices[M],:]` |
+| `silu` | `emit_silu` | `silu_synth.VALIDATED` = {1024,4096,8192} | `silu(gate)*up` (ACT sigmoid LUT → DVE MULT) |
 
 - `build_op_plan(op, **params)` dispatches to the builder; unimplemented ops
   raise `UnimplementedOpError` naming the emitter work required.
@@ -359,6 +361,11 @@ builders + a single-step executor, on top of the Phase 1 registry/parser.
 | softmax | (128,128) | 66.1 µs | 3.32e-07 | < 1e-4 ✓ |
 | resadd (add) | n=1024 | 66.0 µs | 0.0 (bit-exact) | < 1e-4 ✓ |
 | resadd_scaled (chain) | n=1024, width=256 | 66.5 µs | 0.0 (bit-exact) | < 1e-4 ✓ |
+| silu | n=1024 | 74.9 µs | 5.96e-07 | < 1e-4 ✓ |
+
+silu also device-verified at n=4096 (7.75e-07, 87.4 µs) and n=8192 (7.75e-07,
+107.9 µs) — the full `silu_synth.VALIDATED` set. maxdiff = ACT sigmoid LUT
+approximation error (~5-6 ulp f32), not a bug; corr ~1.0, std matches exactly.
 
 Driver: `tools/hip_frontend_ops_device.sh` + `tools/resadd_device.sh`. Local
 suite: `hip_frontend_test.py` (`test_ops_wiring` + `build_test_ops`).
@@ -372,12 +379,12 @@ Registered in `OPS_WIRE` with `emitter=None` + a `needs` string (raised by
 |---|---|---|
 | `add` (residual) | **IMPLEMENTED** — `emit_residual_add` (op65 ALU 0x8004, device bit-exact n∈{1024,4096,8192}; SUB 0x8005 / MAX 0x8008 / MIN 0x8009 also bit-exact). Emitters `tools/neuron_asm/dve_add.hpp` + `tools/dve_add_synth.py` + `tools/resadd_synth.py`; C++ family `build_add` (container.hpp) + `emit_neff add <n>`. RMW: output0 separate HBM var; state += x feeds input0=state, input1=x, reads output0, then state ← output0 (ping-pong, memory 35). | DVE |
 | `scaled_add` | **IMPLEMENTED** — `emit_residual_add_scaled`: two-container chain mul (ew MULT, t = b·s_tiled) → add (op65 ADD, y = a + t), ping-pong via HBM. Checked alternatives: op67 (TENSOR_SCALAR_ARITH) is template-B only (n≤128, no P pass field) → cannot fold scalar at n>128; op65 scalar src1 has no scalar carrier in template A (op10 @224 is template-B only). Per-column scale tiled host-side (`resadd_synth.tile_scale`). | DVE |
-| `silu` | `silu(x)=x/(1+exp(-x))`: ACT exp pass on gate (exp LUT exists — softmax uses it) → DVE add-1 (op65 ALU 0x8004, decoded) → DVE div → DVE mul by up. Alt: custom ACT function table. NOTE: op65 ALU 0x8007 DIVIDE executes but returns 0 — divide operand staging differs from add/mul, separate decode needed before silu div. | ACT + DVE |
+| `silu` | **IMPLEMENTED** — `emit_silu` (`tools/silu_synth.py`): ACT sigmoid LUT (func_id 5, `ref_tables/sigmoid`) → DVE MULT(gate,sig) → DVE MULT(silu,up). Chain: gate-DMA → memset(bias=0) → ACT sigmoid → MULT → MULT → out-DMA. The earlier exp→add-1→div plan is DEAD: op65 ALU 0x8007 DIVIDE is a hardware stub (returns 0, divider unit unwired — see AGENTS.md memory 60 stub map). LUT path sidesteps div entirely. Device-verified n∈{1024,4096,8192}. | ACT + DVE |
 | `silu_quant` | silu chain + DVE row-max reduce (op66 max) + E4M3 encode (BITVEC op81/83 or ACT LUT) + scale writeback. | DVE + ACT |
 | `rmsnorm_quant` | `emit_rmsnorm` + quantize direction: DVE row-max reduce (op66 max) + E4M3 encode + scale writeback. | DVE + ACT |
 | `rope` | positions input + angle = pos·θ^(−2d/128): pow via exp/log LUT, sincos via custom ACT tables (or DVE polynomial), rotate-half = 2 DVE muls + add per pair. | SP + ACT + DVE |
 | `rope_quant` | rope chain + per-head max reduce + E4M3 encode of q (k stays bf16). | SP + ACT + DVE |
-| `gather` (embed/select_rows) | pool-indirect gather (op218/op167 + op83 + op3) EMITTED via `emit_gather` (class A, device bit-exact 8/8); not frontend-wired. | Pool + DVE |
+| `gather` (embed/select_rows) | **IMPLEMENTED** — pool-indirect gather (op218/op167 + op83 + op3) via `emit_gather` (class A, device bit-exact 8/8); frontend-wired (`build_gather_plan`). M=256 = distinct code path (guarded out). | Pool + DVE |
 
 ### 8.4 Files changed (Phase 4)
 
