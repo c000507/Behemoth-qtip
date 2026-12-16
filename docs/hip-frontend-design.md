@@ -361,11 +361,13 @@ builders + a single-step executor, on top of the Phase 1 registry/parser.
 | softmax | (128,128) | 66.1 µs | 3.32e-07 | < 1e-4 ✓ |
 | resadd (add) | n=1024 | 66.0 µs | 0.0 (bit-exact) | < 1e-4 ✓ |
 | resadd_scaled (chain) | n=1024, width=256 | 66.5 µs | 0.0 (bit-exact) | < 1e-4 ✓ |
-| silu | n=1024 | 74.9 µs | 5.96e-07 | < 1e-4 ✓ |
+| silu | n=1024 | 80.8 µs | 7.45e-07 | < 1e-4 ✓ |
 
 silu also device-verified at n=4096 (7.75e-07, 87.4 µs) and n=8192 (7.75e-07,
 107.9 µs) — the full `silu_synth.VALIDATED` set. maxdiff = ACT sigmoid LUT
-approximation error (~5-6 ulp f32), not a bug; corr ~1.0, std matches exactly.
+approximation error (~5-7 ulp f32), not a bug; corr ~1.0, std matches exactly.
+`hip_frontend_ops_device.sh` runs rmsnorm + dequant + softmax + silu together:
+all 4 PASS (silu frontend-wired path confirmed end-to-end).
 
 Driver: `tools/hip_frontend_ops_device.sh` + `tools/resadd_device.sh`. Local
 suite: `hip_frontend_test.py` (`test_ops_wiring` + `build_test_ops`).
