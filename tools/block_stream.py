@@ -144,7 +144,7 @@ class Prog(bs.Prog):
         return self.c["pe"]
 
 
-def layout(c: Cfg, slot_bytes, nslots, fp8=False):
+def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False):
     KT, FT, RT, VT, TP, QC = c.KT, c.FT, c.RT, c.VT, c.TP, c.QC
     KVB = c.NKV * c.ST
     top = n.IDENT
@@ -172,7 +172,7 @@ def layout(c: Cfg, slot_bytes, nslots, fp8=False):
                        ("xq8", KT * M // 4 + 1), ("o8", QC // 4 + 1), ("hn8", KT * M // 4 + 1),
                        ("a8", FT * M // 4 + 1), ("erow", M), ("cmask", max(FT, KT, c.NQ) * M),
                        ("wsq", (RT + VT) * M), ("wso", KT * M), ("wsg", FT * M), ("wsu", FT * M),
-                       ("wsd", KT * M)) if fp8 else ()):
+                       ("wsd", KT * M)) if fp8 else ()) + ((("gw1", KT * M), ("gw2", KT * M)) if gdev else ()):
         lay[name] = s
         s += _align(4 * size)
     if s > top:
@@ -192,24 +192,27 @@ def layout(c: Cfg, slot_bytes, nslots, fp8=False):
 RING_CHOICES = ((32 * 1024, 4), (24 * 1024, 4), (20 * 1024, 4), (16 * 1024, 4))
 
 
-def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=()):
+def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gdev=False):
+    """gdev: the rms weights g1/g2 are applied on device (inputs gw1/gw2 =
+    [128, KT*M] tiles) instead of being folded into the weights - keeps real
+    checkpoint fp8 codes untouched."""
     """slot_bytes/nslots default: the first of RING_CHOICES that fits SB
     (h2048 sweep, trn1: 32K x 4 = 913 us vs 40K x 3 = 953 us vs cc 898 us)."""
     if slot_bytes is None:
         for slot_bytes, nslots in RING_CHOICES:
             try:
-                layout(c, slot_bytes, nslots, fp8)
+                layout(c, slot_bytes, nslots, fp8, gdev)
                 break
             except ValueError:
                 continue
-    L = layout(c, slot_bytes, nslots, fp8)
+    L = layout(c, slot_bytes, nslots, fp8, gdev)
     cmax = cmax or (32 if fp8 else 8)
     KT, FT, RT, VT, NC, TP, QC, G, ST = c.KT, c.FT, c.RT, c.VT, c.NC, c.TP, c.QC, c.G, c.ST
     H, I, S, POS, NQ, NKV = c.H, c.I, c.S, c.POS, c.NQ, c.NKV
     small = ("x", "kc", "const", "vc")
     SD = {nm: n.SEM_DMA0 + i for i, nm in enumerate(small + ("y", "kv"))}
     consts = ["ones", "cs", "rot", "mask", "sel"] + (["erow", "cmask", "wsq", "wso", "wsg", "wsu", "wsd"]
-                                                      if fp8 else [])
+                                                      if fp8 else []) + (["gw1", "gw2"] if gdev else [])
     for nm in consts:
         SD[nm] = SD["const"]
     CW = 16 * len(consts)                 # cumulative wait value: all constant inputs landed
@@ -289,6 +292,8 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=()):
     for kt in range(KT):
         ve.op(n.tensor_tensor, tile(L["xT"], kt), L["r1"], tile(L["xn"], kt), M, n.ALU_MUL,
               ext=(n.SEM_POOL, p_r1) if kt == 0 else None)
+    if gdev:
+        ve.op(n.tensor_tensor, L["xn"], L["gw1"], L["xn"], KT * M, n.ALU_MUL)
     d_xn = ve.n
 
     # ---------------- qkv projection (streamed) + rope
@@ -381,6 +386,8 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=()):
     for kt in range(KT):
         ve.op(n.tensor_tensor, tile(L["h1"], kt), L["r2"], tile(L["hn"], kt), M, n.ALU_MUL,
               ext=(n.SEM_POOL, p_r2) if kt == 0 else None)
+    if gdev:
+        ve.op(n.tensor_tensor, L["hn"], L["gw2"], L["hn"], KT * M, n.ALU_MUL)
     d_hn = ve.n
 
     # ---------------- MLP (streamed)
@@ -445,7 +452,7 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=()):
         return n.dma(SD[name], n.hbm(idx), (128 * rowbytes, rowbytes, rows // 128, 128),
                      n.sbuf(dst), (rowbytes, n.PART_STRIDE, rows // 128, 128), rowbytes)
 
-    NIN = 20 if fp8 else 13
+    NIN = (20 if fp8 else 13) + (2 if gdev else 0)
     pool = bytearray(n.PROLOGUE)
     pool += din("x", 0, M, 4 * H, L["x"])
     pool += din("kc", 3, NKV * S, 512, L["kc"], False)
@@ -459,6 +466,9 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=()):
         pool += din("cmask", 19, 128, 4 * max(FT, KT, NQ) * M, L["cmask"])
         for i, (nm, nt) in enumerate((("wsq", RT + VT), ("wso", KT), ("wsg", FT), ("wsu", FT), ("wsd", KT))):
             pool += din(nm, 13 + i, 128, 4 * nt * M, L[nm])
+    if gdev:
+        pool += din("gw1", NIN - 2, 128, 4 * KT * M, L["gw1"])
+        pool += din("gw2", NIN - 1, 128, 4 * KT * M, L["gw2"])
     pool += din("vc", 4, NKV * S, 512, L["vc"], False)
     for ch in ring.chunks[:ring.R]:
         pool += ring.dma(ch)
@@ -485,21 +495,22 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=()):
     return streams, sp_dma, ring
 
 
-def in_shapes(c: Cfg, fp8=False):
+def in_shapes(c: Cfg, fp8=False, gdev=False):
     sh = bs.in_shapes(c)
+    g = [(128, c.KT * M)] * 2 if gdev else []
     if not fp8:
-        return sh
+        return sh + g
     for i in (1, 5, 6, 7, 8):                  # fp8 weights: bytes, declared as f32 [K, N/4]
         K, N = sh[i]
         sh[i] = (K, N // 4)
     return sh + [(128, (c.RT + c.VT) * M), (128, c.KT * M), (128, c.FT * M), (128, c.FT * M),
-                 (128, c.KT * M), (M, M), (128, max(c.FT, c.KT, c.NQ) * M)]
+                 (128, c.KT * M), (M, M), (128, max(c.FT, c.KT, c.NQ) * M)] + g
 
 
-def emit(outdir, c: Cfg, name="blockstream", fp8=False, dbg=(), **kw):
-    streams, sp_dma, _ = build(c, fp8=fp8, dbg=dbg, **kw)
+def emit(outdir, c: Cfg, name="blockstream", fp8=False, dbg=(), gdev=False, **kw):
+    streams, sp_dma, _ = build(c, fp8=fp8, dbg=dbg, gdev=gdev, **kw)
     outs = [(M, c.H), (M, 2 * c.NKV * 128)] + ([(128, sum(nf for _, nf in dbg))] if dbg else [])
-    return qr.container(outdir, streams, sp_dma, in_shapes(c, fp8), outs, name, act_set="exp")
+    return qr.container(outdir, streams, sp_dma, in_shapes(c, fp8, gdev), outs, name, act_set="exp")
 
 
 # ------------------------------------------------------------------ fp8 host side
@@ -583,3 +594,42 @@ if __name__ == "__main__":
                 dict(H=5120, NQ=32, NKV=8, S=128, I=32768, POS=127)):
         s, _, r = build(Cfg(**cfg))
         print(cfg, {k: len(v) for k, v in s.items()}, "chunks", len(r.chunks))
+
+
+def assemble(c: Cfg, x0, Kc, Vc, W, g1, g2, fp8=False, gdev=True):
+    """Input list for build(c, fp8, gdev=True) from explicit operands.
+    W: {"q","k","v","o","g","u","d"} -> f32 [K, N] (f32 path) or (codes uint8
+    [K, N] with |value| <= 240, ws f32 [N]) (fp8 path). Kc/Vc [NKV, POS, D].
+    g1/g2 applied on device; 1/sqrt(D) goes into the q column scale (fp8) or
+    the q columns (f32), both exact."""
+    import rope_synth
+    f32 = lambda a: np.ascontiguousarray(a, np.float32)
+    inv = 1.0 / np.sqrt(D)
+    x = np.zeros((M, c.H), np.float32); x[0] = x0
+    KC = np.zeros((c.NKV, c.S, D), np.float32); KC[:, :c.POS] = Kc
+    VC = np.zeros((c.NKV, c.S, D), np.float32); VC[:, :c.POS] = Vc
+    sel = np.zeros((128, 128), np.float32); sel[c.POS % 128] = 1.0
+    srow = np.arange(c.S).reshape(c.ST, 128).T
+    mask = np.where(srow <= c.POS, 0.0, -30000.0)
+    CS = qr.pack_tables([c.POS], c.theta, M, c.RT)
+    R = rope_synth.fold_rot_weights(np.eye(D))
+    if fp8:
+        cat = lambda *ks: np.concatenate([W[k][0] for k in ks], 1)
+        wsq = np.concatenate([W["q"][1] * inv, W["k"][1], W["v"][1]]).astype(np.float32)
+        b8 = lambda a: np.frombuffer(np.ascontiguousarray(a, np.uint8).tobytes(), np.float32).reshape(a.shape[0], -1)
+        for k in W:
+            assert int(np.max(W[k][0] & 0x7F)) < 0x78, f"{k}: E4M3 codes >= 0x78 (inf/NaN on trn1)"
+        wts = [b8(cat("q", "k", "v")), b8(W["o"][0]), b8(W["g"][0]), b8(W["u"][0]), b8(W["d"][0])]
+    else:
+        wts = [f32(np.concatenate([W["q"] * inv, W["k"], W["v"]], 1)), f32(W["o"]), f32(W["g"]),
+               f32(W["u"]), f32(W["d"])]
+    ins = [x, wts[0], f32(CS), KC.reshape(-1, D), VC.reshape(-1, D), wts[1], wts[2], wts[3], wts[4],
+           np.ones((128, 128), np.float32), sel, f32(R), f32(mask)]
+    if fp8:
+        erow = np.zeros((M, M), np.float32); erow[0] = 1.0
+        cm = np.zeros((128, max(c.FT, c.KT, c.NQ) * M), np.float32); cm[:, 0::M] = 1.0
+        ins += [ws_tiles(wsq), ws_tiles(W["o"][1]), ws_tiles(W["g"][1]), ws_tiles(W["u"][1]),
+                ws_tiles(W["d"][1]), erow, cm]
+    if gdev:
+        ins += [ws_tiles(np.asarray(g1, np.float32)), ws_tiles(np.asarray(g2, np.float32))]
+    return ins
