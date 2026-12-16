@@ -26,6 +26,7 @@
 #include "act.hpp"
 #include "deq.hpp"
 #include "ew.hpp"
+#include "gather.hpp"
 #include "hexbytes.hpp"
 #include "mm.hpp"
 #include "mm_universal.hpp"
@@ -679,6 +680,67 @@ inline NeffBuild build_dequant(int M, int K, const TableSet& tables,
     m.add_text("neff.json",
                neff_text(nodes, {0, 1}, {{2, 0, 0}}, {{M, K}, {K}, {M, K}},
                          {"uint8", "float32", "float32"}, {0, 1, 2},
+                         {0, 1, 2, 3}, sig));
+    m.add_text("kelf-0.json", kelf_text());
+    m.add_text("metrics.json", "[]");
+    m.add_text("info.json", info_text(name + ".neff"));
+    return finalize(std::move(m.files), name + ".neff");
+}
+
+// gather(N, K, M): y[M, K] = table[indices[M], :], table [N, K] f32,
+// indices [M] int32 (jnp.take / embed / select_rows). Streams = gather
+// synth. Activation set EMPTY (act_semaphore 12, no exp LUT). def.json
+// mirrors the gather256x128x64 oracle: var order DGETable0/SB/input0/
+// input1/output0, DGE list [2,1,3] var_id 4, every dbg list populated.
+// VALIDATED = 8 byte-exact shapes (ngather::validated).
+inline NeffBuild build_gather(int N, int K, int M, const TableSet& tables,
+                              const std::string& name = "gather") {
+    if (!ngather::validated(N, K, M))
+        throw std::invalid_argument(
+            "gather synth validated only for the 8 byte-exact shapes "
+            "(N,K,M in {(256,128,16/32/64/96/128),(256,256,64),"
+            "(512,128,64),(512,256,64)}); M=256 is a distinct code path");
+    auto streams = ngather::synth_streams(N, K, M);
+    Members m;
+    for (const auto& [fn, data] : streams) m.add_sg(fn, data);
+    m.add_tables(tables, {"act_info.json", "default_opcode_table.bin",
+                          "default_control_table.bin", "default_datapath_table.bin"});
+    m.add_sg_text("PE0.json", jtext(engine_json("PE0.json", "PE0.bin")));
+    m.add_sg_text("DVE0.json", jtext(dve_json(true)));
+    m.add_sg_text("Pool0.json", jtext(engine_json("Pool0.json", "Pool0.bin")));
+    m.add_sg_text("SP0.json", jtext(engine_json("SP0.json", "SP0.bin")));
+    m.add_sg_text("Activation0.json", jtext(act_json({})));
+
+    Json var = Json::object();
+    var.set("DGETable0", dge_table({2, 1, 3}, 4));
+    var.set("SB", sb_var());
+    var.set("input0", io_var(uint64_t(N) * K * 4, "input", 1));
+    var.set("input1", io_var(uint64_t(M) * 4, "input", 2));
+    var.set("output0", io_var(uint64_t(M) * K * 4, "output", 3));
+    Json dq = Json::object();
+    dq.set("qPoolDynamic", dma_queue_dynamic(range(8, 24)));
+    DbgLists g;
+    g.act_asm = {"debug_info_asm_Activation.dbg"};
+    g.act = {"debug_info_backend_Activation.dbg"};
+    g.dve_asm = {"debug_info_asm_DVE.dbg"};
+    g.dve = {"debug_info_backend_DVE.dbg"};
+    g.pe_asm = {"debug_info_asm_PE.dbg"};
+    g.pe = {"debug_info_backend_PE.dbg"};
+    g.pool_asm = {"debug_info_asm_Pool.dbg"};
+    g.pool = {"debug_info_backend_Pool.dbg"};
+    g.sp_asm = {"debug_info_asm_SP.dbg"};
+    g.sp = {"debug_info_backend_SP.dbg"};
+    g.dma = {"debug_info_backend_DMA.dbg"};
+    m.add_sg_text("def.json", jtext(def_json(dq, g, var)));
+
+    std::vector<Json> nodes = {null_node("input0"), null_node("input1"),
+                               tvm_node(2, {{0, 0, 0}, {1, 0, 0}})};
+    Json sig = Json::object();
+    sig.set("input0", sig_input(0, "float32", {N, K}));
+    sig.set("input1", sig_input(1, "int32", {M}));
+    m.add_text("neff.json",
+               neff_text(nodes, {0, 1}, {{2, 0, 0}}, {{N, K}, {M}, {M, K}},
+                         {"float32", "int32", "float32"}, {0, 1, 2},
                          {0, 1, 2, 3}, sig));
     m.add_text("kelf-0.json", kelf_text());
     m.add_text("metrics.json", "[]");

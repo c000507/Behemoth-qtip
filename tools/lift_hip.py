@@ -926,6 +926,132 @@ def emit_dequant(outdir: Path, M: int, K: int, name: str = "dequant") -> Path:
     return _dequant_wrapper(out, M, K, name)
 
 
+def _gather_wrapper(out: Path, N: int, K: int, M: int, name: str) -> Path:
+    """Write neff.json/kelf/metrics/info + pack the gather container."""
+    nj = {"nodes": [
+        {"op": "null", "name": "input0", "inputs": [], "output_names": ["input0"], "is_param": "0"},
+        {"op": "null", "name": "input1", "inputs": [], "output_names": ["input1"], "is_param": "0"},
+        {"op": "tvm_op", "name": "sg_coreV10",
+         "attrs": {"func_name": "__kelf", "flatten_data": "0", "num_inputs": "2",
+                   "kelf": "kelf-0.json", "num_outputs": "1"},
+         "inputs": [[0, 0, 0], [1, 0, 0]], "output_names": ["output0"]}],
+        "arg_nodes": [0, 1], "heads": [[2, 0, 0]],
+        "attrs": {"shape": ["list_shape", [[N, K], [M], [M, K]]],
+                  "dltype": ["list_str", ["float32", "int32", "float32"]],
+                  "storage_id": ["list_int", [0, 1, 2]]},
+        "node_row_ptr": [0, 1, 2, 3],
+        "metadata": {"signatures": {"default": {
+            "inputs": {"input0": {"id": 0, "dtype": "float32", "shape": [N, K]},
+                       "input1": {"id": 1, "dtype": "int32", "shape": [M]}},
+            "outputs": {}}}}}
+    (out / "neff.json").write_text(_json.dumps(nj))
+    (out / "kelf-0.json").write_text(_json.dumps(
+        {"graphs": [{"definition": "sg00/def.json", "name": "sg00"}],
+         "version": "0.5", "target": "sunda", "revision": ""}))
+    (out / "metrics.json").write_text("[]")
+    (out / "info.json").write_text(_json.dumps({
+        "tool_version": "behemoth-reverse-0.1", "kelp_version": "Dynamic",
+        "name": f"{name}.neff", "num_tpb": 1, "num_tpb_requested": 1,
+        "num_tpb_per_node": [1] + [0] * 63}))
+    subprocess.run([sys.executable, str(Path(__file__).parent / "neff_emit.py"),
+                    str(out), str(out / f"{name}.neff"), "--name", f"{name}.neff"],
+                   check=True, capture_output=True)
+    return out / f"{name}.neff"
+
+
+def emit_gather(outdir: Path, N: int, K: int, M: int,
+                name: str = "gather") -> Path:
+    """Emit y[M, K] = table[indices[M], :] for table [N,K] f32, idx [M] int32.
+
+    OWN SYNTHESIS (tools/gather_synth.py): jnp.take / embed / select_rows
+    row-gather. Pool-indirect path (AGENTS.md memory 34): 3x op212 staging
+    descs + op160/op65/op167(MOVE)/op218(PSEUDO_EXTENSION)/op164 in Pool;
+    DVE = op73 memset + op67/op70/op232 + op160 + op83 index-math + op3.
+    Cloned from the gather256x128x64 oracle; N/K/M field map + per-M
+    SB-allocator artifact lookup. Byte-exact vs the 8 frozen oracles;
+    device BIT-EXACT for all eight. M=256 = distinct code path (guarded).
+    Input file order: in0 = table (f32 N,K), in1 = idx (int32 M), out = f32.
+    """
+    import gather_synth
+    if not gather_synth.validated(N, K, M):
+        raise ValueError("gather synth validated only for "
+                         f"{sorted(gather_synth.VALIDATED)}; got "
+                         f"({N},{K},{M}) - M=256 is a distinct code path")
+    out = Path(outdir)
+    shutil.rmtree(out, ignore_errors=True)
+    sg = out / "sg00"
+    sg.mkdir(parents=True)
+    streams = gather_synth.synth_streams(N, K, M)
+    for fn, data in streams.items():
+        (sg / fn).write_bytes(data)
+    _sh = shutil
+    _sh.copy(Path(__file__).parent / "ref_tables" / "elementwise" / "act_info.json", sg)
+    for j in ("default_opcode_table.bin", "default_control_table.bin",
+              "default_datapath_table.bin"):
+        _sh.copy(Path(__file__).parent / "ref_tables" / j, sg)
+    (sg / "PE0.json").write_text(_json.dumps(
+        {"dma": [], "engine_id": 0, "instr": "PE0.bin", "name": "PE0.json"}))
+    (sg / "DVE0.json").write_text(_json.dumps(
+        {"dma": [], "dve_tables": [{"control_table": "default_control_table.bin",
+                                     "datapath_table": "default_datapath_table.bin",
+                                     "opcode_table": "default_opcode_table.bin"}],
+         "engine_id": 0, "instr": "DVE0.bin", "name": "DVE0.json"}))
+    (sg / "Pool0.json").write_text(_json.dumps(
+        {"dma": [], "engine_id": 0, "instr": "Pool0.bin", "name": "Pool0.json"}))
+    (sg / "SP0.json").write_text(_json.dumps(
+        {"dma": [], "engine_id": 0, "instr": "SP0.bin", "name": "SP0.json"}))
+    (sg / "Activation0.json").write_text(_json.dumps(
+        {"act_info": "act_info.json", "act_semaphore": 12,
+         "activation_function_sets": [], "dma": [],
+         "engine_id": 0, "instr": "Activation0.bin",
+         "name": "Activation0.json"}))
+    dbg = {"pe": ["debug_info_asm_PE.dbg"], "dve": ["debug_info_asm_DVE.dbg"],
+           "pool": ["debug_info_asm_Pool.dbg"], "sp": ["debug_info_asm_SP.dbg"],
+           "act": ["debug_info_asm_Activation.dbg"],
+           "dma": ["debug_info_backend_DMA.dbg"]}
+    backend = {"pe": ["debug_info_backend_PE.dbg"],
+               "dve": ["debug_info_backend_DVE.dbg"],
+               "pool": ["debug_info_backend_Pool.dbg"],
+               "sp": ["debug_info_backend_SP.dbg"],
+               "act": ["debug_info_backend_Activation.dbg"]}
+    d = {
+        "#rank_world_size": 0,
+        "act": "Activation0.json", "act_asm_dbg": dbg["act"],
+        "act_dbg": backend["act"],
+        "act_instr": "Activation0.bin",
+        "cc_streams": {"num_streams": 0}, "debug_info": {},
+        "dma_dbg": dbg["dma"],
+        "dma_queue": {"qPoolDynamic": {
+            "dynamic_dma": {"SB_scratch_partition_offset": 0,
+                             "SB_scratch_partition_size": 16384},
+            "fabric_path": "main", "num_queues": 16, "owner": "pool",
+            "semaphore_set": list(range(8, 24)), "type": "dynamic"}},
+        "dve": "DVE0.json", "dve_asm_dbg": dbg["dve"], "dve_dbg": backend["dve"],
+        "dve_instr": "DVE0.bin",
+        "fp8_conversion_config": {"emax_fp8_e4m3": 7, "emax_fp8_e5m2": 14,
+                                  "fp8_range_extension": True, "fp8_sis": False,
+                                  "fp8_sns": False, "ocp_sat": True},
+        "name": "definition", "neff_features": [],
+        "pe": "PE0.json", "pe_asm_dbg": dbg["pe"], "pe_dbg": backend["pe"],
+        "pe_instr": "PE0.bin",
+        "pool": "Pool0.json", "pool_asm_dbg": dbg["pool"],
+        "pool_dbg": backend["pool"],
+        "pool_instr": "Pool0.bin",
+        "runtime_event_count": 12, "runtime_semaphore_count": 3,
+        "sp": "SP0.json", "sp_asm_dbg": dbg["sp"], "sp_dbg": backend["sp"],
+        "sp_instr": "SP0.bin",
+        "var": {"DGETable0": {"list": [2, 1, 3], "type": "dge-table",
+                               "var_id": 4},
+                "SB": {"type": "state-buffer", "var_id": 0},
+                "input0": {"ops": [], "size": N * K * 4, "type": "input", "var_id": 1},
+                "input1": {"ops": [], "size": M * 4, "type": "input", "var_id": 2},
+                "output0": {"ops": [], "size": M * K * 4, "type": "output", "var_id": 3}},
+        "version": "0.6",
+    }
+    (sg / "def.json").write_text(_json.dumps(d, indent=1))
+    return _gather_wrapper(out, N, K, M, name)
+
+
 RMS_ORACLE_DIRS = {  # (M, K) -> frozen oracle sg00 dir (tools/)
     (128, 128): str(Path(__file__).parent / "rms_oracles" / "rms128"),
     (256, 128): str(Path(__file__).parent / "oracle_sg00" / "rms256"),

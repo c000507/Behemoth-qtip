@@ -1,0 +1,181 @@
+// gather.hpp: C++ port of tools/gather_synth.py (row-gather / embed /
+// select_rows engine stream synthesis).
+//
+// y[M, K] = table[indices[M], :], table [N, K] f32, indices [M] int32.
+// jnp.take lowers to the pool-indirect gather path (AGENTS.md memory 34):
+// 3x op212 PSEUDO_DMA_DIRECT2D staging descs + op160/op65/op167(MOVE)/
+// op218(PSEUDO_EXTENSION)/op164 in Pool; DVE = op73 memset + op67/op70/
+// op232 + op160 + op83 index-math + op3. PE0/SP0/Activation0 shape-invariant.
+//
+// Cloned from the gather256x128x64 [N=256, K=128, M=64] oracle. Shape
+// dependence splits into N / K / M groups (byte-diff proven); the M group
+// carries SB-allocator artifacts (step-function base A(M), packed descriptor
+// words, SB-address low bytes) that are NOT a closed formula -> per-M
+// lookup. M=256 = distinct third code path (longer streams), guarded out.
+// VALIDATED = 8 byte-exact shapes (device-green subset noted in container).
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "hexbytes.hpp"
+
+namespace ngather {
+
+// kGatherDve: DVE0.bin, 768 bytes
+inline const char* kGatherDve_hex =
+    "b110000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "cc10000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "4910000000001306000000000000000000000000000000000000000001000000"
+    "0800400000000000000100000040000001000100010001000100010001000100"
+    "43100000050300000100000000000000f8ff0200010001000100010001000100"
+    "0803400016000000000000000000000008400000010001000100010001000100"
+    "4610000000001306000000001040000001000100010001000100010001000100"
+    "0808400000000000000000001840000001000100010001000100010001000100"
+    "e810000005061306020000000000000008400000010001000100010001000100"
+    "030140000000000000080801f8ff020018400000010001000100010001000100"
+    "4310000005060000030000000000000018400000010001000100010001000100"
+    "0803400014000000000000000000000018400001010001000100010001000100"
+    "4310000000001306000000000000000018400000010001000100010001000100"
+    "080840001500000000007f430000000020400000010001000100010001000100"
+    "a010000005060000040000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "5310000005030000020000000000000018400001010001000100010001000100"
+    "030340010a000000204000000000000028400000010001000100010001000100"
+    "4610000005091306100000003040000001000100010001008000010001000100"
+    "0a0a400000000000000000002840000101000100010001008000010001000100"
+    "e810000005061306050000000000000028400000000001000100800001000100"
+    "0301400000000000000a0a000000c07f28400001010001000100800001000100";
+
+// kGatherAct: Activation0.bin, 128 bytes
+inline const char* kGatherAct_hex =
+    "b110000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "cc10000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+// kGatherPool: Pool0.bin, 640 bytes
+inline const char* kGatherPool_hex =
+    "b110000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "cc10000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "d410000000000000000000000008100000000000000000200400000001000000"
+    "4000010004000000f8ff02000000001000000400010000004000010004000808"
+    "a010000005080000100000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "4110000005061303010000008808c440f8ff0200010001000100010001000100"
+    "0040000001000100010001000100010010400000010001000100010001000100"
+    "a710000000000000000000000109010000000000000000003d00000000000000"
+    "ff00000000000000000000000000000000000000000000000000000000000000"
+    "d410000005061303040000000009100100000000010000200002000001000000"
+    "400001000002bd00304000000000001000000400010000004000010000020a0a"
+    "da04800018400000000000000000020000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "d41000000506000006000000000a100028400001000000100000040001000000"
+    "4000010000020000000000000200002000020000010000004000010000020a0a"
+    "a4100000050a0000100000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+// kGatherPe: PE0.bin, 128 bytes
+inline const char* kGatherPe_hex =
+    "b110000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "cc10000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+// kGatherSp: SP0.bin, 128 bytes
+inline const char* kGatherSp_hex =
+    "b110000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "cc10000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+
+// ------------------------------------------------------------ validated ----
+
+inline bool validated(int N, int K, int M) {
+    static const std::vector<std::array<int,3>> V = {
+        {256,128,16},{256,128,32},{256,128,64},{256,128,96},{256,128,128},
+        {256,256,64},{512,128,64},{512,256,64}};
+    for (const auto& v : V)
+        if (v[0]==N && v[1]==K && v[2]==M) return true;
+    return false;
+}
+
+// ------------------------------------------------------------- synth ------
+
+// Port of gather_synth.synth_streams: template-clone + N/K/M patches.
+inline std::map<std::string, std::vector<uint8_t>> synth_streams(int N, int K,
+                                                                 int M) {
+    static const std::vector<int> CLEAN_M = {16, 32, 64, 96, 128};
+    bool mok = false;
+    for (int m : CLEAN_M) if (m == M) mok = true;
+    if (!mok)
+        throw std::invalid_argument(
+            "gather synth: clean-M family M in {16,32,64,96,128}; M=256 is a "
+            "distinct code path");
+    if (K <= 0 || K % 64 || N <= 0)
+        throw std::invalid_argument(
+            "gather synth: N,K positive, K mult 64");
+
+    std::vector<uint8_t> d = nasm::hex2bytes(kGatherDve_hex);
+    std::vector<uint8_t> p = nasm::hex2bytes(kGatherPool_hex);
+
+    // per-M SB-allocator artifact lookup
+    int packA, packB, aLo, aHi, a8Lo, a10Lo, a10, d2;
+    switch (M) {
+        case 16:  packA=0x00804018; packB=0x00804020; aLo=0x18; aHi=0x01;
+                  a8Lo=0x20; a10Lo=0x28; a10=0x4028; d2=0x00804020; break;
+        case 32:  packA=0x00804018; packB=0x00804020; aLo=0x18; aHi=0x01;
+                  a8Lo=0x20; a10Lo=0x28; a10=0x4028; d2=0x00804020; break;
+        case 64:  packA=0x01004018; packB=0x01004028; aLo=0x20; aHi=0x00;
+                  a8Lo=0x28; a10Lo=0x30; a10=0x4030; d2=0x01004028; break;
+        case 96:  packA=0x00004020; packB=0x00004238; aLo=0x28; aHi=0x00;
+                  a8Lo=0x30; a10Lo=0x38; a10=0x4038; d2=0x00004238; break;
+        default:  packA=0x00004020; packB=0x00004238; aLo=0x28; aHi=0x00;
+                  a8Lo=0x30; a10Lo=0x38; a10=0x4038; d2=0x00004238; break;
+    }
+
+    // --- N ---
+    nasm::poke_u32(d, 168, uint32_t(N));
+    nasm::poke_f32(d, 488, float(N - 1));
+    nasm::poke_u32(p, 352, uint32_t(N - 1));
+    // --- K ---
+    for (int o : {664, 696, 730, 762}) nasm::poke_u16(d, o, uint16_t(K));
+    nasm::poke_u32(p, 408, uint32_t(4 * K));
+    nasm::poke_u16(p, 420, uint16_t(4 * K));
+    nasm::poke_u16(p, 444, uint16_t(4 * K));
+    nasm::poke_u32(p, 460, uint32_t(N) * uint32_t(K) * 4u);
+    nasm::poke_u16(p, 549, uint16_t(K / 64));
+    nasm::poke_u16(p, 561, uint16_t(K / 64));
+    nasm::poke_u16(p, 573, uint16_t(0x0A00 | (K / 64)));
+    // --- M scalars ---
+    for (int o : {162, 226, 290, 354, 418, 482, 610, 674, 738})
+        d[o] = uint8_t(M & 0xFF);
+    for (int o : {160, 184, 416, 440, 544, 568}) nasm::poke_u16(p, o, uint16_t(M));
+    nasm::poke_u16(p, 271, uint16_t(0xF800 | (M & 0xFF)));
+    // --- M SB-allocator artifacts ---
+    nasm::poke_u32(d, 432, uint32_t(packA)); nasm::poke_u32(d, 592, uint32_t(packA));
+    nasm::poke_u32(d, 684, uint32_t(packB)); nasm::poke_u32(d, 752, uint32_t(packB));
+    d[496] = uint8_t(aLo); d[499] = uint8_t(aHi);
+    d[616] = uint8_t(aLo); d[619] = uint8_t(aHi);
+    d[624] = uint8_t(a8Lo); d[652] = uint8_t(a10Lo); d[720] = uint8_t(a8Lo);
+    nasm::poke_u16(p, 424, uint16_t(a10)); nasm::poke_u32(p, 528, uint32_t(d2));
+
+    std::vector<uint8_t> act = nasm::hex2bytes(kGatherAct_hex);
+    std::vector<uint8_t> pe  = nasm::hex2bytes(kGatherPe_hex);
+    std::vector<uint8_t> sp  = nasm::hex2bytes(kGatherSp_hex);
+
+    return {{"DVE0.bin", d}, {"Pool0.bin", p}, {"Activation0.bin", act},
+            {"PE0.bin", pe}, {"SP0.bin", sp}};
+}
+
+}  // namespace ngather

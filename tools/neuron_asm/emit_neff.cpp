@@ -91,6 +91,17 @@ std::vector<std::pair<std::string, std::string>> tables_dequant() {
     };
 }
 
+// gather: act_info.json (elementwise/) + default tables ONLY (same set as
+// dequant; the gather Activation set is empty, no exp LUT).
+std::vector<std::pair<std::string, std::string>> tables_gather() {
+    return {
+        {"act_info.json", "elementwise/act_info.json"},
+        {"default_opcode_table.bin", "default_opcode_table.bin"},
+        {"default_control_table.bin", "default_control_table.bin"},
+        {"default_datapath_table.bin", "default_datapath_table.bin"},
+    };
+}
+
 // softmax: PE0/SP0 + full act LUT family from the frozen oracle sg00 dir
 // (relative to --tables, i.e. tools/ref_tables -> tools/oracle_sg00/...).
 std::vector<std::pair<std::string, std::string>> tables_softmax(int M, int K) {
@@ -136,6 +147,7 @@ void usage() {
         "  rms          <M> <K> [eps]\n"
         "  rmsg         <M> <K> [eps]\n"
         "  dequant      <M> <K>\n"
+        "  gather       <N> <K> <M>\n"
         "  softmax      <M> <K>\n"
         "  sdpa         <h> <M> <S> <d>\n";
 }
@@ -192,6 +204,13 @@ int main(int argc, char** argv) {
             auto tables = load_tables(tables_dir, tables_dequant());
             nb = ncont::build_dequant(M, K, tables,
                                       name.empty() ? "dequant" : name);
+        } else if (family == "gather") {
+            if (pos.size() < 3) { usage(); return 2; }
+            int N = std::stoi(pos[0]), K = std::stoi(pos[1]),
+                M = std::stoi(pos[2]);
+            auto tables = load_tables(tables_dir, tables_gather());
+            nb = ncont::build_gather(N, K, M, tables,
+                                     name.empty() ? "gather" : name);
         } else if (family == "softmax") {
             if (pos.size() < 2) { usage(); return 2; }
             int M = std::stoi(pos[0]), K = std::stoi(pos[1]);
