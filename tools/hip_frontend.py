@@ -17,10 +17,30 @@ codes u16 + codebook u8[65536][8] (E4M3 bytes), xs/ws/bs the epilogue scales.
 For NEFF the epilogue folds host-side:
     W_folded[k, n] = W[k, n] * bs * ws[n]      (exact in f32)
     x_pre[m, k]    = x_fp8[m, k] * xs[m]       (xs depends on the activation,
-                                                so it is pre-scaled into x;
-                                                a row-scale epilogue op is a
-                                                Phase 3 gap)
+                                                so it is pre-scaled into x)
     y = x_pre @ W_folded                       (emit_matmul_synth)
+
+Phase 3 (this module) closes the two remaining gaps of the contract:
+
+  row-scale epilogue  y *= xs[row]
+      scale_output / merge_projection apply xs per output row. Folding xs
+      into x (x_pre = decode(xq) * xs[row]) is exact in f32 and needs no
+      extra op, so it is the default. apply_row_scale() below is the explicit
+      elementwise form (y[i] *= xs[i // N]) for callers that want the op
+      separated, and build_projection_plan(..., epilogue="op") wires the
+      two-container chain (matmul -> emit_elementwise with xs broadcast).
+
+  split-K merge  y = sum_parts partial
+      projection.hip SplitK splits p.in into ceil(in / split_width)
+      partitions (split_width = 512), runs a matmul per partition into a
+      partial buffer, and merge_projection sums them before the epilogue.
+      build_splitk_plan() reproduces that: K is cut on split_width boundaries
+      (code-group aligned, mult of 8), each partition is its own
+      emit_matmul_synth step with the epilogue already folded, and the merge
+      is the sum of the partials. execute_splitk_plan() emits one NEFF per
+      partition; the driver runs each and sums the partials host-side (a
+      device-side multi-input add needs a DVE ADD op that is not yet decoded,
+      see docs/hip-frontend-design.md risk #4).
 """
 from __future__ import annotations
 
@@ -343,6 +363,8 @@ class EmitStep:
 class EmitPlan:
     steps: list[EmitStep]
     shapes: dict            # M, K, N (for guards / reporting)
+    merge: dict | None = None   # split-K: {"kind": "sum", "parts": int}
+    epilogue: str = "fold"      # "fold" (xs pre-scaled into x) | "op" (elementwise row scale)
 
 
 # Shapes the synth matmul emitter is device-proven for (design doc 4.4 /
@@ -369,47 +391,215 @@ def build_projection_plan(
     bs: float, ws: np.ndarray | None,
     xq: np.ndarray, xs: np.ndarray,
     group_major: bool = True,
+    epilogue: str = "fold",
 ) -> tuple[EmitPlan, dict]:
-    """HIP quantized projection -> EmitPlan (single Matmul step) + reference.
+    """HIP quantized projection -> EmitPlan + reference.
 
     Host-side work (design doc 4.4):
       W        = reconstruct_weights(codes, codebook)        (reconstruct_kernel)
       W_folded = W * bs * ws[col]                            (epilogue fold)
-      x_pre    = decode(xq) * xs[row]                        (xs pre-scale)
-      y_ref    = x_pre @ W_folded                            (numpy reference)
+
+    epilogue="fold" (default): the row scale xs is pre-scaled into x
+      x_pre = decode(xq) * xs[row]
+      y_ref = x_pre @ W_folded          (single emit_matmul_synth step)
+    epilogue="op": the row-scale epilogue (scale_output's y[i] *= xs[i // N])
+      is a separate elementwise op applied after the matmul:
+      step 1 = emit_matmul_synth(M, K, N) on decode(xq)   (no xs)
+      step 2 = emit_elementwise(n = M*N, scale = 1.0) with
+               input1 = xs[row] broadcast over the columns
+      y_ref  = (decode(xq) @ W_folded) * xs[row]
     """
     check_matmul_domain(M, K, N)
     W = reconstruct_weights(codes, codebook, K, N, group_major)
     W_folded = fold_scales(W, bs, ws)
+    x_dec = decode_e4m3(xq).astype(np.float32)
+    xs = np.asarray(xs, dtype=np.float32)
+    assert x_dec.shape == (M, K), f"xq shape {x_dec.shape} != ({M}, {K})"
+    Wf64 = W_folded.astype(np.float64)
+    if epilogue == "fold":
+        x_pre = (x_dec * xs[:, None]).astype(np.float32)
+        y_ref = (x_pre.astype(np.float64) @ Wf64).astype(np.float32)
+        steps = [EmitStep(emitter="emit_matmul_synth", args={"M": M, "K": K, "N": N},
+                          tensors={"input0": np.ascontiguousarray(x_pre, np.float32),
+                                   "input1": np.ascontiguousarray(W_folded, np.float32)})]
+        ref = {"W": W, "W_folded": W_folded, "x_dec": x_dec, "x_pre": x_pre,
+               "y_ref": y_ref}
+    elif epilogue == "op":
+        xs_bcast = row_scale_broadcast(xs, N)
+        y_ref = ((x_dec.astype(np.float64) @ Wf64)
+                 * xs.astype(np.float64)[:, None]).astype(np.float32)
+        steps = [
+            EmitStep(emitter="emit_matmul_synth", args={"M": M, "K": K, "N": N},
+                     tensors={"input0": np.ascontiguousarray(x_dec, np.float32),
+                              "input1": np.ascontiguousarray(W_folded, np.float32)}),
+            EmitStep(emitter="emit_elementwise", args={"n": M * N, "scale": 1.0},
+                     tensors={"input0": None,  # device-side: matmul out0 feeds this
+                              "input1": xs_bcast}),
+        ]
+        ref = {"W": W, "W_folded": W_folded, "x_dec": x_dec, "xs_bcast": xs_bcast,
+               "y_ref": y_ref}
+    else:
+        raise ValueError(f"hip_frontend: unknown epilogue {epilogue!r} "
+                         f"(want 'fold' or 'op')")
+    plan = EmitPlan(steps=steps, shapes={"M": M, "K": K, "N": N}, epilogue=epilogue)
+    return plan, ref
+
+
+# --------------------------------------------------------------------------
+# Phase 3: row-scale epilogue + split-K merge
+# --------------------------------------------------------------------------
+
+# projection.hip: constexpr int split_width = 512; SplitK parts = ceil(in/512)
+SPLIT_WIDTH = 512
+
+
+def split_k_parts(K: int, split_width: int = SPLIT_WIDTH) -> int:
+    """Number of split-K partitions: ceil(K / split_width) (merge_projection)."""
+    return (K + split_width - 1) // split_width
+
+
+def split_k_widths(K: int, split_width: int = SPLIT_WIDTH) -> list[int]:
+    """Partition K sizes: split_width chunks, last = remainder.
+
+    K and split_width are multiples of the code group size 8, so every
+    partition width is a multiple of 8 (matmul-domain safe).
+    """
+    parts = split_k_parts(K, split_width)
+    widths = [split_width] * (parts - 1)
+    widths.append(K - split_width * (parts - 1))
+    return widths
+
+
+def apply_row_scale(y: np.ndarray, xs: np.ndarray) -> np.ndarray:
+    """Explicit row-scale epilogue: y[i, j] *= xs[i] (scale_output math).
+
+    y: [M, N] f32; xs: [M] f32. Returns a new f32 array. This is the
+    elementwise form of the epilogue; build_projection_plan folds the same
+    scale into x instead (exact in f32, no extra op).
+    """
+    y = np.asarray(y, dtype=np.float32).copy()
+    y *= np.asarray(xs, dtype=np.float32)[:, None]
+    return y
+
+
+def row_scale_broadcast(xs: np.ndarray, N: int) -> np.ndarray:
+    """xs[row] tiled to a flat [M*N] f32 vector (emit_elementwise 'w' form)."""
+    xs = np.asarray(xs, dtype=np.float32)
+    return np.repeat(xs, N).astype(np.float32)
+
+
+def build_splitk_plan(
+    M: int, K: int, N: int,
+    codes: np.ndarray, codebook: np.ndarray,
+    bs: float, ws: np.ndarray | None,
+    xq: np.ndarray, xs: np.ndarray,
+    split_width: int = SPLIT_WIDTH,
+    group_major: bool = True,
+) -> tuple[EmitPlan, dict]:
+    """HIP quantized projection with split-K -> EmitPlan (N matmul steps) + ref.
+
+    Mirrors projection.hip SplitK + merge_projection: K is cut into
+    ceil(K / split_width) partitions; each partition runs
+    emit_matmul_synth(M, part_K, N) with the epilogue (xs, bs, ws) folded in;
+    the merge is the sum of the partials. y_ref = sum_parts partial (f64 acc).
+    """
+    check_matmul_domain(M, K, N)
+    widths = split_k_widths(K, split_width)
+    W = reconstruct_weights(codes, codebook, K, N, group_major)
+    W_folded = fold_scales(W, bs, ws)
     x_pre = (decode_e4m3(xq) * np.asarray(xs, dtype=np.float32)[:, None]).astype(np.float32)
     assert x_pre.shape == (M, K), f"xq shape {x_pre.shape} != ({M}, {K})"
-    y_ref = (x_pre.astype(np.float64) @ W_folded.astype(np.float64)).astype(np.float32)
-    plan = EmitPlan(
-        steps=[EmitStep(emitter="emit_matmul_synth", args={"M": M, "K": K, "N": N},
-                        tensors={"input0": np.ascontiguousarray(x_pre, np.float32),
-                                 "input1": np.ascontiguousarray(W_folded, np.float32)})],
-        shapes={"M": M, "K": K, "N": N},
-    )
-    return plan, {"W": W, "W_folded": W_folded, "x_pre": x_pre, "y_ref": y_ref}
+    steps: list[EmitStep] = []
+    y_ref = np.zeros((M, N), np.float64)
+    k_off = 0
+    for w in widths:
+        check_matmul_domain(M, w, N)
+        x_part = np.ascontiguousarray(x_pre[:, k_off:k_off + w], np.float32)
+        W_part = np.ascontiguousarray(W_folded[k_off:k_off + w, :], np.float32)
+        steps.append(EmitStep(emitter="emit_matmul_synth",
+                              args={"M": M, "K": w, "N": N},
+                              tensors={"input0": x_part, "input1": W_part}))
+        y_ref += x_part.astype(np.float64) @ W_part.astype(np.float64)
+        k_off += w
+    y_ref = y_ref.astype(np.float32)
+    plan = EmitPlan(steps=steps, shapes={"M": M, "K": K, "N": N},
+                    merge={"kind": "sum", "parts": len(steps)})
+    return plan, {"W": W, "W_folded": W_folded, "x_pre": x_pre, "y_ref": y_ref,
+                  "widths": widths}
+
+
+def execute_splitk_plan(plan: EmitPlan, outdir: str | Path,
+                        name: str = "proj") -> list[dict]:
+    """Emit one NEFF per split-K partition; write each partition's raw inputs.
+
+    Returns a list of {"neff", "in0", "in1", "M", "K", "N"} (one per partition,
+    in merge order). The driver runs each and sums the partials (the merge);
+    a device-side multi-input add needs a DVE ADD op that is not yet decoded.
+    """
+    import lift_hip
+    out = Path(outdir)
+    out.mkdir(parents=True, exist_ok=True)
+    assert plan.merge is not None and plan.merge["kind"] == "sum"
+    results = []
+    for i, step in enumerate(plan.steps):
+        M, K, N = step.args["M"], step.args["K"], step.args["N"]
+        sub = out / f"part{i:02d}"
+        neff = lift_hip.emit_matmul_synth(outdir=sub, M=M, K=K, N=N,
+                                          name=f"{name}_p{i}")
+        in0 = sub / "in0"
+        in1 = sub / "in1"
+        in0.write_bytes(step.tensors["input0"].tobytes())
+        in1.write_bytes(step.tensors["input1"].tobytes())
+        results.append({"neff": str(neff), "in0": str(in0), "in1": str(in1),
+                        "M": M, "K": K, "N": N})
+    return results
 
 
 def execute_plan(plan: EmitPlan, outdir: str | Path, name: str = "proj") -> dict:
     """Run the plan through the class-A emitters; write neff + raw inputs.
 
-    Returns {"neff": path, "in0": path, "in1": path, "y_ref": path}.
-    Input files are raw f32 (neff_io2 / neurond read bytes, sizes from
-    def.json: input0 = M*K*4, input1 = K*N*4).
+    epilogue="fold": one matmul container.
+      Returns {"neff": path, "in0": path, "in1": path}.
+    epilogue="op": two-container chain (matmul -> elementwise row scale).
+      Returns {"chain": [{"emitter", "neff", "in0", "in1"}, ...]} in run
+      order; the elementwise step's in0 is None at emit time - the driver
+      feeds the matmul's device out0 into it. Input files are raw f32
+      (neff_io2 / neurond read bytes, sizes from def.json: matmul
+      input0 = M*K*4, input1 = K*N*4; elementwise in0/in1 = n*4).
     """
     import lift_hip
 
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
-    assert len(plan.steps) == 1 and plan.steps[0].emitter == "emit_matmul_synth"
-    step = plan.steps[0]
-    M, K, N = step.args["M"], step.args["K"], step.args["N"]
-    neff = lift_hip.emit_matmul_synth(outdir=out, M=M, K=K, N=N, name=name)
-    in0 = out / "in0"
-    in1 = out / "in1"
-    in0.write_bytes(step.tensors["input0"].tobytes())
-    in1.write_bytes(step.tensors["input1"].tobytes())
-    return {"neff": neff, "in0": in0, "in1": in1}
+    if plan.epilogue == "fold":
+        assert len(plan.steps) == 1 and plan.steps[0].emitter == "emit_matmul_synth"
+        step = plan.steps[0]
+        M, K, N = step.args["M"], step.args["K"], step.args["N"]
+        neff = lift_hip.emit_matmul_synth(outdir=out, M=M, K=K, N=N, name=name)
+        in0 = out / "in0"
+        in1 = out / "in1"
+        in0.write_bytes(step.tensors["input0"].tobytes())
+        in1.write_bytes(step.tensors["input1"].tobytes())
+        return {"neff": neff, "in0": in0, "in1": in1}
+    # epilogue="op": matmul -> elementwise row-scale chain
+    assert len(plan.steps) == 2
+    mm, ew = plan.steps
+    assert mm.emitter == "emit_matmul_synth" and ew.emitter == "emit_elementwise"
+    M, K, N = mm.args["M"], mm.args["K"], mm.args["N"]
+    mm_dir = out / "mm"
+    mm_neff = lift_hip.emit_matmul_synth(outdir=mm_dir, M=M, K=K, N=N,
+                                         name=f"{name}_mm")
+    mm_in0 = mm_dir / "in0"
+    mm_in1 = mm_dir / "in1"
+    mm_in0.write_bytes(mm.tensors["input0"].tobytes())
+    mm_in1.write_bytes(mm.tensors["input1"].tobytes())
+    n, scale = ew.args["n"], ew.args["scale"]
+    ew_dir = out / "ew"
+    ew_neff = lift_hip.emit_elementwise(outdir=ew_dir, n=n, scale=scale,
+                                        name=f"{name}_ew")
+    ew_in1 = ew_dir / "in1"
+    ew_in1.write_bytes(ew.tensors["input1"].tobytes())
+    return {"chain": [
+        {"emitter": "emit_matmul_synth", "neff": mm_neff, "in0": mm_in0, "in1": mm_in1},
+        {"emitter": "emit_elementwise", "neff": ew_neff, "in0": None, "in1": ew_in1},
+    ]}

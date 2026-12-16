@@ -216,6 +216,135 @@ def build_test_projection(outdir: Path) -> dict:
     return manifest
 
 
+# ---------------------------------------------------------------- phase 3
+
+
+def build_test_projection_op(outdir: Path) -> dict:
+    """Phase 3: row-scale epilogue as an explicit op (epilogue="op").
+
+    matmul on decode(xq) (no xs) -> emit_elementwise y = y_raw * xs[row],
+    the scale_output kernel's y[i] *= xs[i // N] as a device op. y_ref must
+    equal the HIP-form reference (xq @ W) * xs * bs * ws, and the
+    apply_row_scale helper must reproduce the same epilogue.
+    """
+    rng = np.random.default_rng(2027)
+    G = K // 8
+    W_grouped = rng.standard_normal((G, N)).astype(np.float32)
+    Wq = hf.encode_e4m3(W_grouped)
+    codebook = np.zeros((65536, 8), np.uint8)
+    codebook[np.arange(256), :] = np.arange(256, dtype=np.uint8)[:, None]
+    codes = Wq.astype(np.uint16)
+    bs = 0.5
+    ws = (0.5 + rng.random(N)).astype(np.float32)
+    x_bf = hf.f32_to_bf16(rng.standard_normal((M, K)).astype(np.float32))
+    x = hf.bf16_to_f32(x_bf)
+    xq, xs = hf.quantize_rows(x)
+    plan, ref = hf.build_projection_plan(M, K, N, codes, codebook, bs, ws,
+                                         xq, xs, group_major=True, epilogue="op")
+    if plan.epilogue != "op" or len(plan.steps) != 2:
+        fail(f"op plan wrong: epilogue={plan.epilogue} steps={len(plan.steps)}")
+    # HIP-faithful reference (f64): (xq @ W_recon) * xs * bs * ws
+    W_recon = ref["W"]
+    y_hip = (hf.decode_e4m3(xq).astype(np.float64) @ W_recon.astype(np.float64))
+    y_hip *= xs.astype(np.float64)[:, None]
+    y_hip *= bs
+    y_hip *= ws.astype(np.float64)[None, :]
+    y_hip = y_hip.astype(np.float32)
+    d = np.abs(y_hip - ref["y_ref"].astype(np.float64)).max()
+    if d > 1e-4:
+        fail(f"op epilogue vs HIP-form reference diverge: {d}")
+    # apply_row_scale + row_scale_broadcast must reproduce the op epilogue
+    y_raw = (hf.decode_e4m3(xq).astype(np.float64) @ W_recon.astype(np.float64)
+             ).astype(np.float32)
+    y_ep = hf.apply_row_scale(y_raw, xs)
+    y_ep *= np.float32(bs)
+    y_ep *= ws.astype(np.float32)[None, :]
+    if np.abs(y_ep - ref["y_ref"]).max() > 1e-4:
+        fail("apply_row_scale epilogue != op y_ref")
+    # the elementwise input1 must be xs tiled over columns
+    xb = ref["xs_bcast"]
+    if xb.shape != (M * N,) or not np.array_equal(xb, np.repeat(xs, N)):
+        fail("row_scale_broadcast wrong")
+    # emit the two-container chain
+    paths = hf.execute_plan(plan, outdir, name="projop")
+    y_ref = ref["y_ref"]
+    np.save(outdir / "y_ref.npy", y_ref)
+    manifest = {
+        "M": M, "K": K, "N": N, "bs": bs,
+        "epilogue": "op",
+        "maxdiff_target": MAXDIFF_TARGET,
+        "y_ref_shape": list(y_ref.shape),
+        "chain": [{k: (str(v) if v is not None else None) for k, v in s.items()}
+                  for s in paths["chain"]],
+    }
+    (outdir / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    print(f"[e2e-op] emitted chain: "
+          f"{[Path(s['neff']).name for s in paths['chain']]}")
+    print(f"[e2e-op] mm in0={M*K*4}B in1={K*N*4}B ew n={M*N} "
+          f"y_ref range [{y_ref.min():.3f}, {y_ref.max():.3f}]")
+    return manifest
+
+
+def build_test_splitk(outdir: Path, M: int = 64, K: int = 1024,
+                      N: int = 128) -> dict:
+    """Phase 3: split-K projection -> N partition NEFFs + merged y_ref.
+
+    K=1024 with split_width=512 -> 2 partitions of 512 (both device-proven
+    buckets: 64_512_128). The merge is the sum of the partials; y_ref is the
+    f64 sum, checked against the HIP-form reference (xq @ W) * xs * bs * ws.
+    """
+    rng = np.random.default_rng(202601)
+    G = K // 8
+    W_grouped = rng.standard_normal((G, N)).astype(np.float32)
+    Wq = hf.encode_e4m3(W_grouped)
+    codebook = np.zeros((65536, 8), np.uint8)
+    codebook[np.arange(256), :] = np.arange(256, dtype=np.uint8)[:, None]
+    codes = Wq.astype(np.uint16)
+    bs = 0.5
+    ws = (0.5 + rng.random(N)).astype(np.float32)
+    x_bf = hf.f32_to_bf16(rng.standard_normal((M, K)).astype(np.float32))
+    x = hf.bf16_to_f32(x_bf)
+    xq, xs = hf.quantize_rows(x)
+    plan, ref = hf.build_splitk_plan(M, K, N, codes, codebook, bs, ws, xq, xs)
+    # HIP-faithful reference (f64): (xq @ W_recon) * xs * bs * ws
+    W_recon = ref["W"]
+    y_hip = (hf.decode_e4m3(xq).astype(np.float64) @ W_recon.astype(np.float64))
+    y_hip *= xs.astype(np.float64)[:, None]
+    y_hip *= bs
+    y_hip *= ws.astype(np.float64)[None, :]
+    y_hip = y_hip.astype(np.float32)
+    d = np.abs(y_hip - ref["y_ref"].astype(np.float64)).max()
+    if d > 1e-4:
+        fail(f"split-K sum vs HIP-form reference diverge: {d}")
+    # row-scale epilogue helper must equal the fold
+    y_ep = hf.apply_row_scale(
+        (hf.decode_e4m3(xq).astype(np.float64) @ W_recon.astype(np.float64)
+         ).astype(np.float32), xs)
+    y_ep *= np.float32(bs)
+    y_ep *= ws.astype(np.float32)[None, :]
+    if np.abs(y_ep - ref["y_ref"]).max() > 1e-4:
+        fail("apply_row_scale epilogue != folded y_ref")
+    # emit one NEFF per partition
+    parts = hf.execute_splitk_plan(plan, outdir, name="proj")
+    y_ref = ref["y_ref"]
+    np.save(outdir / "y_ref.npy", y_ref)
+    manifest = {
+        "M": M, "K": K, "N": N, "bs": bs,
+        "split_width": hf.SPLIT_WIDTH,
+        "parts": plan.merge["parts"],
+        "widths": ref["widths"],
+        "maxdiff_target": MAXDIFF_TARGET,
+        "y_ref_shape": list(y_ref.shape),
+        "part_files": parts,
+    }
+    (outdir / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    print(f"[splitk] {plan.merge['parts']} partitions widths={ref['widths']} "
+          f"-> {[Path(p['neff']).name for p in parts]}")
+    print(f"[splitk] y_ref {y_ref.shape} range [{y_ref.min():.3f}, "
+          f"{y_ref.max():.3f}]")
+    return manifest
+
+
 def main() -> int:
     outdir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/hip_frontend_e2e")
     outdir.mkdir(parents=True, exist_ok=True)
@@ -223,6 +352,8 @@ def main() -> int:
     test_codecs()
     test_reconstruct()
     build_test_projection(outdir)
+    build_test_projection_op(outdir / "op")
+    build_test_splitk(outdir / "splitk")
     print("ALL LOCAL TESTS PASS")
     return 0
 
