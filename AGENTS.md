@@ -402,3 +402,9 @@ BOX: presigned PUT trick for big transfers (venv boto3 generate_presigned_url pu
 - neuron-profile on box needs HOME=/home/ubuntu; `view --output-format summary-json` gives dma/pe/act active times (used to find the DMA-order stall).
 - cc back-to-back = ~116 us (earlier 185 us = measured right after a model switch).
 - fp8 PE: single pass (byte33=0), acc 3 single tile / 1,0,2 accumulate, LW end +127 B num 128, moving operand must be fp8 (fp32 moving -> 0). fp8_pe_probe.py bit-exact; fp8_synth.py still the broken 2-pass form.
+
+63. WEIGHT STREAMING, FP8 BLOCK, REAL DEVSTRAL LAYER (2026-12-16, neff-direct):
+- tools/block_stream.py: SB ring streaming (any layer size), fp8 path (device E4M3 = IEEE-style max 240: re-encode OCP weights; activation quant on device with pad-column mask, DVE abs/max, PE transpose for the cross-partition max, ones-matmul broadcast, ACT scale then ACT cast), gdev (rms g on device), attn/mlp halves, assemble().
+- Device rules: ACT has no RAW interlock (SEM_ACT waits); ACT abs_1p = NaN; ACT scale-ptr + fp8-out in one op = zeros; DIRECT2D descriptor 16384 elements = sequencer BAD_OPCODE (8192 ok, KC_MAX 64); ~0.1 us per LW+MM pair (PE-instruction bound in transposed orientation); emit refuses > 65536 instructions per stream (untested above); neuronx-cc: float8_e4m3 ok, e4m3fn rejected on trn1.
+- Real layer: tools/real_layer.py + real_prep.py (box-side; data = /home/ubuntu/work/b18/prepared/model-layer-00000.bin + model/model-embed.safetensors). Devstral L0 fp8: ours 6.78 ms (2 graphs) vs cc fp8 2.98 ms, same error (y rel-L2 1.83e-2, logits top-10 10/10); cc f32 9.52 ms.
+- Numbers drift between box sessions (h2048 cc 898 -> 1131 us later): always compare within one session.

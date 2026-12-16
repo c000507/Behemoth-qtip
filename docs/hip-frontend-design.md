@@ -541,3 +541,33 @@ fp8: `tools/fp8_pe_probe.py` found the native E4M3 PE encoding (single pass,
 acc flags 3/1-0-2, LW end = +127 B, fp8 moving operand); bit-exact on a
 128x128x4 probe. Not yet used by the block (needs on-device activation
 quantization) nor folded back into fp8_synth.py.
+
+## 12. Weight streaming, fp8, and a real layer (done)
+
+`tools/block_stream.py`: the one-graph block with every projection weight
+streamed through an SB ring (chunks in PE consumption order, R slots, chunk
+i's DMA waits on the PE count that freed slot i-R; Pool stream emitted in
+construction order). Options: `fp8` (E4M3 weights + per-column scales,
+on-device activation quantization, single-pass fp8 matmul), `gdev` (rms
+weights applied on device, so checkpoint codes stay untouched), `attn`/`mlp`
+(build one half), `assemble()` for explicit (real) operands.
+
+| shape | path | ours | neuronx-cc (same session) | y error vs f64 (ours / cc) |
+|---|---|---|---|---|
+| H1024 NQ8 NKV2 S256 I1536 | f32 | 200 us | 187 us | 3.6e-07 / 5.4e-07 |
+| H2048 NQ16 NKV8 I6144 (190 MB f32) | f32 | 913 us (32K x4 ring), 1263 us in a later, slower session | 898 / 1131 us | 4.8e-07 / 6.2e-07 |
+| H512 / H1024 / H2048 | fp8 | 116 / 143 / 309 us | 110 / 148 / 340 us | rel-L2 3.5 / 3.6 / 3.6 % (both) |
+| Devstral layer 0 (H5120 NQ32 NKV8 I32768, real fp8 codes) | fp8, 2 graphs | 356 + 6419 = 6775 us | 2982 us | rel-L2 1.83e-2 (both); logits top-1 equal, top-10 10/10 |
+| Devstral layer 0 | f32 | not run (needs > 65536 PE instructions per stream even split in two) | 9523 us | cc 7.8e-07 |
+
+Device rules found on the way (all also in AGENTS.md memory 63):
+- trn1 E4M3 is the IEEE-style variant (max 240; 0x78+ = inf/NaN on the PE,
+  casts saturate to 0x78 = inf); neuronx-cc rejects float8_e4m3fn on trn1.
+- ACT has no read-after-write interlock either (SEM_ACT waits); ACT abs_1p
+  returns NaN; a single ACT op with scale pointer + fp8 output writes zeros.
+- A DIRECT2D descriptor with 16384 elements (k-blocks x partitions) dies with
+  a sequencer BAD_OPCODE; 8192 works (ring chunks capped at 64 k-blocks).
+- ~0.1 us per LDWEIGHTS+MATMUL pair: the transposed orientation (one
+  128x128 weight block LW per 2 moving columns) makes the real fp8 MLP
+  PE-instruction-bound - the reason it is 2.3x slower than cc. Next step:
+  activation-stationary projections (moving = weights, 512 columns per MM).
