@@ -164,17 +164,27 @@ def build(M, H, RT, VT):
             "Pool0.bin": bytes(pool), "SP0.bin": bytes(sp)}, sp_dma
 
 
-def container(outdir, streams, sp_dma, in_shapes, out_shape, name):
-    """glm_synth.emit's container assembly, generalized to N inputs / 1 output."""
+ACT_SETS = {
+    "sigmoid": (g.SIGMOID_SET, "sigmoid_and_others"),
+    "exp": (g.REF / "elementwise", "exp_and_others"),
+}
+
+
+def container(outdir, streams, sp_dma, in_shapes, out_shape, name, act_set="sigmoid"):
+    """glm_synth.emit's container assembly, generalized to N inputs / K outputs.
+    out_shape: one shape tuple, or a list of shape tuples (multi-output).
+    act_set: "sigmoid" (sigmoid_and_others) or "exp" (exp_and_others: exp,
+    tanh, square, copy, identity)."""
+    out_shapes = out_shape if isinstance(out_shape, list) else [out_shape]
+    set_dir, set_name = ACT_SETS[act_set]
     out = Path(outdir)
     shutil.rmtree(out, ignore_errors=True)
     sg = out / "sg00"
     sg.mkdir(parents=True)
     for fn, data in streams.items():
         (sg / fn).write_bytes(data)
-    for f in ("act_info.json", "sigmoid_and_others.json", "sigmoid_and_others_bkt.bin",
-              "sigmoid_and_others_ctrl.bin"):
-        shutil.copy(g.SIGMOID_SET / f, sg / f)
+    for f in ("act_info.json", f"{set_name}.json", f"{set_name}_bkt.bin", f"{set_name}_ctrl.bin"):
+        shutil.copy(set_dir / f, sg / f)
     for f in ("default_opcode_table.bin", "default_control_table.bin", "default_datapath_table.bin"):
         shutil.copy(g.REF / f, sg / f)
     eng = lambda fn, **kw: json.dumps({"dma": [], "engine_id": 0, "instr": fn,
@@ -185,7 +195,7 @@ def container(outdir, streams, sp_dma, in_shapes, out_shape, name):
         "control_table": "default_control_table.bin", "datapath_table": "default_datapath_table.bin",
         "opcode_table": "default_opcode_table.bin"}]))
     (sg / "Activation0.json").write_text(json.dumps({
-        "act_info": "act_info.json", "act_semaphore": 12, "activation_function_sets": ["sigmoid_and_others"],
+        "act_info": "act_info.json", "act_semaphore": 12, "activation_function_sets": [set_name],
         "dma": [], "engine_id": 0, "instr": "Activation0.bin", "name": "Activation0.json"}))
     (sg / "SP0.json").write_text(json.dumps({"dma": [sp_dma], "engine_id": 0, "instr": "SP0.bin",
                                              "name": "SP0.json"}))
@@ -196,10 +206,14 @@ def container(outdir, streams, sp_dma, in_shapes, out_shape, name):
     var = {"SB": {"type": "state-buffer", "var_id": 0}}
     for i, s in enumerate(in_shapes):
         var[f"input{i}"] = {"ops": [], "size": 4 * int(np.prod(s)), "type": "input", "var_id": 1 + i}
-    var["output0"] = {"ops": [], "size": 4 * int(np.prod(out_shape)), "type": "output", "var_id": nin + 1}
+    nout = len(out_shapes)
+    for j, s in enumerate(out_shapes):
+        var[f"output{j}"] = {"ops": [], "size": 4 * int(np.prod(s)), "type": "output",
+                             "var_id": nin + 1 + j}
     var["identity_0_sg0000"] = {"alignment": 65536, "fabric_path": "main", "file_name": "identity_0_sg0000.npy",
-                                "ops": [], "size": 65536, "type": "file", "var_id": nin + 2}
-    var["DGETable0"] = {"list": list(range(1, nin + 2)), "type": "dge-table", "var_id": nin + 3}
+                                "ops": [], "size": 65536, "type": "file", "var_id": nin + nout + 1}
+    var["DGETable0"] = {"list": list(range(1, nin + nout + 1)), "type": "dge-table",
+                        "var_id": nin + nout + 2}
     queue = lambda owner, sems, dyn: dict(
         ({"dynamic_dma": {"SB_scratch_partition_offset": 0, "SB_scratch_partition_size": 16384}} if dyn else {}),
         fabric_path="main", num_queues=16, owner=owner, semaphore_set=sems, type="dynamic" if dyn else "data")
@@ -219,13 +233,14 @@ def container(outdir, streams, sp_dma, in_shapes, out_shape, name):
              for i in range(nin)]
     nodes.append({"op": "tvm_op", "name": "sg_coreV10",
                   "attrs": {"func_name": "__kelf", "flatten_data": "0", "num_inputs": str(nin),
-                            "kelf": "kelf-0.json", "num_outputs": "1"},
-                  "inputs": [[i, 0, 0] for i in range(nin)], "output_names": ["output0"]})
-    shapes = [list(s) for s in in_shapes] + [list(out_shape)]
-    nj = {"nodes": nodes, "arg_nodes": list(range(nin)), "heads": [[nin, 0, 0]],
-          "attrs": {"shape": ["list_shape", shapes], "dltype": ["list_str", ["float32"] * (nin + 1)],
-                    "storage_id": ["list_int", list(range(nin + 1))]},
-          "node_row_ptr": list(range(nin + 2)),
+                            "kelf": "kelf-0.json", "num_outputs": str(nout)},
+                  "inputs": [[i, 0, 0] for i in range(nin)],
+                  "output_names": [f"output{j}" for j in range(nout)]})
+    shapes = [list(s) for s in in_shapes] + [list(s) for s in out_shapes]
+    nj = {"nodes": nodes, "arg_nodes": list(range(nin)), "heads": [[nin, j, 0] for j in range(nout)],
+          "attrs": {"shape": ["list_shape", shapes], "dltype": ["list_str", ["float32"] * (nin + nout)],
+                    "storage_id": ["list_int", list(range(nin + nout))]},
+          "node_row_ptr": list(range(nin + 1)) + [nin + nout],
           "metadata": {"signatures": {"default": {
               "inputs": {f"input{i}": {"id": i, "dtype": "float32", "shape": list(s)}
                          for i, s in enumerate(in_shapes)}, "outputs": {}}}}}
