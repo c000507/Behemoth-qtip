@@ -15,6 +15,9 @@ from pathlib import Path
 
 TOOLS = Path(__file__).parent
 CC_FUNCS = {"gen_oracle_custom", "_jax_gen", "_generate_oracle_on_box"}
+# a module that imports the compiler front ends or runs the neuronx-cc binary anywhere = every emitter in it is C
+CC_IMPORT = re.compile(r"^\s*(import|from)\s+(torch_neuronx|jax|libneuronxla|neuronxcc|oracle_ref)\b|['\"]neuronx-cc['\"]",
+                       re.M)
 B_MARKS = ("shape_templates", "rms_oracles", "ew_templates", "oracle-copy",
            "byte-copy", "oracle_copy")
 
@@ -48,16 +51,18 @@ def reaches(g, fn, seen=None):
 
 def classify():
     report = []
-    for src in ("lift_hip.py", "tile_ir.py"):
+    for src in ("lift_hip.py", "tile_ir.py", "glm_synth.py", "rope_synth.py"):
         p = TOOLS / src
         if not p.exists(): continue
         tree = module_fns(p)
         g = call_graph(tree)
         raw = p.read_text()
         for fn, node in [(n.name, n) for n in tree.body if isinstance(n, ast.FunctionDef)]:
-            if not fn.startswith("emit_") and fn not in ("build_graph", "synth"):
+            if not fn.startswith("emit") and fn not in ("build_graph", "synth", "build"):
                 continue
             cc = reaches(g, fn)
+            if CC_IMPORT.search(raw):
+                cc = cc | {"module imports/invokes a compiler"}
             body = ast.unparse(node)
             refs_b = any(m in body for m in B_MARKS)
             cls = "C" if cc else ("B" if refs_b else "A")

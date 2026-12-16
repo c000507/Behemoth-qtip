@@ -30,7 +30,9 @@ Layout tricks (all device-side, no copies):
 Padded rows carry finite junk that never mixes into row 0 (every op is
 row-independent except sdpa, whose K/V views only see rows < S).
 
-usage: python3 tools/direct_block.py WORKDIR [--no-cc]
+usage: python3 tools/direct_block.py WORKDIR [--no-cc] [--fuse-mlp]
+  --fuse-mlp: MLP half as 2 fused glm_synth SwiGLU graphs (F=512 slices) +
+              2 adds instead of 36 per-op containers.
 """
 import sys
 from pathlib import Path
@@ -108,7 +110,7 @@ def reference(m):
     return {"y": y[0], "h1": h1[0], "q": q, "k": k[0], "v": v[0], "a": a[0]}
 
 
-def build_direct(p: ChainPlan, m):
+def build_direct(p: ChainPlan, m, fuse_mlp=False):
     nc = p.neffs
     mm = nc.matmul(64, 512, 128)
     mul, add, silu = nc.mul(TILE), nc.add(TILE), nc.silu(TILE)
@@ -181,18 +183,37 @@ def build_direct(p: ChainPlan, m):
     p.step(add, ["X16", "O16"], ["H116"])
     # ---- MLP half
     p.step(rmsg, ["H1", "G2"], ["HN0", "HN"])
-    for j in range(I // 128):
-        kp, qj = divmod(j, 4)
-        p.view(f"DA{j}", f"DB{kp}", qj * 128 * F, T)
-        p.step(mm, ["HN64", f"Wg{j}"], ["GT"])
-        p.step(mm, ["HN64", f"Wu{j}"], ["UT"])
-        p.step(silu, ["GT", "UT"], [f"DA{j}"])
-    for j in range(H // 128):
-        p.view(f"DO{j}", "DOB", j * 128 * F, T)
-        p.step(mm, [f"DB0", f"Wd{j}_0"], ["P0"])
-        p.step(mm, [f"DB1", f"Wd{j}_1"], ["P1"])
-        p.step(add, ["P0", "P1"], [f"DO{j}"])
-    p.step(add, ["H116", "DO16"], ["Y"])
+    if fuse_mlp:
+        # glm_synth fused SwiGLU graph per 512-wide slice of I (F <= 512 PSUM
+        # bank limit), M=2 rows (PE num_active_rows=1 is degenerate).
+        mlp = nc.mlp(2, H, 512)
+        add1k = nc.add(1024)
+        p.view("HN2", "HN", 0, 2 * H * F)
+        p.view("H12", "H1", 0, 2 * H * F)
+        for kp in range(I // 512):
+            cs = slice(kp * 512, (kp + 1) * 512)
+            p.buf(f"Fg{kp}", init=np.ascontiguousarray(m["Wg"][:, cs]))
+            p.buf(f"Fu{kp}", init=np.ascontiguousarray(m["Wu"][:, cs]))
+            p.buf(f"Fd{kp}", init=np.ascontiguousarray(m["Wd"][cs, :]))
+            p.buf(f"MP{kp}", 2 * H * F)
+            p.step(mlp, ["HN2", f"Fg{kp}", f"Fu{kp}", f"Fd{kp}"], [f"MP{kp}"])
+        p.buf("MS", 2 * H * F)
+        p.step(add1k, ["MP0", "MP1"], ["MS"])
+        p.view("Y2", "Y", 0, 2 * H * F)
+        p.step(add1k, ["H12", "MS"], ["Y2"])
+    else:
+        for j in range(I // 128):
+            kp, qj = divmod(j, 4)
+            p.view(f"DA{j}", f"DB{kp}", qj * 128 * F, T)
+            p.step(mm, ["HN64", f"Wg{j}"], ["GT"])
+            p.step(mm, ["HN64", f"Wu{j}"], ["UT"])
+            p.step(silu, ["GT", "UT"], [f"DA{j}"])
+        for j in range(H // 128):
+            p.view(f"DO{j}", "DOB", j * 128 * F, T)
+            p.step(mm, [f"DB0", f"Wd{j}_0"], ["P0"])
+            p.step(mm, [f"DB1", f"Wd{j}_1"], ["P1"])
+            p.step(add, ["P0", "P1"], [f"DO{j}"])
+        p.step(add, ["H116", "DO16"], ["Y"])
     for o in ("Y", "H1", "QB", "KB", "VB", "AB"):
         p.out(o)
 
@@ -257,11 +278,11 @@ def build_cc(p: ChainPlan, m):
     p.out("cy")
 
 
-def main(work: Path, with_cc=True, iters=20):
+def main(work: Path, with_cc=True, iters=20, fuse_mlp=False):
     m = make_model()
     ref = reference(m)
     p = ChainPlan(work / "plan")
-    build_direct(p, m)
+    build_direct(p, m, fuse_mlp=fuse_mlp)
     n_direct = p.nsteps()
     if with_cc:
         build_cc(p, m)
@@ -309,4 +330,5 @@ def main(work: Path, with_cc=True, iters=20):
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1]), with_cc="--no-cc" not in sys.argv))
+    sys.exit(main(Path(sys.argv[1]), with_cc="--no-cc" not in sys.argv,
+                  fuse_mlp="--fuse-mlp" in sys.argv))

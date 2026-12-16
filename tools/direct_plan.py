@@ -52,6 +52,13 @@ class NeffCache:
         return self._get(f"rmsg_{M}_{K}",
                          lambda d: lift_hip.emit_rms_g(d, M, K, eps=eps, name="rmsg"))
 
+    def mlp(self, M, H, F, L=3.0e38):
+        """Fused SwiGLU MLP, ONE graph (tools/glm_synth.py, from glm-nocc):
+        out[M,H] = (silu(min(x Wg, L)) * clamp(x Wu, -L, L)) Wd. L=3e38 = no clamp."""
+        import glm_synth
+        return self._get(f"mlp_{M}_{H}_{F}",
+                         lambda d: glm_synth.emit(d, M, H, F, L, name="mlp"))
+
     def sdpa(self, h, M, S, d):
         return self._get(f"sdpa_{h}_{M}_{S}_{d}",
                          lambda o: lift_hip.emit_sdpa(o, h, M, S, d, name="sdpa"))
