@@ -24,7 +24,8 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 TOOLS = HERE.parent
-WORK = Path("/tmp/opencode/verify")
+import os
+WORK = Path(os.environ.get("VERIFY_WORK", "/tmp/opencode/verify"))
 BIN = HERE / "emit_neff"
 SOURCES = sorted(HERE.glob("*.hpp")) + [HERE / "emit_neff.cpp"]
 
@@ -45,6 +46,11 @@ CASES = [
     ("sdpa", ["1", "128", "128", "64"], dict(h=1, M=128, S=128, d=64), "sdpa"),
     ("sdpa", ["2", "128", "128", "64"], dict(h=2, M=128, S=128, d=64), "sdpa"),
     ("sdpa", ["1", "250", "200", "64"], dict(h=1, M=250, S=200, d=64), "sdpa"),
+    ("add", ["1024"], dict(n=1024), "resadd"),
+    ("add", ["8192"], dict(n=8192), "resadd"),
+    ("silu", ["1024"], dict(n=1024), "silu"),
+    ("silu", ["8192"], dict(n=8192), "silu"),
+    ("gather", ["256", "128", "64"], dict(N=256, K=128, M=64), "gather"),
 ]
 
 
@@ -122,6 +128,12 @@ def run_case(family: str, args, pykw, name: str) -> bool:
         lift_hip.emit_softmax(case / "pydir", name=name, **pykw)
     elif family == "sdpa":
         lift_hip.emit_sdpa(case / "pydir", name=name, **pykw)
+    elif family == "add":
+        lift_hip.emit_residual_add(case / "pydir", name=name, **pykw)
+    elif family == "silu":
+        lift_hip.emit_silu(case / "pydir", name=name, **pykw)
+    elif family == "gather":
+        lift_hip.emit_gather(case / "pydir", name=name, **pykw)
     else:
         lift_hip.emit_dequant(case / "pydir", name=name, **pykw)
     shutil.copy(case / "pydir" / f"{name}.neff", py_neff)

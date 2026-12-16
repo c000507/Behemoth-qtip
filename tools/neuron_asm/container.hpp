@@ -216,10 +216,12 @@ inline Json engine_json(const std::string& name, const std::string& instr,
     return j;
 }
 
-inline Json dve_json(bool with_tables) {
+// tables_last: emit "dve_tables" after "name" (silu_synth.py key order; the
+// device-verified Python container). Default = elementwise/rms key order.
+inline Json dve_json(bool with_tables, bool tables_last = false) {
     Json j = Json::object();
     j.set("dma", Json::array());
-    if (with_tables) {
+    if (with_tables && !tables_last) {
         Json t = Json::object();
         t.set("control_table", Json::str("default_control_table.bin"));
         t.set("datapath_table", Json::str("default_datapath_table.bin"));
@@ -231,6 +233,15 @@ inline Json dve_json(bool with_tables) {
     j.set("engine_id", Json::number(0));
     j.set("instr", Json::str("DVE0.bin"));
     j.set("name", Json::str("DVE0.json"));
+    if (with_tables && tables_last) {
+        Json t = Json::object();
+        t.set("control_table", Json::str("default_control_table.bin"));
+        t.set("datapath_table", Json::str("default_datapath_table.bin"));
+        t.set("opcode_table", Json::str("default_opcode_table.bin"));
+        Json arr = Json::array();
+        arr.arr.push_back(t);
+        j.set("dve_tables", arr);
+    }
     return j;
 }
 
@@ -262,9 +273,10 @@ inline std::string kelf_text() {
     return jtext(j);
 }
 
-inline std::string info_text(const std::string& neff_name) {
+inline std::string info_text(const std::string& neff_name,
+                             const std::string& tool = "behemoth-reverse-0.1") {
     Json j = Json::object();
-    j.set("tool_version", Json::str("behemoth-reverse-0.1"));
+    j.set("tool_version", Json::str(tool));
     j.set("kelp_version", Json::str("Dynamic"));
     j.set("name", Json::str(neff_name));
     j.set("num_tpb", Json::number(1));
@@ -796,7 +808,7 @@ inline NeffBuild build_silu(int n, const TableSet& tables,
                           "default_opcode_table.bin", "default_control_table.bin",
                           "default_datapath_table.bin"});
     m.add_sg_text("PE0.json", jtext(engine_json("PE0.json", "PE0.bin")));
-    m.add_sg_text("DVE0.json", jtext(dve_json(true)));
+    m.add_sg_text("DVE0.json", jtext(dve_json(true, true)));
     m.add_sg_text("Pool0.json", jtext(engine_json("Pool0.json", "Pool0.bin")));
     m.add_sg_text("SP0.json", jtext(engine_json("SP0.json", "SP0.bin")));
     m.add_sg_text("Activation0.json", jtext(act_json({"sigmoid_and_others"})));
@@ -824,7 +836,7 @@ inline NeffBuild build_silu(int n, const TableSet& tables,
                          {0, 1, 2, 3}, sig));
     m.add_text("kelf-0.json", kelf_text());
     m.add_text("metrics.json", "[]");
-    m.add_text("info.json", info_text(name + ".neff"));
+    m.add_text("info.json", info_text(name + ".neff", "behemoth-silu-synth-0.1"));
     return finalize(std::move(m.files), name + ".neff");
 }
 
