@@ -608,6 +608,7 @@ At small sizes the per-group copy + transposes cost more than they save;
 |---|---|---|---|---|---|
 | 2 | 2357 us | 4.78 ms | 3004 us | 6.33 ms | rel-L2 3.05e-2 / 2.71e-2, top-10 10/10 / 10/10 |
 | 24 | 2358 us | 56.7 ms | 3103 us | 74.6 ms | rel-L2 3.36e-2 / 3.50e-2, top-10 10/10 / 9/10 |
+| 28 | 2360 us | 66.2 ms | 3119 us | 87.5 ms | rel-L2 3.42e-2 / 3.02e-2, top-10 10/10 / 9/10 |
 
 Projected 40 layers (layers only, one NeuronCore, batch 1, 128 context):
 ours 94.3 ms/token = 10.6 tokens/s, neuronx-cc 124.1 ms = 8.1 tokens/s.
