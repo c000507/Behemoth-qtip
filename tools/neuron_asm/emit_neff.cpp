@@ -7,13 +7,15 @@
 //   rms          <M> <K> [eps]              (eps default 1e-6)
 //   rmsg         <M> <K> [eps]              (2-output rms, eps default 1e-6)
 //   dequant      <M> <K>
+//   gather       <N> <K> <M>
+//   silu         <n>                        (y = silu(gate)*up)
 //   softmax      <M> <K>
 //   sdpa         <h> <M> <S> <d>
 //
 // --tables DIR = tools/ref_tables (frozen engine tables; container.hpp is
 // I/O-free, this CLI does the file reading). Streams come from the existing
 // byte-exact ports (ew.hpp / mm.hpp / act.hpp / rms.hpp / deq.hpp / sf.hpp /
-// nsdpa.hpp). softmax PE0/SP0 + act LUT tables load from the frozen oracle
+// silu.hpp / nsdpa.hpp). softmax PE0/SP0 + act LUT tables load from the frozen oracle
 // sg00 dir (tools/oracle_sg00/<softmax dir>/, relative to --tables); sdpa
 // act LUT tables load from the frozen oracle sg00 dir too (streams +
 // identity npy are embedded/generated in C++).
@@ -102,6 +104,19 @@ std::vector<std::pair<std::string, std::string>> tables_gather() {
     };
 }
 
+// silu: sigmoid LUT set (ref_tables/sigmoid/) + default DVE tables.
+std::vector<std::pair<std::string, std::string>> tables_silu() {
+    return {
+        {"act_info.json", "sigmoid/act_info.json"},
+        {"sigmoid_and_others.json", "sigmoid/sigmoid_and_others.json"},
+        {"sigmoid_and_others_bkt.bin", "sigmoid/sigmoid_and_others_bkt.bin"},
+        {"sigmoid_and_others_ctrl.bin", "sigmoid/sigmoid_and_others_ctrl.bin"},
+        {"default_opcode_table.bin", "default_opcode_table.bin"},
+        {"default_control_table.bin", "default_control_table.bin"},
+        {"default_datapath_table.bin", "default_datapath_table.bin"},
+    };
+}
+
 // softmax: PE0/SP0 + full act LUT family from the frozen oracle sg00 dir
 // (relative to --tables, i.e. tools/ref_tables -> tools/oracle_sg00/...).
 std::vector<std::pair<std::string, std::string>> tables_softmax(int M, int K) {
@@ -149,6 +164,7 @@ void usage() {
         "  rmsg         <M> <K> [eps]\n"
         "  dequant      <M> <K>\n"
         "  gather       <N> <K> <M>\n"
+        "  silu         <n>                          (y = silu(gate)*up)\n"
         "  softmax      <M> <K>\n"
         "  sdpa         <h> <M> <S> <d>\n";
 }
@@ -217,6 +233,11 @@ int main(int argc, char** argv) {
             auto tables = load_tables(tables_dir, tables_gather());
             nb = ncont::build_gather(N, K, M, tables,
                                      name.empty() ? "gather" : name);
+        } else if (family == "silu") {
+            if (pos.size() < 1) { usage(); return 2; }
+            int n = std::stoi(pos[0]);
+            auto tables = load_tables(tables_dir, tables_silu());
+            nb = ncont::build_silu(n, tables, name.empty() ? "silu" : name);
         } else if (family == "softmax") {
             if (pos.size() < 2) { usage(); return 2; }
             int M = std::stoi(pos[0]), K = std::stoi(pos[1]);

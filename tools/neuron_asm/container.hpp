@@ -36,6 +36,7 @@
 #include "nrmsg.hpp"
 #include "rms.hpp"
 #include "sf.hpp"
+#include "silu.hpp"
 
 namespace ncont {
 
@@ -770,6 +771,56 @@ inline NeffBuild build_gather(int N, int K, int M, const TableSet& tables,
     m.add_text("neff.json",
                neff_text(nodes, {0, 1}, {{2, 0, 0}}, {{N, K}, {M}, {M, K}},
                          {"float32", "int32", "float32"}, {0, 1, 2},
+                         {0, 1, 2, 3}, sig));
+    m.add_text("kelf-0.json", kelf_text());
+    m.add_text("metrics.json", "[]");
+    m.add_text("info.json", info_text(name + ".neff"));
+    return finalize(std::move(m.files), name + ".neff");
+}
+
+// silu(n): y = silu(gate) * up = gate * sigmoid(gate) * up over n f32.
+// Streams = nsilu synth (ACT sigmoid LUT func 5 + DVE op65 MULT chain).
+// Tables = sigmoid LUT set (act_info.json + sigmoid_and_others*).
+// VALIDATED = {1024, 4096, 8192} (nsilu::validated). Two f32 inputs
+// (gate, up), one f32 output, shape [1,n].
+inline NeffBuild build_silu(int n, const TableSet& tables,
+                            const std::string& name = "silu") {
+    if (!nsilu::validated(n))
+        throw std::invalid_argument(
+            "silu synth validated only for n in {1024, 4096, 8192}");
+    auto streams = nsilu::synth_streams(n);
+    Members m;
+    for (const auto& [fn, data] : streams) m.add_sg(fn, data);
+    m.add_tables(tables, {"act_info.json", "sigmoid_and_others.json",
+                          "sigmoid_and_others_bkt.bin", "sigmoid_and_others_ctrl.bin",
+                          "default_opcode_table.bin", "default_control_table.bin",
+                          "default_datapath_table.bin"});
+    m.add_sg_text("PE0.json", jtext(engine_json("PE0.json", "PE0.bin")));
+    m.add_sg_text("DVE0.json", jtext(dve_json(true)));
+    m.add_sg_text("Pool0.json", jtext(engine_json("Pool0.json", "Pool0.bin")));
+    m.add_sg_text("SP0.json", jtext(engine_json("SP0.json", "SP0.bin")));
+    m.add_sg_text("Activation0.json", jtext(act_json({"sigmoid_and_others"})));
+
+    Json var = Json::object();
+    var.set("SB", sb_var());
+    var.set("input0", io_var(uint64_t(n) * 4, "input", 1));
+    var.set("input1", io_var(uint64_t(n) * 4, "input", 2));
+    var.set("output0", io_var(uint64_t(n) * 4, "output", 3));
+    var.set("DGETable0", dge_table({1, 2, 3}, 4));
+    Json dq = Json::object();
+    dq.set("qPoolDynamic", dma_queue_dynamic(range(8, 24)));
+    dq.set("qSPSpillReload0", dma_queue_data("sp", range(24, 40), "data"));
+    DbgLists g;  // empty: Python silu emit() ships no debug files, so def.json dbg lists stay []
+    m.add_sg_text("def.json", jtext(def_json(dq, g, var)));
+
+    std::vector<Json> nodes = {null_node("input0"), null_node("input1"),
+                               tvm_node(2, {{0, 0, 0}, {1, 0, 0}})};
+    Json sig = Json::object();
+    sig.set("input0", sig_input(0, "float32", {1, n}));
+    sig.set("input1", sig_input(1, "float32", {1, n}));
+    m.add_text("neff.json",
+               neff_text(nodes, {0, 1}, {{2, 0, 0}}, {{1, n}, {1, n}, {1, n}},
+                         {"float32", "float32", "float32"}, {0, 1, 2},
                          {0, 1, 2, 3}, sig));
     m.add_text("kelf-0.json", kelf_text());
     m.add_text("metrics.json", "[]");
