@@ -96,7 +96,7 @@ done
 if [ ! -x {BOXDIR}/neffchain ] || ! cmp -s neffchain.cpp {BOXDIR}/neffchain.cpp; then
   cp neffchain.cpp {BOXDIR}/neffchain.cpp
   g++ -std=c++20 -O2 -I/opt/aws/neuron/include -o {BOXDIR}/neffchain {BOXDIR}/neffchain.cpp \\
-      -L/opt/aws/neuron/lib -lnrt -Wl,-rpath,/opt/aws/neuron/lib 2>&1 | tail -5
+      -L/opt/aws/neuron/lib -lnrt -pthread -Wl,-rpath,/opt/aws/neuron/lib 2>&1 | tail -5
 fi
 mkdir -p out
 if [ -f plan/pre.sh ]; then (cd plan && timeout {timeout} bash pre.sh) > out/pre.log 2>&1; echo "pre rc=$?"; tail -5 out/pre.log; fi

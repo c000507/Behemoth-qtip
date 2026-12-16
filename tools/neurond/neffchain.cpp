@@ -18,6 +18,11 @@
 //                                  (NEFFs load once per (file, core))
 //   hcopy SRC DST                  copy through host memory (read + write;
 //                                  for views on different NeuronCores)
+//   par on | par off               steps between run concurrently (one host
+//                                  thread each; e.g. one NEFF per NeuronCore)
+//   hlin D1,D2 c1*S1,c2*S2,..      host linear combination (f32): every Dk =
+//                                  sum ci*Si; views written by hlin keep a host
+//                                  copy, so reading them back costs nothing
 //   bench N                        additionally time every step alone, N
 //                                  back-to-back executes (no model switch)
 //
@@ -43,6 +48,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -66,6 +72,10 @@ struct View { nrt_tensor_t* t; size_t bytes; };
 struct Step {
     bool is_copy = false;
     bool host = false;
+    bool is_lin = false;
+    int group = -1;
+    std::vector<std::pair<float, std::string>> lsrc;
+    std::vector<std::string> ldst;
     int core = 0;
     std::string neff, src, dst;
     std::vector<std::string> ins, outs;
@@ -97,7 +107,7 @@ int main(int argc, char** argv) {
     std::vector<Step> steps;
     std::vector<std::string> outs;
     long iters = 20, bench = 0;
-    int cur_core = 0;
+    int cur_core = 0, cur_group = -1, ngroups = 0;
 
     std::ifstream pf(plan);
     std::string line;
@@ -144,8 +154,25 @@ int main(int argc, char** argv) {
             std::string ins, outs_;
             ls >> s.neff >> ins >> outs_;
             s.core = cur_core;
+            s.group = cur_group;
             s.ins = split(ins, ',');
             s.outs = split(outs_, ',');
+            steps.push_back(std::move(s));
+        } else if (kw == "par") {
+            std::string onoff;
+            ls >> onoff;
+            cur_group = onoff == "on" ? ngroups++ : -1;
+        } else if (kw == "hlin") {
+            Step s;
+            s.is_lin = true;
+            std::string d, src;
+            ls >> d >> src;
+            s.ldst = split(d, ',');
+            for (auto& t : split(src, ',')) {
+                auto q = t.find('*');
+                s.lsrc.push_back({std::stof(t.substr(0, q)), t.substr(q + 1)});
+            }
+            s.src = s.ldst[0];
             steps.push_back(std::move(s));
         } else if (kw == "core") {
             ls >> cur_core;
@@ -179,6 +206,15 @@ int main(int argc, char** argv) {
     for (size_t si = 0; si < steps.size(); ++si) {
         Step& s = steps[si];
         std::string where = "step " + std::to_string(si) + " " + (s.is_copy ? "copy" : s.neff);
+        if (s.is_lin) {
+            for (auto& d : s.ldst)
+                if (!views.count(d)) { std::fprintf(stderr, "FAIL %s: hlin dst %s\n", where.c_str(), d.c_str()); return 2; }
+            for (auto& [c_, v] : s.lsrc)
+                if (!views.count(v) || views[v].bytes != views[s.ldst[0]].bytes) {
+                    std::fprintf(stderr, "FAIL %s: hlin src %s\n", where.c_str(), v.c_str()); return 2;
+                }
+            continue;
+        }
         if (s.is_copy) {
             if (!views.count(s.src) || !views.count(s.dst) ||
                 views[s.src].bytes != views[s.dst].bytes) {
@@ -253,31 +289,73 @@ int main(int argc, char** argv) {
     }
 
     std::vector<char> hbuf;
+    std::map<std::string, std::vector<float>> hcache;   // host copies of hlin-written views
+    std::vector<float> tmp;
+    auto exec_one = [&](Step& s) -> NRT_STATUS {
+        NRT_STATUS st = NRT_SUCCESS;
+        if (s.is_lin) {
+            size_t nf = views[s.ldst[0]].bytes / 4;
+            std::vector<float> acc(nf, 0.f);
+            for (auto& [c_, v] : s.lsrc) {
+                const float* src;
+                if (hcache.count(v)) {
+                    src = hcache[v].data();
+                } else {
+                    tmp.resize(nf);
+                    st = nrt_tensor_read(views[v].t, tmp.data(), 0, nf * 4);
+                    if (st != NRT_SUCCESS) return st;
+                    src = tmp.data();
+                }
+                for (size_t i = 0; i < nf; ++i) acc[i] += c_ * src[i];
+            }
+            for (auto& d : s.ldst) {
+                st = nrt_tensor_write(views[d].t, acc.data(), 0, nf * 4);
+                if (st != NRT_SUCCESS) return st;
+                hcache[d] = acc;
+            }
+        } else if (s.is_copy && s.host) {
+            hbuf.resize(views[s.src].bytes);
+            st = nrt_tensor_read(views[s.src].t, hbuf.data(), 0, hbuf.size());
+            if (st == NRT_SUCCESS) st = nrt_tensor_write(views[s.dst].t, hbuf.data(), 0, hbuf.size());
+        } else {
+            st = s.is_copy
+                ? nrt_tensor_copy(views[s.src].t, 0, views[s.dst].t, 0, views[s.src].bytes)
+                : nrt_execute(s.model, s.in, s.out);
+        }
+        return st;
+    };
     auto run_once = [&](bool timed) -> int {
-        for (size_t si = 0; si < steps.size(); ++si) {
-            Step& s = steps[si];
-            auto t0 = std::chrono::steady_clock::now();
-            NRT_STATUS st;
-            if (s.is_copy && s.host) {
-                hbuf.resize(views[s.src].bytes);
-                st = nrt_tensor_read(views[s.src].t, hbuf.data(), 0, hbuf.size());
-                if (st == NRT_SUCCESS) st = nrt_tensor_write(views[s.dst].t, hbuf.data(), 0, hbuf.size());
+        for (size_t si = 0; si < steps.size();) {
+            size_t sj = si + 1;
+            if (steps[si].group >= 0)
+                while (sj < steps.size() && steps[sj].group == steps[si].group) ++sj;
+            std::vector<NRT_STATUS> sts(sj - si, NRT_SUCCESS);
+            std::vector<double> dur(sj - si, 0);
+            auto work = [&](size_t k) {
+                auto t0 = std::chrono::steady_clock::now();
+                sts[k - si] = exec_one(steps[k]);
+                dur[k - si] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            };
+            if (sj - si == 1) {
+                work(si);
             } else {
-                st = s.is_copy
-                    ? nrt_tensor_copy(views[s.src].t, 0, views[s.dst].t, 0, views[s.src].bytes)
-                    : nrt_execute(s.model, s.in, s.out);
+                std::vector<std::thread> th;
+                for (size_t k = si; k < sj; ++k) th.emplace_back(work, k);
+                for (auto& t : th) t.join();
             }
-            auto t1 = std::chrono::steady_clock::now();
-            if (st != NRT_SUCCESS) {
-                std::fprintf(stderr, "FAIL exec step %zu %s status %d\n", si,
-                             s.is_copy ? "copy" : s.neff.c_str(), int(st));
-                return 2;
+            for (size_t k = si; k < sj; ++k) {
+                Step& s = steps[k];
+                if (sts[k - si] != NRT_SUCCESS) {
+                    std::fprintf(stderr, "FAIL exec step %zu %s status %d\n", k,
+                                 s.is_lin ? "hlin" : s.is_copy ? "copy" : s.neff.c_str(), int(sts[k - si]));
+                    return 2;
+                }
+                if (timed) {
+                    s.total += dur[k - si];
+                    s.best = std::min(s.best, dur[k - si]);
+                }
             }
-            if (timed) {
-                double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-                s.total += us;
-                s.best = std::min(s.best, us);
-            }
+            si = sj;
         }
         return 0;
     };
@@ -302,13 +380,14 @@ int main(int argc, char** argv) {
         auto& s = steps[si];
         char b[256];
         std::snprintf(b, sizeof b, "step %3zu %-28s avg %9.1f us  min %9.1f us\n", si,
-                      s.is_copy ? ((s.host ? "hcopy " : "copy ") + s.src).c_str() : s.neff.c_str(),
+                      s.is_lin ? ("hlin " + s.src).c_str()
+                      : s.is_copy ? ((s.host ? "hcopy " : "copy ") + s.src).c_str() : s.neff.c_str(),
                       iters ? s.total / iters : 0.0, s.best);
         rep << b;
     }
     for (size_t si = 0; si < steps.size() && bench > 0; ++si) {
         auto& s = steps[si];
-        if (s.is_copy) continue;
+        if (s.is_copy || s.is_lin) continue;
         double tot = 0, best = 1e30;
         for (long it = 0; it < bench; ++it) {
             auto t0 = std::chrono::steady_clock::now();
