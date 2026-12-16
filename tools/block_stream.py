@@ -230,7 +230,7 @@ def _proj_rows(self, w, KT, N, gcols, stat, banks, out_tile, rowbuf, first_wait=
 Prog.proj_rows = _proj_rows
 
 
-def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False, rows=False):
+def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False, rows=False, combine=False):
     KT, FT, RT, VT, TP, QC = c.KT, c.FT, c.RT, c.VT, c.TP, c.QC
     KVB = c.NKV * c.ST
     top = n.IDENT
@@ -260,7 +260,7 @@ def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False, rows=False):
                        ("a8", FT * M // 4 + 1), ("erow", M), ("cmask", max(FT, KT, c.NQ) * M),
                        ("wsq", (RT + VT) * M), ("wso", KT * M), ("wsg", FT * M), ("wsu", FT * M),
                        ("wsd", KT * M)) if fp8 else ()) + ((("gw1", KT * M), ("gw2", KT * M)) if gdev else ()) + (
-                       (("rowbuf", 512 * 6),) if rows else ()):
+                       (("rowbuf", 512 * 6),) if rows else ()) + ((("so", c.H), ("cmb", M)) if combine else ()):
         lay[name] = s
         s += _align(4 * size)
     if s > top:
@@ -309,7 +309,7 @@ def rows_select(c: Cfg, rows, min_blocks=None):
 
 
 def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gdev=False,
-          attn=True, mlp=True, rows="auto", rows_min_blocks=None):
+          attn=True, mlp=True, rows="auto", rows_min_blocks=None, combine=False):
     """gdev: the rms weights g1/g2 are applied on device (inputs gw1/gw2 =
     [128, KT*M] tiles) instead of being folded into the weights - keeps real
     checkpoint fp8 codes untouched.
@@ -321,17 +321,24 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     rows_min_blocks 128x128 weight blocks (ROWS_MIN_BLOCKS, measured
     crossover), or a set of weight names ("wcat", "wo", "wg", "wu", "wd")."""
     ROWS = rows_select(c, rows if fp8 else False, rows_min_blocks)
+    # combine: the graph's input row is x = -input0 + P0 + P1 (two extra row
+    # inputs, typically host-placement tensors written by the other core's
+    # graphs): a two-core all-reduce done by the consumer's own DMAs + PE. The
+    # 3 x M rows land on partitions 0..5 of the x region; one transpose-like
+    # LW(6 rows) x MM(moving C [6, M] = [-I; I; I]) per k-tile yields the
+    # combined x^T directly. The combined row is also an output ("state") so
+    # the next graph can subtract it again.
     rows = bool(ROWS)
     """slot_bytes/nslots default: the first of RING_CHOICES that fits SB
     (h2048 sweep, trn1: 32K x 4 = 913 us vs 40K x 3 = 953 us vs cc 898 us)."""
     if slot_bytes is None:
         for slot_bytes, nslots in RING_CHOICES:
             try:
-                layout(c, slot_bytes, nslots, fp8, gdev, rows)
+                layout(c, slot_bytes, nslots, fp8, gdev, rows, combine)
                 break
             except ValueError:
                 continue
-    L = layout(c, slot_bytes, nslots, fp8, gdev, rows)
+    L = layout(c, slot_bytes, nslots, fp8, gdev, rows, combine)
     cmax = cmax or (32 if fp8 else 8)
     KT, FT, RT, VT, NC, TP, QC, G, ST = c.KT, c.FT, c.RT, c.VT, c.NC, c.TP, c.QC, c.G, c.ST
     H, I, S, POS, NQ, NKV = c.H, c.I, c.S, c.POS, c.NQ, c.NKV
@@ -341,6 +348,9 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     SD = {nm: n.SEM_DMA0 + i for i, nm in enumerate(small + ("y", "kv"))}
     consts = ["ones", "cs", "rot", "mask", "sel"] + (["erow", "cmask", "wsq", "wso", "wsg", "wsu", "wsd"]
                                                       if fp8 else []) + (["gw1", "gw2"] if gdev else [])
+    if combine:
+        consts.append("cmb")
+        SD["xp0"] = SD["xp1"] = SD["x"]
     for nm in consts:
         SD[nm] = SD["const"]
     CW = 16 * len(consts)                 # cumulative wait value: all constant inputs landed
@@ -406,9 +416,15 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
 
     # ---------------- rms1 on x^T; K^T blocks
     P.pe_wait(n.SEM_IDENT, 16)
-    for kt in range(KT):
-        c_xT = P.pe_group([(L["x"] + 512 * kt + 0x1FC, ID)], (SD["x"], 16) if kt == 0 else None,
-                          M, 128, M, tile(L["p_xT"], kt), M, 2, True, signal=kt == KT - 1)
+    if combine:
+        P.pe_wait(SD["const"], CW)
+        for kt in range(KT):
+            c_xT = P.pe_group([(L["x"] + 512 * kt + 0x1FC, L["cmb"])], (SD["x"], 48) if kt == 0 else None,
+                              3 * M, 128, M, tile(L["p_xT"], kt), M, 2, True, signal=kt == KT - 1)
+    else:
+        for kt in range(KT):
+            c_xT = P.pe_group([(L["x"] + 512 * kt + 0x1FC, ID)], (SD["x"], 16) if kt == 0 else None,
+                              M, 128, M, tile(L["p_xT"], kt), M, 2, True, signal=kt == KT - 1)
     a_xT = P.act_op(L["p_xT"], L["xT"], KT * M, n.F_COPY, wait=(n.SEM_PE, c_xT))
     if attn:
         P.pe_wait(SD["kc"], 16)
@@ -597,7 +613,10 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     if attn:
         outs += [(tile(L["rq"], NQ + j), L["kvo"] + 512 * j) for j in range(NKV)]
         outs += [(tile(L["PT"], RT + j), L["kvo"] + 512 * (NKV + j)) for j in range(NKV)]
-    waves = [outs[i:i + 4] for i in range(0, len(outs), 4)]
+    groups_ = [outs[:KT], outs[KT:]]
+    if combine:
+        groups_.append([(tile(L["xT"], t), L["so"] + 512 * t) for t in range(KT)])
+    waves = [g_[i:i + 4] for g_ in groups_ if g_ for i in range(0, len(g_), 4)]
     B = L["banks"]
     last_read = {}                      # bank -> ACT count of the copy that read it
     for w, wave in enumerate(waves):
@@ -620,9 +639,15 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         return n.dma(SD[name], n.hbm(idx), (128 * rowbytes, rowbytes, rows // 128, 128),
                      n.sbuf(dst), (rowbytes, n.PART_STRIDE, rows // 128, 128), rowbytes)
 
-    NIN = (20 if fp8 else 13) + (2 if gdev else 0)
+    NIN = (20 if fp8 else 13) + (2 if gdev else 0) + (3 if combine else 0)
     pool = bytearray(n.PROLOGUE)
     pool += din("x", 0, M, 4 * H, L["x"])
+    if combine:
+        pool += n.dma(SD["x"], n.hbm(NIN - 3), (4 * H, 1, M, 1), n.sbuf(L["x"] + M * n.PART_STRIDE),
+                      (n.PART_STRIDE, 1, M, 1), 4 * H)
+        pool += n.dma(SD["x"], n.hbm(NIN - 2), (4 * H, 1, M, 1), n.sbuf(L["x"] + 2 * M * n.PART_STRIDE),
+                      (n.PART_STRIDE, 1, M, 1), 4 * H)
+        pool += din("cmb", NIN - 1, 3 * M, 4 * M, L["cmb"])
     pool += din("kc", 3, NKV * S, 512, L["kc"], False)
     pool += din("ones", 9, 128, 512, L["ones"])
     pool += din("cs", 2, 128, 8 * TP, L["cs"])
@@ -635,8 +660,8 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         for i, (nm, nt) in enumerate((("wsq", RT + VT), ("wso", KT), ("wsg", FT), ("wsu", FT), ("wsd", KT))):
             pool += din(nm, 13 + i, 128, 4 * nt * M, L[nm])
     if gdev:
-        pool += din("gw1", NIN - 2, 128, 4 * KT * M, L["gw1"])
-        pool += din("gw2", NIN - 1, 128, 4 * KT * M, L["gw2"])
+        pool += din("gw1", NIN - 2 - 3 * combine, 128, 4 * KT * M, L["gw1"])
+        pool += din("gw2", NIN - 1 - 3 * combine, 128, 4 * KT * M, L["gw2"])
     pool += din("vc", 4, NKV * S, 512, L["vc"], False)
     for ch in ring.chunks[:ring.R]:
         pool += ring.dma(ch)
@@ -645,14 +670,17 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
                   4 * H, wait=(n.SEM_ACT, a_end))
     pool += n.dma(SD["kv"], n.sbuf(L["kvo"]), (n.PART_STRIDE, 1, M, 1), n.hbm(NIN + 1),
                   (4 * 256 * NKV, 1, M, 1), 4 * 256 * NKV, wait=(n.SEM_ACT, a_end))
+    if combine:
+        pool += n.dma(SD["kv"], n.sbuf(L["so"]), (n.PART_STRIDE, 1, M, 1), n.hbm(NIN + 2), (4 * H, 1, M, 1),
+                      4 * H, wait=(n.SEM_ACT, a_end))
     off = 0
     total = sum(nf for _, nf in dbg)
     for name, nf in dbg:            # debug: SB regions (all 128 partitions) -> output2 [128, total] f32
-        pool += n.dma(SD["kv"], n.sbuf(L[name]), (n.PART_STRIDE, 1, 128, 1), n.hbm(NIN + 2, 4 * off),
+        pool += n.dma(SD["kv"], n.sbuf(L[name]), (n.PART_STRIDE, 1, 128, 1), n.hbm(NIN + 2 + combine, 4 * off),
                       (4 * total, 1, 128, 1), 4 * nf, wait=(n.SEM_ACT, a_end))
         off += nf
     pool += n.slot(164, wait=(SD["y"], 16))[:32] + bytes(32)
-    pool += n.slot(164, wait=(SD["kv"], 16 * (1 + len(dbg))))[:32] + bytes(32)
+    pool += n.slot(164, wait=(SD["kv"], 16 * (1 + len(dbg) + combine)))[:32] + bytes(32)
     sp_dma = {"#comment": "identity", "desc": [{
         "from": "identity_0_sg0000", "from_dtype": "float32", "from_off": 0, "from_sizes": [512, 128],
         "from_steps": [1, 512], "num_tiling_dimensions": 1, "op": "copy", "to": "SB", "to_dtype": "float32",
@@ -663,9 +691,9 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     return streams, sp_dma, ring
 
 
-def in_shapes(c: Cfg, fp8=False, gdev=False):
+def in_shapes(c: Cfg, fp8=False, gdev=False, combine=False):
     sh = bs.in_shapes(c)
-    g = [(128, c.KT * M)] * 2 if gdev else []
+    g = ([(128, c.KT * M)] * 2 if gdev else []) + ([(M, c.H), (M, c.H), (3 * M, M)] if combine else [])
     if not fp8:
         return sh + g
     for i in (1, 5, 6, 7, 8):                  # fp8 weights: bytes, declared as f32 [K, N/4]
@@ -679,8 +707,10 @@ def emit(outdir, c: Cfg, name="blockstream", fp8=False, dbg=(), gdev=False, **kw
     # kw may carry attn / mlp / rows / ring settings
     streams, sp_dma, _ = build(c, fp8=fp8, dbg=dbg, gdev=gdev, **kw)
     assert max(len(v) for v in streams.values()) // 64 <= 65536, "engine stream > 65536 instructions"
-    outs = [(M, c.H), (M, 2 * c.NKV * 128)] + ([(128, sum(nf for _, nf in dbg))] if dbg else [])
-    return qr.container(outdir, streams, sp_dma, in_shapes(c, fp8, gdev), outs, name, act_set="exp")
+    combine = kw.get("combine", False)
+    outs = [(M, c.H), (M, 2 * c.NKV * 128)] + ([(M, c.H)] if combine else []) + \
+        ([(128, sum(nf for _, nf in dbg))] if dbg else [])
+    return qr.container(outdir, streams, sp_dma, in_shapes(c, fp8, gdev, combine), outs, name, act_set="exp")
 
 
 # ------------------------------------------------------------------ fp8 host side

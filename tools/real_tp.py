@@ -38,7 +38,9 @@ rm -f ./*.bin
 '''
 
 
-def main(work: Path, L: int = 40):
+def main(work: Path, L: int = 40, combine=False):
+    if combine:
+        return main_combine(work, L)
     c = b.Cfg(H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
     p = ChainPlan(work / "plan")
     for mname in rl.MODULES:
@@ -102,5 +104,102 @@ def main(work: Path, L: int = 40):
         print((out / "post.log").read_text())
 
 
+def main_combine(work: Path, L: int):
+    """Exchange inside the graphs: every graph writes its row output into a
+    host-placement tensor (NRT_TENSOR_PLACEMENT_HOST) and the next graphs on
+    BOTH cores DMA both partial rows in and combine them on the PE
+    (block_stream combine=True: x = -state + P0 + P1). The host only queues
+    launches: 2 concurrent launch pairs per layer, no host exchange."""
+    c = b.Cfg(H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
+    p = ChainPlan(work / "plan")
+    for mname in rl.MODULES:
+        shutil.copy(rl.TOOLS / mname, p.root / mname)
+    sizes = {}
+    sh = b.in_shapes(c, fp8=True, gdev=True)          # the 22 base inputs (combine adds 3)
+    nA = p.neffs._get("tpcA", lambda d: b.emit(d, c, name="tpcA", fp8=True, gdev=True, mlp=False, combine=True))
+    nB = p.neffs._get("tpcB", lambda d: b.emit(d, c, name="tpcB", fp8=True, gdev=True, attn=False, combine=True))
+    RB = 2 * c.H * 4
+    KV = 2 * 2 * c.NKV * 128 * 4
+    cmb = np.zeros((6, 2), np.float32)
+    cmb[0, 0] = cmb[1, 1] = -1
+    cmb[2, 0] = cmb[3, 1] = cmb[4, 0] = cmb[5, 1] = 1
+    cmb.tofile(p.root / "cmb.bin")
+    np.zeros((2, c.H), np.float32).tofile(p.root / "zrow.bin")
+    for r in range(2):
+        p.lines.append(f"core {r}")
+        p.lines.append(f"buf CMB{r} {cmb.nbytes} cmb.bin")
+        p.lines.append(f"buf Z{r} {RB} zrow.bin")
+        p.sizes[f"Z{r}"] = RB
+    p.lines.append(f"hostbuf X0 {RB} L0_r0_0.bin")
+    p.lines.append(f"hostbuf XZ {RB} zrow.bin")
+    for l in range(L):
+        for r in range(2):
+            p.lines.append(f"core {r}")
+            for i, s_ in enumerate(sh):
+                if i == 0:
+                    continue
+                nm = f"L{l}_r{r}_{i}"
+                nb = 4 * int(np.prod(s_))
+                sizes[nm] = nb
+                p.lines.append(f"buf {nm} {nb} {nm}.bin")
+            for nm in (f"KA{l}_{r}", f"KB{l}_{r}"):
+                p.lines.append(f"buf {nm} {KV}")
+            for nm in (f"S{l}_{r}", f"H{l}_{r}"):
+                p.lines.append(f"buf {nm} {RB}")
+                p.sizes[nm] = RB
+            for nm in (f"HA{l}_{r}", f"HB{l}_{r}"):
+                p.lines.append(f"hostbuf {nm} {RB}")
+                p.sizes[nm] = RB
+    sizes["L0_r0_0"] = RB
+    sizes["L0_r1_0"] = RB
+    (p.root / "sizes.json").write_text(json.dumps(sizes))
+    NI = len(sh)
+    for l in range(L):
+        base = (lambda r: f"Z{r}") if l == 0 else (lambda r: f"H{l - 1}_{r}")
+        P0, P1 = ("X0", "XZ") if l == 0 else (f"HB{l - 1}_0", f"HB{l - 1}_1")
+        p.lines.append("par on")
+        for r in range(2):
+            p.lines.append(f"core {r}")
+            ins = [base(r)] + [f"L{l}_r{r}_{i}" for i in range(1, NI)] + [P0, P1, f"CMB{r}"]
+            p.step(nA, [f"input{i}={nm}" for i, nm in enumerate(ins)],
+                   [f"output0=HA{l}_{r}", f"output1=KA{l}_{r}", f"output2=S{l}_{r}"])
+        p.lines.append("par off")
+        p.lines.append("par on")
+        for r in range(2):
+            p.lines.append(f"core {r}")
+            ins = [f"S{l}_{r}"] + [f"L{l}_r{r}_{i}" for i in range(1, NI)] + [f"HA{l}_0", f"HA{l}_1", f"CMB{r}"]
+            p.step(nB, [f"input{i}={nm}" for i, nm in enumerate(ins)],
+                   [f"output0=HB{l}_{r}", f"output1=KB{l}_{r}", f"output2=H{l}_{r}"])
+        p.lines.append("par off")
+    p.lines.append("core 0")
+    p.buf("YTPB", RB)
+    p.view("YTP", "YTPB", 0, c.H * 4)
+    for nm in (f"HB{L - 1}_0", f"HB{L - 1}_1", f"H{L - 1}_0"):
+        p.view(nm + "row", nm, 0, c.H * 4)
+    p.lines.append(f"hlin YTP 1*HB{L - 1}_0row,1*HB{L - 1}_1row,-1*H{L - 1}_0row")
+    p.out("YTP")
+    (p.root / "pre.sh").write_text(PRE.format(L=L))
+    (p.root / "post.sh").write_text(POST)
+    p.write(iters=5, bench=0)
+    out = work / "out"
+    neffchain_run.run(p.root, out, timeout=5400)
+    t = (out / "timing.txt").read_text().splitlines() if (out / "timing.txt").exists() else []
+    av = lambda key: [float(x.split("avg")[1].split()[0]) for x in t if x.startswith("step") and key in x]
+    a, bb, h = av("tpcA.neff"), av("tpcB.neff"), av("hlin")
+    chain = [x for x in t if x.startswith("chain")]
+    if a:
+        tok = float(chain[0].split("avg")[1].split()[0]) - sum(h)
+        pa = [max(a[i], a[i + 1]) for i in range(0, len(a), 2)]
+        pb = [max(bb[i], bb[i + 1]) for i in range(0, len(bb), 2)]
+        print(f"L={L} TP=2 in-graph exchange: per token {tok / 1000:.2f} ms -> {1e6 / tok:.1f} tokens/s "
+              f"(layers only, batch 1; final host sum {sum(h):.1f} us excluded)")
+        print(f"  per layer: attention launch {np.mean(pa):.1f} us, MLP launch {np.mean(pb):.1f} us (slower core each), "
+              f"sum {np.mean(pa) + np.mean(pb):.1f} us, measured {tok / L:.1f} us")
+        print("  ", chain[0] if chain else "")
+    if (out / "post.log").exists():
+        print((out / "post.log").read_text())
+
+
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 40)
+    a_ = [x for x in sys.argv[1:] if not x.startswith("--")]
+    main(Path(a_[0]), int(a_[1]) if len(a_) > 1 else 40, "--combine" in sys.argv)
