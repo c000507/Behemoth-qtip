@@ -6,7 +6,8 @@
 PLANDIR holds plan.txt + the NEFFs + init files it references (see
 tools/neurond/neffchain.cpp for the plan format). An optional PLANDIR/pre.sh
 runs on the box first (cwd = the plan dir; e.g. an offline neuronx-cc
-reference compile). Transport:
+reference compile); an optional PLANDIR/post.sh runs after the chain with the
+output dir as $1 (e.g. box-side checks against data that never leaves the box). Transport:
   local  -> s3://<bucket>/nd_direct/<id>.tgz        (local aws cli)
   box    <- aws s3 cp (box role GET), builds neffchain from the shipped
             source if missing/stale, runs, tars OUTDIR
@@ -102,6 +103,7 @@ if [ -f plan/pre.sh ]; then (cd plan && timeout {timeout} bash pre.sh) > out/pre
 NEFFCHAIN_VERBOSE=1 timeout {timeout} {BOXDIR}/neffchain plan/plan.txt out > stdout.txt 2> stderr.txt
 echo "rc=$?"
 cp stdout.txt stderr.txt out/ 2>/dev/null
+if [ -f plan/post.sh ]; then (cd plan && timeout {timeout} bash post.sh ../out) > out/post.log 2>&1; echo "post rc=$?"; tail -40 out/post.log; fi
 tar czf out.tgz out
 U=$(echo {url_b64} | base64 -d)
 curl -sS -X PUT -T out.tgz "$U" >/dev/null && echo PUT_OK

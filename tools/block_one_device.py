@@ -43,7 +43,7 @@ def f(x, g1, g2, wq, wk, wv, wo, wg, wu, wd, kc, vc, c, s):
     h1 = x + a @ wo
     hn = rms(h1, g2)
     return h1 + (jax.nn.silu(hn @ wg) * (hn @ wu)) @ wd
-z = lambda *s: jnp.zeros(s, jnp.float32)
+z = lambda *s: jax.ShapeDtypeStruct(s, jnp.float32)
 lowered = jax.jit(f).lower(z(H), z(H), z(H), z(H, NQ * D), z(H, NKV * D), z(H, NKV * D),
                            z(NQ * D, H), z(H, I), z(H, I), z(I, H), z(NKV, POS, D), z(NKV, POS, D),
                            z(D // 2), z(D // 2))
@@ -81,8 +81,8 @@ def f(x, wcat, wsq, wo, wso, wg, wsg, wu, wsu, wd, wsd, kc, vc, c, s):
     hn = rms(h1)
     g, u = qdot(hn, wg, wsg), qdot(hn, wu, wsu)
     return h1 + qdot(jax.nn.silu(g) * u, wd, wsd)
-z = lambda *s: jnp.zeros(s, jnp.float32)
-z8 = lambda *s: jnp.zeros(s, F8)
+z = lambda *s: jax.ShapeDtypeStruct(s, jnp.float32)
+z8 = lambda *s: jax.ShapeDtypeStruct(s, F8)
 NC = (NQ + 2 * NKV) * D
 lowered = jax.jit(f).lower(z(H), z8(H, NC), z(NC), z8(NQ * D, H), z(H), z8(H, I), z(I), z8(H, I), z(I),
                            z8(I, H), z(H), z(NKV, POS, D), z(NKV, POS, D), z(D // 2), z(D // 2))
