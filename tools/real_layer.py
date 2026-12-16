@@ -106,6 +106,13 @@ def main(work: Path):
     p.step(nm8, [f"input{i}={'H8' if i == 0 else f'p8_{i}'}" for i in range(len(sh8))],
            ["output0=BY8", "output1=KVX"])
     p.out("BY8"); p.out("BKV8")
+    # the whole layer as ONE graph: MLP in the weights-moving orientation
+    # (19127 PE instructions instead of 69286)
+    n1 = p.neffs._get("rl8_one_rows", lambda d: b.emit(d, c, name="rl8r", fp8=True, gdev=True, rows=True))
+    p.buf("BY8R", 2 * c.H * 4)
+    p.buf("BKV8R", 2 * 2 * c.NKV * 128 * 4)
+    p.step(n1, [f"input{i}=p8_{i}" for i in range(len(sh8))], ["output0=BY8R", "output1=BKV8R"])
+    p.out("BY8R"); p.out("BKV8R")
     fmt = dict(H=c.H, NQ=c.NQ, NKV=c.NKV, POS=c.POS, I=c.I, eps=c.eps)
     (p.root / "cc8_gen.py").write_text(CC_GEN_FP8G.format(**fmt))
     (p.root / "cc32_gen.py").write_text(bod.CC_GEN.format(**fmt))

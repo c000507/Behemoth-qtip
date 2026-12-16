@@ -4,6 +4,7 @@ neuronx-cc compiling the same layer from jax, in one device session.
 
 usage: python3 tools/block_one_device.py WORKDIR [small|large|h2048] [--no-cc] [--stream]
   --stream: tools/block_stream.py (weights streamed through an SB ring)
+  --rows:   with --fp8: MLP projections in the weights-moving orientation
   --fp8:    block_stream fp8 path (E4M3 weights + per-column scales, on-device
             activation quantization); cc compiles the same fp8 scheme in jax
 """
@@ -108,7 +109,7 @@ CFGS = {"small": b.SMALL, "large": b.LARGE,
         "h2048": dict(H=2048, NQ=16, NKV=8, S=128, I=6144, POS=127)}
 
 
-def main(work: Path, which="small", with_cc=True, stream=False, fp8=False):
+def main(work: Path, which="small", with_cc=True, stream=False, fp8=False, rows=False):
     import block_stream
     c = b.Cfg(**CFGS[which])
     m = b.make_model(c)
@@ -126,9 +127,9 @@ def main(work: Path, which="small", with_cc=True, stream=False, fp8=False):
     p.buf("BY", 2 * c.H * 4)
     p.buf("BKV", 2 * 2 * c.NKV * 128 * 4)
     if stream:
-        tag = "fp8" if fp8 else "f32"
+        tag = ("fp8" if fp8 else "f32") + ("rows" if rows else "")
         neff = p.neffs._get(f"blockstream_{tag}_{c.key()}",
-                            lambda d: block_stream.emit(d, c, name="blockstream", fp8=fp8))
+                            lambda d: block_stream.emit(d, c, name="blockstream", fp8=fp8, rows=rows))
     else:
         neff = p.neffs.block(c)
     p.step(neff, [f"input{i}={nm}" for i, nm in enumerate(names)],
@@ -205,4 +206,4 @@ def main(work: Path, which="small", with_cc=True, stream=False, fp8=False):
 if __name__ == "__main__":
     a = [x for x in sys.argv[1:] if not x.startswith("--")]
     sys.exit(main(Path(a[0]), a[1] if len(a) > 1 else "small", "--no-cc" not in sys.argv,
-                  "--stream" in sys.argv, "--fp8" in sys.argv))
+                  "--stream" in sys.argv, "--fp8" in sys.argv, "--rows" in sys.argv))

@@ -183,7 +183,7 @@ def post(plan: Path, out: Path):
     L_ref = logits(y_ref)
     top_ref = np.argsort(-L_ref)[:10]
     print(f"reference: top-5 tokens {top_ref[:5].tolist()}  logit range [{L_ref.min():.2f}, {L_ref.max():.2f}]")
-    for name in ("BY8", "BY32", "cy8", "cy32"):
+    for name in ("BY8", "BY8R", "BY32", "cy8", "cy32"):
         p_ = out / name
         if not p_.exists():
             print(f"{name}: missing")
@@ -200,7 +200,7 @@ def post(plan: Path, out: Path):
               f"maxabs {np.abs(L - L_ref).max():.3e} | top1 {'==' if top[0] == top_ref[0] else '!='} "
               f"top5 overlap {len(set(top[:5]) & set(top_ref[:5]))}/5 top10 overlap "
               f"{len(set(top) & set(top_ref))}/10")
-    for name in ("BKV8", "BKV32"):
+    for name in ("BKV8", "BKV8R", "BKV32"):
         p_ = out / name
         if p_.exists():
             kv = np.fromfile(p_, np.float32).reshape(2, -1)[0]

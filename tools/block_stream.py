@@ -70,6 +70,26 @@ class Ring:
                 for k0 in range(0, KT, kc):
                     self._add(w, idx, N, t, 1, k0, min(kc, KT - k0))
 
+    def plan_rows(self, w, idx, K, N, gcols):
+        """weights-moving orientation: consumption order = column group g (gcols
+        wide), then k; chunk = k-range x the group's columns (fp8 bytes)."""
+        KT = K // 128
+        for g0 in range(0, N, gcols):
+            ncols = min(gcols, N - g0)
+            kc = max(1, min(self.slot_bytes // (ncols * self.es), KC_MAX))
+            for k0 in range(0, KT, kc):
+                ch = dict(w=w, idx=idx, N=N, t0=g0 // 128, c=ncols // 128, k0=k0, kc=min(kc, KT - k0),
+                          i=len(self.chunks), rows=True, col0=g0, ncols=ncols)
+                ch["slot"] = ch["i"] % self.R
+                ch["gen"] = ch["i"] // self.R
+                self.chunks.append(ch)
+                for k in range(k0, k0 + ch["kc"]):
+                    self.by_block[(w, k, g0)] = ch
+
+    def addr_rows(self, ch, k, col):
+        return (self.base + ch["slot"] * self.slot_bytes + (k - ch["k0"]) * ch["ncols"] * self.es
+                + (col - ch["col0"]) * self.es)
+
     def _add(self, w, idx, N, t0, c, k0, kc):
         ch = dict(w=w, idx=idx, N=N, t0=t0, c=c, k0=k0, kc=kc, i=len(self.chunks))
         ch["slot"] = ch["i"] % self.R
@@ -87,6 +107,15 @@ class Ring:
         return (ch["k0"] + ch["kc"] - 1, ch["t0"] + ch["c"] - 1)
 
     def dma(self, ch, wait=None):
+        if ch.get("rows"):
+            N, es, nc = ch["N"], self.es, ch["ncols"]
+            off = (ch["k0"] * 128 * N + ch["col0"]) * es
+            d = bytearray(n.dma(self.sems[ch["slot"]], n.hbm(ch["idx"], off), (128 * es * N, es * N, ch["kc"], 128),
+                                n.sbuf(self.base + ch["slot"] * self.slot_bytes), (nc * es, n.PART_STRIDE, ch["kc"], 128),
+                                nc * es, wait=wait))
+            if es == 1:
+                d[62], d[63] = FP8, FP8
+            return bytes(d)
         N, c, es, b = ch["N"], ch["c"], self.es, self.blk
         off = (ch["k0"] * 128 * N + ch["t0"] * 128) * es
         d = bytearray(n.dma(self.sems[ch["slot"]], n.hbm(ch["idx"], off), (128 * es * N, es * N, ch["kc"], 128),
@@ -154,7 +183,54 @@ class Prog(bs.Prog):
         return self.c["pe"]
 
 
-def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False):
+def _proj_rows(self, w, KT, N, gcols, stat, banks, out_tile, rowbuf, first_wait=None):
+    """Weights-moving (activation-stationary) fp8 projection: per k-tile the
+    activation tile [128 k, M] is loaded ONCE as LDWEIGHTS and each 512-column
+    run of the weight rows streams through as the MATMUL moving operand into
+    a [M, 512] PSUM bank; groups of len(banks) runs. The row-orientation
+    group result is copied to SB (ACT) and PE-transposed back into [128, M]
+    tiles out_tile(t) so the rest of the program is unchanged. Instructions per
+    projection ~ KT*(1 + N/512) + transposes, instead of 2*KT*N/128."""
+    R = self.ring
+    for g0 in range(0, N, gcols):
+        ncols = min(gcols, N - g0)
+        runs = [(c0, min(512, ncols - c0)) for c0 in range(0, ncols, 512)]
+        for k in range(KT):
+            ch = R.by_block[(w, k, g0)]
+            if ch["i"] not in self.waited:
+                self.pe_wait(R.sems[ch["slot"]], 16 * (ch["gen"] + 1))
+                self.waited.add(ch["i"])
+            ins = bytearray(n.ldweights(stat(k) + M - 1, M, 128, M, 0,
+                                        wait=first_wait if (g0 == 0 and k == 0) else None))
+            ins[32], ins[33] = FP8, 0
+            self.pe += ins
+            last_k_of_chunk = k == ch["k0"] + ch["kc"] - 1
+            for j, (c0, nc) in enumerate(runs):
+                acc = (1 if k == 0 else 0) | (2 if k == KT - 1 else 0)
+                last = j == len(runs) - 1
+                sig = last and (last_k_of_chunk or k == KT - 1)
+                ins = bytearray(n.matmul(R.addr_rows(ch, k, g0 + c0), nc, 128, M, 0, acc, banks[j], nc,
+                                         upd=n.SEM_PE if sig else None))
+                ins[32], ins[33] = FP8, 0
+                self.pe += ins
+                if sig:
+                    self.c["pe"] += 1
+            if last_k_of_chunk:
+                jn = ch["i"] + R.R
+                if jn < len(R.chunks):
+                    self.pool_items += R.dma(R.chunks[jn], wait=(n.SEM_PE, self.c["pe"]))
+        a = self.act_op(banks[0], rowbuf, ncols, n.F_COPY, nch=M, wait=(n.SEM_PE, self.c["pe"]))
+        nt = ncols // 128
+        for tt in range(nt):
+            self.pe_group([(rowbuf + 512 * tt + 0x1FC, n.IDENT)], (n.SEM_ACT, a) if tt == 0 else None,
+                          M, 128, M, out_tile(g0 // 128 + tt), M, 2, True, signal=tt == nt - 1)
+    return self.c["pe"]
+
+
+Prog.proj_rows = _proj_rows
+
+
+def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False, rows=False):
     KT, FT, RT, VT, TP, QC = c.KT, c.FT, c.RT, c.VT, c.TP, c.QC
     KVB = c.NKV * c.ST
     top = n.IDENT
@@ -183,7 +259,8 @@ def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False):
                        ("xq8", KT * M // 4 + 1), ("o8", QC // 4 + 1), ("hn8", KT * M // 4 + 1),
                        ("a8", FT * M // 4 + 1), ("erow", M), ("cmask", max(FT, KT, c.NQ) * M),
                        ("wsq", (RT + VT) * M), ("wso", KT * M), ("wsg", FT * M), ("wsu", FT * M),
-                       ("wsd", KT * M)) if fp8 else ()) + ((("gw1", KT * M), ("gw2", KT * M)) if gdev else ()):
+                       ("wsd", KT * M)) if fp8 else ()) + ((("gw1", KT * M), ("gw2", KT * M)) if gdev else ()) + (
+                       (("rowbuf", 512 * 6),) if rows else ()):
         lay[name] = s
         s += _align(4 * size)
     if s > top:
@@ -201,31 +278,35 @@ def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False):
     return lay
 
 
-RING_CHOICES = ((32 * 1024, 4), (24 * 1024, 4), (20 * 1024, 4), (16 * 1024, 4))
+RING_CHOICES = ((32 * 1024, 4), (24 * 1024, 4), (20 * 1024, 4), (16 * 1024, 4), (12 * 1024, 4),
+                (8 * 1024, 4))
 
 
 def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gdev=False,
-          attn=True, mlp=True):
+          attn=True, mlp=True, rows=False):
     """gdev: the rms weights g1/g2 are applied on device (inputs gw1/gw2 =
     [128, KT*M] tiles) instead of being folded into the weights - keeps real
     checkpoint fp8 codes untouched.
     attn/mlp: build only the attention half (output y = h1) or only the MLP
     half (input x = h1, output y = h1 + MLP) - for layers whose single program
-    would exceed the per-engine instruction budget."""
+    would exceed the per-engine instruction budget.
+    rows (fp8 only): the MLP projections use the weights-moving orientation
+    (Prog.proj_rows) - ~6x fewer PE instructions."""
+    rows = rows and fp8
     """slot_bytes/nslots default: the first of RING_CHOICES that fits SB
     (h2048 sweep, trn1: 32K x 4 = 913 us vs 40K x 3 = 953 us vs cc 898 us)."""
     if slot_bytes is None:
         for slot_bytes, nslots in RING_CHOICES:
             try:
-                layout(c, slot_bytes, nslots, fp8, gdev)
+                layout(c, slot_bytes, nslots, fp8, gdev, rows)
                 break
             except ValueError:
                 continue
-    L = layout(c, slot_bytes, nslots, fp8, gdev)
+    L = layout(c, slot_bytes, nslots, fp8, gdev, rows)
     cmax = cmax or (32 if fp8 else 8)
     KT, FT, RT, VT, NC, TP, QC, G, ST = c.KT, c.FT, c.RT, c.VT, c.NC, c.TP, c.QC, c.G, c.ST
     H, I, S, POS, NQ, NKV = c.H, c.I, c.S, c.POS, c.NQ, c.NKV
-    KSEG = 64 if FT > 64 else None          # down-proj accumulation segments
+    KSEG = 64 if (FT > 64 and not rows) else None    # down-proj accumulation segments
     NSEG = -(-FT // 64) if KSEG else 1
     small = ("x", "kc", "const", "vc")
     SD = {nm: n.SEM_DMA0 + i for i, nm in enumerate(small + ("y", "kv"))}
@@ -234,13 +315,17 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     for nm in consts:
         SD[nm] = SD["const"]
     CW = 16 * len(consts)                 # cumulative wait value: all constant inputs landed
+    GCOLS = 512 * 6                         # rows path: 6 PSUM banks of [M, 512] per group
     ring_sems = [n.SEM_DMA0 + 6 + i for i in range(nslots)]      # after x, kc, const, vc, y, kv
     assert ring_sems[-1] < 24
     ring = Ring(L["ring"], slot_bytes, nslots, ring_sems, cmax, es=1 if fp8 else 4)
     for w, idx, K, N in (("wcat", 1, H, NC), ("wo", 5, NQ * D, H), ("wg", 6, H, I), ("wu", 7, H, I),
                          ("wd", 8, I, H)):
         if (w in ("wcat", "wo") and attn) or (w in ("wg", "wu", "wd") and mlp):
-            ring.plan(w, idx, K, N)
+            if rows and w in ("wg", "wu", "wd"):
+                ring.plan_rows(w, idx, K, N, GCOLS)
+            else:
+                ring.plan(w, idx, K, N)
     P = Prog(L["sc"], ring)
     ve = P.ve
     ID = n.IDENT
@@ -416,9 +501,16 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         # ---------------- MLP (streamed)
         if fp8:
             a_q, s_h = quantize(L["hn"], KT * M, L["hn8"], (n.SEM_DVE, d_hn))
-            P.proj("wg", KT, FT, lambda k: L["hn8"] + M * k, lambda f: tile(L["p_g"], f),
-                   first_wait=(n.SEM_ACT, a_q), fp8=True)
-            c_gu = P.proj("wu", KT, FT, lambda k: L["hn8"] + M * k, lambda f: tile(L["p_u"], f), fp8=True)
+            if rows:
+                RB = L["banks"][:6]
+                P.proj_rows("wg", KT, I, GCOLS, lambda k: L["hn8"] + M * k, RB, lambda f: tile(L["p_g"], f),
+                            L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
+                c_gu = P.proj_rows("wu", KT, I, GCOLS, lambda k: L["hn8"] + M * k, RB,
+                                   lambda f: tile(L["p_u"], f), L["rowbuf"])
+            else:
+                P.proj("wg", KT, FT, lambda k: L["hn8"] + M * k, lambda f: tile(L["p_g"], f),
+                       first_wait=(n.SEM_ACT, a_q), fp8=True)
+                c_gu = P.proj("wu", KT, FT, lambda k: L["hn8"] + M * k, lambda f: tile(L["p_u"], f), fp8=True)
             P.act_op(L["p_g"], L["gs"], FT * M, n.F_COPY, wait=(n.SEM_PE, c_gu), scale_ptr=s_h)
             a_us = P.act_op(L["p_u"], L["us"], FT * M, n.F_COPY, scale_ptr=s_h)
             ve.op(n.tensor_tensor, L["gs"], L["wsg"], L["g"], FT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_us))
@@ -436,8 +528,12 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         d_a = ve.n
         if fp8:
             a_q, s_a = quantize(L["a"], FT * M, L["a8"], (n.SEM_DVE, d_a))
-            c_dn = P.proj("wd", FT, KT, lambda f: L["a8"] + M * f, lambda t: tile(L["p_dseg"], t),
-                          first_wait=(n.SEM_ACT, a_q), fp8=True, kseg=KSEG, segstride=4 * M * KT)
+            if rows:
+                c_dn = P.proj_rows("wd", FT, H, GCOLS, lambda f: L["a8"] + M * f, L["banks"][:6],
+                                   lambda t: tile(L["p_dseg"], t), L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
+            else:
+                c_dn = P.proj("wd", FT, KT, lambda f: L["a8"] + M * f, lambda t: tile(L["p_dseg"], t),
+                              first_wait=(n.SEM_ACT, a_q), fp8=True, kseg=KSEG, segstride=4 * M * KT)
             a_dns = P.act_op(L["p_dseg"], L["dseg"], NSEG * KT * M, n.F_COPY, wait=(n.SEM_PE, c_dn),
                              scale_ptr=s_a)
             for sg_ in range(1, NSEG):
@@ -543,6 +639,7 @@ def in_shapes(c: Cfg, fp8=False, gdev=False):
 
 
 def emit(outdir, c: Cfg, name="blockstream", fp8=False, dbg=(), gdev=False, **kw):
+    # kw may carry attn / mlp / rows / ring settings
     streams, sp_dma, _ = build(c, fp8=fp8, dbg=dbg, gdev=gdev, **kw)
     assert max(len(v) for v in streams.values()) // 64 <= 65536, "engine stream > 65536 instructions"
     outs = [(M, c.H), (M, 2 * c.NKV * 128)] + ([(128, sum(nf for _, nf in dbg))] if dbg else [])

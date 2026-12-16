@@ -571,3 +571,22 @@ Device rules found on the way (all also in AGENTS.md memory 63):
   128x128 weight block LW per 2 moving columns) makes the real fp8 MLP
   PE-instruction-bound - the reason it is 2.3x slower than cc. Next step:
   activation-stationary projections (moving = weights, 512 columns per MM).
+
+### 12.1 Weights-moving MLP orientation -> the real layer in ONE graph (done)
+
+`Prog.proj_rows` (block_stream `rows=True`, fp8): per k-tile the activation
+tile [128 k, M] is the LDWEIGHTS (loaded once) and 512-column runs of the
+weight rows stream through as the MATMUL moving operand into [M, 512] PSUM
+banks (6 per group), the group is copied to SB and PE-transposed back into
+[128, M] tiles so the rest of the program is unchanged. Devstral layer 0 PE
+instructions 69286 -> 19127: the whole layer fits one graph.
+
+| | ours | neuronx-cc fp8 | error vs f64 (both) |
+|---|---|---|---|
+| Devstral L0, one graph, rows | 2373 us | 2987 us | y rel-L2 1.83e-2, logits top-10 10/10 |
+| Devstral L0, old 2 graphs | 357 + 6447 us | | same |
+| H1024 synthetic fp8 (rows / not) | 152.8 / 142.6 us | 147 us | 3.58e-2 |
+| H2048 synthetic fp8 (rows / not) | 338.2 / 309.7 us | 340 us | 3.64e-2 |
+
+At small sizes the per-group copy + transposes cost more than they save;
+`rows` pays off once the weight-block count dominates (the real layer).
