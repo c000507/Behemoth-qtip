@@ -47,10 +47,36 @@ DEVICE PROOF (trn1 i-0adbefb8af607c610, neuronctl, f32, scale=1.0 passthrough)
       cancelling pairs).  ALU 0x8006 (MUL) reproduces the ew y==a*b baseline.
   Same instruction, other ALU codes, also bit-exact at n=4096:
       0x8005 SUBTRACT (a-b), 0x8008 MAX, 0x8009 MIN.
-  0x8007 DIVIDE executes but returns 0 - the divide operand staging differs
-  from the add/mul path; separate decode, NOT needed for add/merge/silu-add.
   n<=128 uses the ew template B (op67 TENSOR_SCALAR_ARITH), not op65, so this
   emitter requires n>128 (the residual/merge/silu shapes all are).
+
+ALU OP BEHAVIOR MAP (device-probed trn1 i-0adbefb8af607c610, n=1024, f32,
+a=4.0 b=2.0 unless noted; 2026-12-16 divprobe2). The op65 ALU implements only
+a subset; the rest are stubs with two distinct fallbacks (copy src0, or 0):
+  REAL (compute):   0x8000 BYPASS=copy src0 | 0x8001 NOT=~a(int) | 0x8004 ADD
+                    | 0x8005 SUB | 0x8006 MULT | 0x8008 MAX | 0x8009 MIN
+                    | 0x8019 ABS | 0x801A POW (approx, NOT a^b: (4,2)->2.0,
+                    (9,2)->4.0, (2,3)->0.5 - some reciprocal/root mix, unusable)
+  STUB -> copy:     0x801B MOD (4%2 should be 0, got 4.0) | 0x801C CRC32
+                    | 0x801D RSQRT | 0x801E | 0x801F  == y = src0 EXACTLY
+                    (rsqrt(4)->4.0 not 0.5; rsqrt(0.25)->0.25 not 2.0;
+                     rsqrt(-4)->-4.0 not NaN; rsqrt(0)->0.0 not inf)
+  STUB -> zero:     0x8007 DIVIDE == y = 0.0 for EVERY input/order/encoding.
+                    Edge cases kill the "reads operands elsewhere" theory:
+                    5/0 -> 0.0 (not inf), 0/0 -> 0.0 (not NaN),
+                    1e30/1e-30 -> 0.0 (not huge), 1/1 -> 0.0, swap -> 0.0,
+                    0x0007 (no 0x8000 flag) -> 0.0. A real divider reading a
+                    zero operand would yield inf/NaN; a constant clean 0.0 =
+                    the divide unit is NOT WIRED, result register defaults 0.
+  BYTE-DIFF: DIV / RSQRT containers are byte-identical to ADD across the whole
+  DVE0 stream EXCEPT @206 (ALU low byte). src0/src1/dst addrs, wait/upd/sem,
+  P all identical -> DIV=0 is NOT an operand-offset/wiring difference.
+  CONSEQUENCE: op65 has NO working divide and NO working rsqrt. a/b and
+  a*rsqrt(b*b) are BOTH unavailable on the DVE ALU. silu must avoid the DVE
+  ALU divide: use the division-free tanh form silu(x)=0.5*x*(1+tanh(0.5*x))
+  (ACT tanh_4p func_id 6 in exp_and_others table + DVE MULT/ADD, both proven),
+  or route the divide through the ACT engine PWL-LUT (rms "sqrt/div" path),
+  NOT op65 ALU 0x8007.
 
 Unblocks: residual_add (state += x), split-K device-side merge (sum of S
 partials via an op65 add chain), silu (the add-1 / div stages). Ping-pong dst
