@@ -410,3 +410,4 @@ BOX: presigned PUT trick for big transfers (venv boto3 generate_presigned_url pu
 - Numbers drift between box sessions (h2048 cc 898 -> 1131 us later): always compare within one session.
 - rows=True (weights-moving MLP): Devstral L0 in ONE graph, 2373 us vs cc fp8 2987 us (same error); slower than the transposed form at H<=2048 synthetic shapes.
 - real_stack.py: up to 28 real Devstral layers chained on ONE NeuronCore (32 fails: HBM alloc at layer 30); 2358-2360 us/layer vs cc 3003-3119; projected 40 layers 10.6 vs 8.0 tok/s single core.
+- real_stack.py L=40 CORES=2 (layers 0-19 core 0, 20-39 core 1, hcopy hand-off 19 us; cross-core nrt_tensor_copy = status 2): full Devstral 94.6 ms/token = 10.6 tok/s vs neuronx-cc stack 125.2 ms = 8.0; logits top-1 == vs f64, top-10 9/10 (cc 9/10).

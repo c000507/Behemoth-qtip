@@ -614,3 +614,28 @@ At small sizes the per-group copy + transposes cost more than they save;
 Projected 40 layers (layers only, one NeuronCore, batch 1, 128 context):
 ours 94.3 ms/token = 10.6 tokens/s, neuronx-cc 124.1 ms = 8.1 tokens/s.
 (The serving engine runs the same model TP=2 at ~17 tokens/s; this is one core.)
+
+### 12.3 Full Devstral model (all 40 layers) on both NeuronCores (done)
+
+`real_stack.py WORKDIR 40 2`: layers 0-19 on NeuronCore 0, 20-39 on core 1,
+serial pipeline (batch 1 has no overlap to gain), one hand-off of the 20 KB
+hidden row through host memory (nrt_tensor_copy across cores fails;
+hcopy 19 us). Both our stack and the neuronx-cc stack share the same
+per-layer fp8 weight buffers (11.2 GB per core). Real full-model logits
+(final norm + lm_head on the host) vs an f64 forward of the whole model:
+
+| | per layer | per token (40 layers) | tokens/s | y rel-L2 | logits rel-L2 | top-1 / top-5 / top-10 |
+|---|---|---|---|---|---|---|
+| ours (one-graph fp8, rows) | 2358 us | 94.6 ms | 10.6 | 5.0e-2 | 8.2e-2 | == / 4/5 / 9/10 |
+| neuronx-cc fp8 stack | 3124 us | 125.2 ms | 8.0 | 4.6e-2 | 8.1e-2 | == / 5/5 / 9/10 |
+
+Batch 1, 128-token context, layers only (head/sampling on host, not timed),
+measured in-chain (3 iterations), same session. The serving engine gets
+~17 tokens/s on the same 2 cores because it is tensor-parallel (each layer
+split over both cores: half the weight bytes per core per layer, ~1.2-1.3
+ms/layer, a ~2.5 us all-reduce), uses NKI fused attention/MLP kernels with
+an fp8 KV cache, and submits layers asynchronously (depth-8 queue) so launch
+gaps are hidden. Our pipeline leaves one core idle at every moment; the
+next lever is the same TP split (each core streams half the columns of
+q/k/v/gate/up and half the rows of o/down, then a 20 KB partial-sum
+exchange per projection pair).
