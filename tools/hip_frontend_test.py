@@ -362,10 +362,10 @@ def test_ops_wiring() -> None:
                  "dequant": "emit_dequant", "softmax": "emit_softmax",
                  "add": "emit_residual_add",
                  "scaled_add": "emit_residual_add_scaled",
-                 "gather": "emit_gather"}:
+                 "gather": "emit_gather", "silu": "emit_silu"}:
         fail(f"unexpected wired set: {wired}")
     # unimplemented ops raise UnimplementedOpError with a needs message
-    for op in ("silu", "silu_quant", "rope",
+    for op in ("silu_quant", "rope",
                "rope_quant", "rmsnorm_quant"):
         try:
             hf.build_op_plan(op, M=128, K=128)
@@ -440,6 +440,23 @@ def test_ops_wiring() -> None:
         pass
     else:
         fail("gather M=256 should raise (distinct code path)")
+    # silu: y = silu(gate) * up
+    import silu_synth
+    ns = sorted(silu_synth.VALIDATED)[0]
+    gate = rng.standard_normal(ns).astype(np.float32)
+    up = rng.standard_normal(ns).astype(np.float32)
+    plan, ref = hf.build_op_plan("silu", n=ns, gate=gate, up=up)
+    g64 = gate.astype(np.float64)
+    y = (g64 / (1.0 + np.exp(-g64)) * up.astype(np.float64)).astype(np.float32)
+    if np.abs(y - ref["y_ref"]).max() > 0:
+        fail("silu y_ref mismatch")
+    try:
+        hf.build_op_plan("silu", n=2048, gate=np.zeros(2048, np.float32),
+                         up=np.zeros(2048, np.float32))
+    except ValueError:
+        pass
+    else:
+        fail("silu n=2048 should raise (outside VALIDATED)")
     # domain guards
     try:
         hf.build_op_plan("add", n=128, a=np.zeros(128, np.float32),
@@ -519,6 +536,15 @@ def build_test_ops(outdir: Path) -> dict:
     r = hf.execute_op_plan(plan, outdir / "gather", name="gather")
     np.save(outdir / "gather" / "y_ref.npy", ref["y_ref"])
     ops_out["gather"] = r
+    # silu: y = silu(gate) * up
+    import silu_synth
+    ns = sorted(silu_synth.VALIDATED)[0]
+    gate = rng.standard_normal(ns).astype(np.float32)
+    up = rng.standard_normal(ns).astype(np.float32)
+    plan, ref = hf.build_op_plan("silu", n=ns, gate=gate, up=up)
+    r = hf.execute_op_plan(plan, outdir / "silu", name="silu")
+    np.save(outdir / "silu" / "y_ref.npy", ref["y_ref"])
+    ops_out["silu"] = r
     manifest = {"maxdiff_target": MAXDIFF_TARGET,
                 "ops": {k: {"neff": str(v["neff"]),
                             "inputs": {n2: str(p) for n2, p in v["inputs"].items()},

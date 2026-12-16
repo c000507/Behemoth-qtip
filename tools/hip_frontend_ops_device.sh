@@ -6,6 +6,7 @@
 #   rmsnorm  (128,128) eps 1e-6  -> emit_rmsnorm
 #   dequant  (128,128)            -> emit_dequant      (expect bit-exact)
 #   softmax  (128,128)            -> emit_softmax
+#   silu     n=1024               -> emit_silu         (ACT sigmoid LUT)
 #
 # Prereqs:
 #   - trn1 box running (i-0adbefb8af607c610), neurond up:
@@ -25,20 +26,22 @@ run_op() {  # run_op <name> <neff> <inputs...>
     local name="$1"; shift
     local neff="$1"; shift
     rm -rf "$OPS/dev_$name"
-    /tmp/opencode/neuronctl run "$neff" "$@" --iters 1 \
-        --out "$OPS/dev_$name" --timeout 200 >/dev/null
+    timeout 200 /tmp/opencode/neuronctl run "$neff" "$@" --iters 1 \
+        --out "$OPS/dev_$name" >/dev/null
 }
 
 run_op rms  "$OPS/rmsnorm/rms.neff"  "$OPS/rmsnorm/input0"
 run_op deq  "$OPS/dequant/deq.neff"  "$OPS/dequant/input0" "$OPS/dequant/input1"
 run_op smax "$OPS/softmax/smax.neff" "$OPS/softmax/input0"
+run_op silu "$OPS/silu/silu.neff"    "$OPS/silu/input0" "$OPS/silu/input1"
 
 python3 - "$OPS" <<'EOF'
 import json, sys
 import numpy as np
 ops = sys.argv[1]
 target = json.load(open(f"{ops}/manifest.json"))["maxdiff_target"]
-pairs = [("rmsnorm", "dev_rms"), ("dequant", "dev_deq"), ("softmax", "dev_smax")]
+pairs = [("rmsnorm", "dev_rms"), ("dequant", "dev_deq"), ("softmax", "dev_smax"),
+         ("silu", "dev_silu")]
 ok = True
 for op, dev in pairs:
     status = json.load(open(f"{ops}/{dev}/status.json"))

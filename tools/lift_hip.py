@@ -1193,3 +1193,19 @@ def emit_residual_add_scaled(outdir: Path, n: int, scale, width: int | None = No
     import resadd_synth
     return resadd_synth.emit_residual_add_scaled(outdir, n, scale, width,
                                                  name=name)
+
+
+def emit_silu(outdir: Path, n: int, name: str = "silu") -> Path:
+    """silu: y = silu(gate) * up via ACT sigmoid LUT + DVE MULT chain.
+
+    Thin wrapper over silu_synth.emit. Chain: gate-DMA -> memset(bias=0) ->
+    ACT sigmoid (func 5) -> MULT(gate,sig) -> MULT(silu,up) -> out-DMA.
+    input0 = gate (f32 n), input1 = up (f32 n), output0 = y (separate buffer;
+    RMW ping-pong contract, memory 35). Device-validated n in
+    silu_synth.VALIDATED = {1024, 4096, 8192}.
+    """
+    import silu_synth
+    if n not in silu_synth.VALIDATED:
+        raise ValueError(f"silu synth validated only for "
+                         f"{sorted(silu_synth.VALIDATED)}; got n={n}")
+    return silu_synth.emit(outdir, n, name=name)

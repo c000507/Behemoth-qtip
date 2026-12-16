@@ -323,6 +323,7 @@ OPS_WIRE: dict[str, OpWire] = {
     "dequant": OpWire("dequant", "emit_dequant"),
     "softmax": OpWire("softmax", "emit_softmax"),
     "gather": OpWire("gather", "emit_gather"),
+    "silu": OpWire("silu", "emit_silu"),
     # --- unimplemented: no class-A emitter yet (design doc section 8) ---
     "rmsnorm_quant": OpWire("rmsnorm_quant", None,
         "emit_rmsnorm + quantize direction: DVE row-max reduce (op66 max "
@@ -330,10 +331,6 @@ OPS_WIRE: dict[str, OpWire] = {
         "Engine: DVE + ACT."),
     "add": OpWire("add", "emit_residual_add"),
     "scaled_add": OpWire("scaled_add", "emit_residual_add_scaled"),
-    "silu": OpWire("silu", None,
-        "silu(x) = x/(1+exp(-x)): ACT exp pass on gate (exp LUT exists - "
-        "softmax uses it) -> DVE add-1 -> DVE div -> DVE mul by up. "
-        "Engine: ACT + DVE. Alt: custom ACT function table."),
     "silu_quant": OpWire("silu_quant", None,
         "silu chain + DVE row-max reduce (op66 max) + E4M3 encode "
         "(BITVEC op81/83 or ACT LUT) + scale writeback. Engine: DVE + ACT."),
@@ -906,6 +903,7 @@ _OP_BUILDERS = {
                                                    p["scale"], p.get("width")),
     "gather": lambda p: build_gather_plan(p["N"], p["K"], p["M"],
                                            p["table"], p["indices"]),
+    "silu": lambda p: build_silu_plan(p["n"], p["gate"], p["up"]),
 }
 
 
@@ -979,6 +977,32 @@ def build_gather_plan(N: int, K: int, M: int, table: np.ndarray,
     return plan, {"table": table, "indices": indices, "y_ref": y_ref}
 
 
+def build_silu_plan(n: int, gate, up) -> tuple[EmitPlan, dict]:
+    """silu_kernel / silu_multiply -> emit_silu: y = silu(gate) * up.
+
+    silu_synth.VALIDATED = {1024, 4096, 8192} device-proven sizes. Chain:
+    gate-DMA -> memset(bias=0) -> ACT sigmoid (func 5) -> MULT(gate,sig) ->
+    MULT(silu,up) -> out-DMA. input0 = gate, input1 = up, output0 = y
+    (separate buffer; RMW ping-pong contract, memory 35).
+    """
+    import silu_synth
+    if n not in silu_synth.VALIDATED:
+        raise ValueError(f"hip_frontend: silu n={n} outside emit_silu domain "
+                         f"{sorted(silu_synth.VALIDATED)}")
+    gate = np.ascontiguousarray(np.asarray(gate, dtype=np.float32))
+    up = np.ascontiguousarray(np.asarray(up, dtype=np.float32))
+    if gate.shape != (n,) or up.shape != (n,):
+        raise ValueError(f"hip_frontend: silu gate/up shape {gate.shape}/"
+                         f"{up.shape} != ({n},)")
+    g64 = gate.astype(np.float64)
+    y_ref = (g64 / (1.0 + np.exp(-g64)) * up.astype(np.float64)
+             ).astype(np.float32)
+    step = EmitStep(emitter="emit_silu", args={"n": n},
+                    tensors={"input0": gate, "input1": up})
+    plan = EmitPlan(steps=[step], shapes={"n": n}, op="silu")
+    return plan, {"gate": gate, "up": up, "y_ref": y_ref}
+
+
 def build_op_plan(op: str, **params) -> tuple[EmitPlan, dict]:
     """Dispatch an op kind to its plan builder; unimplemented ops raise.
 
@@ -1010,6 +1034,7 @@ _OP_INPUT_DTYPES = {
     "emit_residual_add": {"input0": "f32", "input1": "f32"},
     "emit_matmul_synth": {"input0": "f32", "input1": "f32"},
     "emit_gather": {"input0": "f32", "input1": "i32"},
+    "emit_silu": {"input0": "f32", "input1": "f32"},
 }
 _DTYPE_NP = {"f32": np.float32, "u8": np.uint8, "i32": np.int32}
 
