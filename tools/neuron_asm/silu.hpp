@@ -259,7 +259,7 @@ inline std::map<std::string, std::vector<uint8_t>> synth_streams(int n) {
     append(pool, dma(kSemDmaGate, hbm(0), dims, sbuf(lay.gate), dims, rowb));
     append(pool, dma(kSemDmaUp, hbm(1), dims, sbuf(lay.up), dims, rowb));
     append(pool, dma(kSemDmaOut, sbuf(lay.out), dims, hbm(2), dims, rowb,
-                    kSemDve, 1));
+                    kSemDve, 3));
     std::vector<uint8_t> tail = slot(164, kSemDmaOut, 16);
     tail.resize(32);
     tail.insert(tail.end(), 32, 0);
@@ -272,10 +272,14 @@ inline std::map<std::string, std::vector<uint8_t>> synth_streams(int n) {
 
     // DVE: memset(bias) headed off the gate DMA, then the two MULTs.
     append(dve, memset_headed(lay.bias, kSemDmaGate, 16, kSemMemset));
+    // RAW rule: MULT1 bumps kSemDve; a 1-element carrier holds the up-DMA
+    // wait; MULT2 waits kSemDve >= 2 (DVE has no read-after-write interlock).
     append(dve, tensor_tensor(lay.gate, lay.sig, lay.silu, n, kAluMul,
-                              kSemAct, 1));
-    append(dve, tensor_tensor(lay.silu, lay.up, lay.out, n, kAluMul,
+                              kSemAct, 1, kSemDve));
+    append(dve, tensor_tensor(lay.up, lay.up, lay.out, 1, kAluMul,
                               kSemDmaUp, 16, kSemDve));
+    append(dve, tensor_tensor(lay.silu, lay.up, lay.out, n, kAluMul,
+                              kSemDve, 2, kSemDve));
 
     return {{"PE0.bin", pe}, {"SP0.bin", sp}, {"DVE0.bin", dve},
             {"Activation0.bin", act}, {"Pool0.bin", pool}};

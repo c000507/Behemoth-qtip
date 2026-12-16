@@ -162,7 +162,7 @@ def synth_streams(n):
     pool += dma(SEM_DMA_GATE, hbm(0), (rowb, 1, 1, 1), sbuf(lay['gate']), (rowb, 1, 1, 1), rowb)
     pool += dma(SEM_DMA_UP, hbm(1), (rowb, 1, 1, 1), sbuf(lay['up']), (rowb, 1, 1, 1), rowb)
     pool += dma(SEM_DMA_OUT, sbuf(lay['out']), (rowb, 1, 1, 1), hbm(2), (rowb, 1, 1, 1), rowb,
-                wait=(SEM_DVE, 1))
+                wait=(SEM_DVE, 3))
     pool += slot(164, wait=(SEM_DMA_OUT, 16))[:32] + bytes(32)
 
     # ACT: sigmoid(gate) -> sig, waits memset (sem 5), updates ACT (sem 4)
@@ -176,10 +176,15 @@ def synth_streams(n):
     # (memset is the first DVE op; it waits gate DMA sem 8, updates sem 5.)
     # Rebuild memset with the wait/update head:
     dve[-64:] = bytearray(_memset_headed(lay['bias'], wait=(SEM_DMA_GATE, 16), upd=SEM_MEMSET))
+    # RAW rule (DVE does not interlock its own read-after-write, see nisa.py):
+    # MULT1 bumps SEM_DVE; a 1-element carrier op (up*up -> out[0], later
+    # overwritten by MULT2) holds the up-DMA wait; MULT2 waits SEM_DVE >= 2.
     dve += tensor_tensor(lay['gate'], lay['sig'], lay['silu'], n, ALU_MUL,
-                         wait=(SEM_ACT, 1))
-    dve += tensor_tensor(lay['silu'], lay['up'], lay['out'], n, ALU_MUL,
+                         wait=(SEM_ACT, 1), upd=SEM_DVE)
+    dve += tensor_tensor(lay['up'], lay['up'], lay['out'], 1, ALU_MUL,
                          wait=(SEM_DMA_UP, 16), upd=SEM_DVE)
+    dve += tensor_tensor(lay['silu'], lay['up'], lay['out'], n, ALU_MUL,
+                         wait=(SEM_DVE, 2), upd=SEM_DVE)
 
     return {'PE0.bin': bytes(pe), 'SP0.bin': bytes(sp), 'DVE0.bin': bytes(dve),
             'Activation0.bin': bytes(act), 'Pool0.bin': bytes(pool)}
