@@ -361,11 +361,12 @@ def test_ops_wiring() -> None:
     if wired != {"rmsnorm": "emit_rmsnorm", "scale": "emit_elementwise",
                  "dequant": "emit_dequant", "softmax": "emit_softmax",
                  "add": "emit_residual_add",
-                 "scaled_add": "emit_residual_add_scaled"}:
+                 "scaled_add": "emit_residual_add_scaled",
+                 "gather": "emit_gather"}:
         fail(f"unexpected wired set: {wired}")
     # unimplemented ops raise UnimplementedOpError with a needs message
     for op in ("silu", "silu_quant", "rope",
-               "rope_quant", "gather", "rmsnorm_quant"):
+               "rope_quant", "rmsnorm_quant"):
         try:
             hf.build_op_plan(op, M=128, K=128)
         except hf.UnimplementedOpError as e:
@@ -422,6 +423,23 @@ def test_ops_wiring() -> None:
     y = (ra + rb * 2.5).astype(np.float32)
     if np.abs(y - ref["y_ref"]).max() > 0:
         fail("scaled_add scalar y_ref mismatch")
+    # gather (embed / select_rows): y[M, K] = table[indices[M], :]
+    Nn, Kn, Mn = 256, 128, 64
+    table = rng.standard_normal((Nn, Kn)).astype(np.float32)
+    idx = rng.integers(0, Nn, Mn).astype(np.int32)
+    plan, ref = hf.build_op_plan("gather", N=Nn, K=Kn, M=Mn, table=table,
+                                  indices=idx)
+    y = table[idx]
+    if np.abs(y - ref["y_ref"]).max() > 0:
+        fail("gather y_ref mismatch")
+    try:
+        hf.build_op_plan("gather", N=256, K=128, M=256,
+                         table=np.zeros((256, 128), np.float32),
+                         indices=np.zeros(256, np.int32))
+    except ValueError:
+        pass
+    else:
+        fail("gather M=256 should raise (distinct code path)")
     # domain guards
     try:
         hf.build_op_plan("add", n=128, a=np.zeros(128, np.float32),
@@ -492,6 +510,15 @@ def build_test_ops(outdir: Path) -> dict:
     r = hf.execute_op_plan(plan, outdir / "resadd", name="resadd")
     np.save(outdir / "resadd" / "y_ref.npy", ref["y_ref"])
     ops_out["resadd"] = r
+    # gather (embed / select_rows): y[M, K] = table[indices[M], :]
+    Nn, Kn, Mn = 256, 128, 64
+    table = rng.standard_normal((Nn, Kn)).astype(np.float32)
+    idx = rng.integers(0, Nn, Mn).astype(np.int32)
+    plan, ref = hf.build_op_plan("gather", N=Nn, K=Kn, M=Mn, table=table,
+                                  indices=idx)
+    r = hf.execute_op_plan(plan, outdir / "gather", name="gather")
+    np.save(outdir / "gather" / "y_ref.npy", ref["y_ref"])
+    ops_out["gather"] = r
     manifest = {"maxdiff_target": MAXDIFF_TARGET,
                 "ops": {k: {"neff": str(v["neff"]),
                             "inputs": {n2: str(p) for n2, p in v["inputs"].items()},

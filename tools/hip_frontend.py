@@ -49,8 +49,9 @@ class-A emitters (OPS_WIRE + build_op_plan + execute_op_plan):
 
   rms_norm  -> emit_rmsnorm      cast      -> emit_elementwise
   dequant   -> emit_dequant      softmax   -> emit_softmax
+  embed     -> emit_gather
 
-Ops without an emitter (residual/silu/rope/embed/*_quantize) are registered
+Ops without an emitter (silu/rope/*_quantize) are registered
 as unimplemented; build_op_plan raises UnimplementedOpError naming the
 emitter work each requires (design doc section 8).
 """
@@ -295,10 +296,8 @@ KERNELS: dict[str, KernelSpec] = {
                                        "reduce + E4M3 encode of q (k stays "
                                        "bf16). Engine: SP + ACT + DVE."),
     "embed_kernel": KernelSpec("embed_kernel", "gather", "ops.hip",
-                                "row gather by token index",
-                                needs="pool-indirect gather (op218/op167 + "
-                                "op83 + op3) device-proven (memory 34) but "
-                                "not emitted. Engine: Pool + DVE."),
+                                 "row gather by token index",
+                                 emitter="emit_gather"),
     # attention.hip - quantize helpers used by projection's run()
     "quantize_kernel": KernelSpec("quantize_kernel", "quantize", "attention.hip"),
     "conversion_kernel": KernelSpec("conversion_kernel", "quantize", "attention.hip"),
@@ -323,6 +322,7 @@ OPS_WIRE: dict[str, OpWire] = {
     "scale": OpWire("scale", "emit_elementwise"),
     "dequant": OpWire("dequant", "emit_dequant"),
     "softmax": OpWire("softmax", "emit_softmax"),
+    "gather": OpWire("gather", "emit_gather"),
     # --- unimplemented: no class-A emitter yet (design doc section 8) ---
     "rmsnorm_quant": OpWire("rmsnorm_quant", None,
         "emit_rmsnorm + quantize direction: DVE row-max reduce (op66 max "
@@ -344,9 +344,6 @@ OPS_WIRE: dict[str, OpWire] = {
     "rope_quant": OpWire("rope_quant", None,
         "rope chain + per-head max reduce + E4M3 encode of q (k stays "
         "bf16). Engine: SP + ACT + DVE."),
-    "gather": OpWire("gather", None,
-        "pool-indirect gather (op218/op167 + op83 + op3) device-proven "
-        "(memory 34) but not emitted. Engine: Pool + DVE."),
 }
 
 
@@ -779,8 +776,9 @@ def execute_plan(plan: EmitPlan, outdir: str | Path, name: str = "proj") -> dict
 # cast       -> emit_elementwise  (y = scale*x*w; n <= ~524160)
 # dequant    -> emit_dequant      (deq_synth.VALIDATED: M{64,128} x K family)
 # softmax    -> emit_softmax      (sf_synth.VALIDATED: 8 shapes)
+# gather     -> emit_gather       (gather_synth.VALIDATED: 8 (N,K,M) shapes)
 #
-# Ops WITHOUT an emitter (residual/silu/rope/embed/*_quantize) are registered
+# Ops WITHOUT an emitter (silu/rope/*_quantize) are registered
 # as unimplemented: build_op_plan raises UnimplementedOpError naming the
 # emitter work each needs (OPS_WIRE[*].needs, design doc section 8).
 # --------------------------------------------------------------------------
@@ -905,7 +903,9 @@ _OP_BUILDERS = {
     "softmax": lambda p: build_softmax_plan(p["M"], p["K"], p.get("x")),
     "add": lambda p: build_add_plan(p["n"], p["a"], p["b"]),
     "scaled_add": lambda p: build_scaled_add_plan(p["n"], p["a"], p["b"],
-                                                  p["scale"], p.get("width")),
+                                                   p["scale"], p.get("width")),
+    "gather": lambda p: build_gather_plan(p["N"], p["K"], p["M"],
+                                           p["table"], p["indices"]),
 }
 
 
@@ -956,6 +956,29 @@ def build_scaled_add_plan(n: int, a, b, scale, width: int | None = None
     return plan, {"a": a, "b": b, "s_tiled": s_tiled, "y_ref": y_ref}
 
 
+def build_gather_plan(N: int, K: int, M: int, table: np.ndarray,
+                      indices: np.ndarray) -> tuple[EmitPlan, dict]:
+    """embed_kernel / embed / select_rows -> emit_gather.
+
+    y[M, K] = table[indices[M], :]: table [N, K] f32, indices [M] int32.
+    gather_synth.VALIDATED = 8 byte-exact (N,K,M) shapes; M=256 is a
+    distinct code path (guarded out).
+    """
+    import gather_synth
+    if not gather_synth.validated(N, K, M):
+        raise ValueError(f"hip_frontend: gather (N={N}, K={K}, M={M}) outside "
+                         f"emit_gather domain {sorted(gather_synth.VALIDATED)}")
+    table = np.ascontiguousarray(np.asarray(table, dtype=np.float32))
+    indices = np.ascontiguousarray(np.asarray(indices, dtype=np.int32).ravel())
+    assert table.shape == (N, K), f"table shape {table.shape} != ({N},{K})"
+    assert indices.shape == (M,), f"indices shape {indices.shape} != ({M},)"
+    y_ref = table[indices].astype(np.float32)
+    step = EmitStep(emitter="emit_gather", args={"N": N, "K": K, "M": M},
+                    tensors={"input0": table, "input1": indices})
+    plan = EmitPlan(steps=[step], shapes={"N": N, "K": K, "M": M}, op="gather")
+    return plan, {"table": table, "indices": indices, "y_ref": y_ref}
+
+
 def build_op_plan(op: str, **params) -> tuple[EmitPlan, dict]:
     """Dispatch an op kind to its plan builder; unimplemented ops raise.
 
@@ -986,8 +1009,9 @@ _OP_INPUT_DTYPES = {
     "emit_elementwise": {"input0": "f32", "input1": "f32"},
     "emit_residual_add": {"input0": "f32", "input1": "f32"},
     "emit_matmul_synth": {"input0": "f32", "input1": "f32"},
+    "emit_gather": {"input0": "f32", "input1": "i32"},
 }
-_DTYPE_NP = {"f32": np.float32, "u8": np.uint8}
+_DTYPE_NP = {"f32": np.float32, "u8": np.uint8, "i32": np.int32}
 
 
 def execute_op_plan(plan: EmitPlan, outdir: str | Path,
