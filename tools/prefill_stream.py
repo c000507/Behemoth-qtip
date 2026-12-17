@@ -623,9 +623,13 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
     SD["kvo"] = SD["k2"]
     tile = X.tile
     import os
-    DH2 = int(os.environ.get("PF_DH2", "0"))          # down-projection pass width (0: DH = 2560, one bank set)
+    DH2 = int(os.environ.get("PF_DH2", "1024"))          # down-projection pass width (0: DH = 2560, one bank set)
     dpass = [(h0, min(DH2, H - h0)) for h0 in range(0, H, DH2)] if DH2 else [(h0, DH) for h0 in range(0, H, DH)]
-    dacc = [0, 0]
+    DNS = int(os.environ.get("PF_DNS", "2"))          # alternating bank sets / row buffers of the down passes
+    dacc = [0] * DNS
+    nbk = -(-DH2 // 512) if DH2 else 0
+    dbanks = [list(range(nbk * i, nbk * (i + 1))) for i in range(DNS)]
+    assert not DH2 or (nbk * DNS <= 8 and 4 * DH2 * DNS <= 4 * GC)
     gcs = GCP if pipe else GC
     groups = [(g0, min(gcs, I - g0)) for g0 in range(0, I, gcs)]
     for l in range(K):
@@ -813,11 +817,11 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
                 # down projection in passes of DH2 columns: two PSUM bank sets and two row buffers alternate, so the
                 # PE of pass p + 1 does not wait for the DVE accumulate of pass p
                 for hh, (h0, nc_) in enumerate(dpass):
-                    rbh = L["rowbuf"] + (4 * DH2 if hh % 2 else 0)
-                    if dacc[hh % 2]:
-                        P.pe_wait(n.SEM_DVE, dacc[hh % 2])
+                    rbh = L["rowbuf"] + 4 * DH2 * (hh % DNS)
+                    if dacc[hh % DNS]:
+                        P.pe_wait(n.SEM_DVE, dacc[hh % DNS])
                     a_d = X.proj_rows(f"wd#{l}", list(range(k0, k0 + nt)), h0, nc_, lambda k: abuf(gi) + M * (k - k0),
-                                      [3, 4, 5] if hh % 2 else [0, 1, 2], (n.SEM_ACT, a_qa) if hh == 0 else None, s_a,
+                                      dbanks[hh % DNS], (n.SEM_ACT, a_qa) if hh == 0 else None, s_a,
                                       rbh)
                     if first:
                         ve.op(n.ts, rbh, L["dnr"] + 4 * h0, nc_, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0,
@@ -825,7 +829,7 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
                     else:
                         ve.op(n.tensor_tensor, rbh, L["dnr"] + 4 * h0, L["dnr"] + 4 * h0, nc_, n.ALU_ADD,
                               ext=(n.SEM_ACT, a_d))
-                    dacc[hh % 2] = ve.n
+                    dacc[hh % DNS] = ve.n
                 first = False
                 if not pipe and gi + 1 < len(groups):
                     nxt = stage_a(gi + 1, None)
