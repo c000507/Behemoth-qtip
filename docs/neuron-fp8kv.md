@@ -153,3 +153,35 @@ uint8 (key = block*CHL + kt*128 + p), SV [M][S/CHL][128][CHL/128][NKV] f32,
 SK [M][NKV][S] f32 (negated). Restriction: chunks are whole blocks, i.e.
 POS + 1 must be a multiple of CHL (all rows share POS, as before); a general
 POS needs a partial last block (more descriptors) - not built.
+
+### Decode step at long context (40 layers, final layout, layers only)
+
+| ctx | B=2 step | per-stream tok/s | attention / row / layer | B=16 step (K) | aggregate tok/s | attention / row / layer |
+|---|---|---|---|---|---|---|
+| 128 | 50.69 ms (K=5) | 19.7 | - | 55.97 ms (5) | 285.9 | - |
+| 2048 | 52.06 ms | 19.2 | 17 us | 81.40 ms (5) | 196.5 | 40 us |
+| 8192 | 57.45 ms | 17.4 | 85 us (99 GB/s) | 163.13 ms (2) | 98.1 | 167 us (50 GB/s) |
+| 16384 | 64.73 ms | 15.4 | 175 us (96 GB/s) | 273.30 ms (1) | 58.5 | 333 us (51 GB/s) |
+
+f32 KV comparison: impossible past S ~ 256 on this path (the f32 graph holds
+each row's whole cache in SB: NKV*S*512 B per slot, 4 slots).
+- B=16 runs with 2 chunk slots (SB is short at B=16: f32 activations), so
+  half the streaming rate of B=2's 3 slots; and K drops to 2 / 1 at 8k / 16k
+  (PE instructions per layer: 20k at 8k, 34k at 16k; 65,536 per stream), so
+  16k B=16 also pays ~40 launch pairs.
+- Long-context outputs are finite and rows with the same prompt are bitwise
+  equal; accuracy vs the 128-token reference is meaningless there (tiled
+  cache), the per-layer `--dbg` checks above are the accuracy evidence.
+- Remaining per-row cost at short context: the chain S -> A -> exp -> T -> B
+  -> PV -> C per chunk, one row at a time. A row-group variant (8 rows x 16
+  heads on 128 partitions, PV as V-stationary into o^T) would cut it ~8x;
+  not built.
+
+## 4. KV pool next to the weights (tools/kv_pool_probe.py, core 0)
+
+40 x 277,872,640 B weight tensors (10.35 GiB) + small per-layer tensors, then
+64 MiB blocks until nrt_tensor_allocate fails: **89 blocks = 5.56 GiB** (the
+90th fails, status 4). Bytes per token per core: fp8 42,240 (40 layers x
+1,056), f32 163,840. Pool: **~141,000 tokens fp8 vs ~36,400 f32** (3.9x),
+e.g. 8 x 16k or 34 x 4k sequences; minus whatever the serving loop adds
+(the batch NEFFs, an on-device fp8 lm_head ~335 MB/core = ~8,300 tokens).
