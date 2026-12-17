@@ -781,16 +781,23 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
         ubuf = lambda gi: L["u"] + (4 * NGP * M if pipe else 0) * (gi % 2)
         abuf = lambda gi: L["a8"] + (NGP * M if pipe else 0) * (gi % 2)
 
-        def stage_a(gi, first_wait):
+        def stage_g(gi, first_wait):
             g0, ng = groups[gi]
             nt = ng // 128
             ag = X.proj_rows(f"wg#{l}", list(range(KT)), g0, ng, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5],
                              first_wait, s_h, L["rowbuf"])
-            ag = X.to_tiles(L["rowbuf"], nt, gbuf(gi), 6, first_wait=(n.SEM_ACT, ag))
+            return X.to_tiles(L["rowbuf"], nt, gbuf(gi), 6, first_wait=(n.SEM_ACT, ag))
+
+        def stage_u(gi):
+            g0, ng = groups[gi]
+            nt = ng // 128
             au = X.proj_rows(f"wu#{l}", list(range(KT)), g0, ng, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5],
                              None, s_h, L["rowbuf"])
-            au = X.to_tiles(L["rowbuf"], nt, ubuf(gi), 7, first_wait=(n.SEM_ACT, au))
-            return ag, au
+            return X.to_tiles(L["rowbuf"], nt, ubuf(gi), 7, first_wait=(n.SEM_ACT, au))
+
+        def stage_a(gi, first_wait):
+            ag = stage_g(gi, first_wait)
+            return ag, stage_u(gi)
 
         a_gu = stage_a(0, (n.SEM_ACT, a_q))
         first = True
@@ -804,13 +811,15 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
             th = L["absn"] + 4 * NGP * M
             a_th = P.act_op(gbuf(gi), th, nt * M, n.F_TANH, wait=(n.SEM_DVE, ve.n), scale=0.5)
             if pipe and gi + 1 < len(groups):
-                nxt = stage_a(gi + 1, None)          # A(g+1): PE matmuls overlap the DVE chain of g
+                ng_ = stage_g(gi + 1, None)          # A(g+1): PE matmuls overlap the DVE chain of g
             # B(g), part 2: silu * up, per-(row, group) quant
             ve.op(n.ts, th, th, nt * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5, ext=(n.SEM_ACT, a_th))
             ve.op(n.tensor_tensor, th, gbuf(gi), th, nt * M, n.ALU_MUL)
             ve.op(n.tensor_tensor, th, ubuf(gi), ubuf(gi), nt * M, n.ALU_MUL)
             a_qa, s_a = X.quantize(ubuf(gi), nt, abuf(gi), (n.SEM_DVE, ve.n), 7 if not pipe else 5,
                                    reg=f"qs{1 + gi % 2}")
+            if pipe and gi + 1 < len(groups):
+                nxt = (ng_, stage_u(gi + 1))         # the up projection after the quantisation chain in the PE / ACT queues
             # C(g): down partial
             k0 = g0 // 128
             if DH2:
