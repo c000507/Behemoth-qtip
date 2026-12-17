@@ -222,3 +222,10 @@ Cumulative (40 layers, 128-row block, layers only):
 | + (1) merged, K = 5 | 1,673 (1.91) | 1,505 (2.13) |
 | + (2) pipelined MLP | **1,792 (1.79)** | **1,598 (2.00)** |
 | engine (neuronx-cc + NKI, 256-row chunks) | ~2,150-2,290 (1.49 ms per 128 rows) | |
+
+## 7. Update (branch neff-prefill256): profile and speed round
+
+The fp8-KV prefill (section 6 lever 5b, docs/neuron-fp8kv.md section 7) now runs 1,962 / 1,822 / 1,510 / 1,221 tok/s at T0 = 0 / 2048 /
+8192 / 16384 (was 1,768 / 1,548 / 1,130 / 827). Profile of the 128-row layer (attention half 0.40 ms, MLP half 1.38 ms: PE 65 % active in the
+MLP, weight DMA active 238 GB/s but idle ~25 % of the time), the dequantised-K/V attention with a 3-stage pipeline, the MLP stall fixes and
+the reasons 256 rows per pass was not built: docs/neuron-fp8kv.md section 10.
