@@ -218,3 +218,29 @@ Device facts for the conversions (all verified): ACT out bf16 RNE, ACT in
 bf16 (byte 32 low nibble), DVE TT byte 12 = (in1 dtype << 4) | in0 dtype
 (**tools/mixed_probe.py: 0xA6 = bf16 in0 + f32 in1, exact**), DVE TS byte
 32/33, PE bf16 stationary with fp8 moving.
+
+### bf16 all-reduce (`batch_tp ... --kv8 --ar16`), B=16, 40 layers, S=128
+
+Step 55.97 ms (same as f32 AR: the AR is ~0.4 % of the step), payload
+20 -> 10 KB per row per AR. Accuracy passes: logits rel-L2 9.3 / 3.2 / 2.3 /
+1.7e-2, top-1 4/4, top-10 10/10 x4, rows bitwise equal within the batch,
+ranks identical. Kept as an option (default off); it frees no SB as built
+(arA/arB stay f32-sized), its value is the halved collective bytes for
+larger B.
+
+## 7. What is left (for a successor)
+
+- Step 3 conversions not done: g/u/th, xn/hn, PT/rq, o tiles to bf16 (all
+  device paths verified: section 6). g/u/th alone frees 3 x FT*M*2 B per
+  partition (6 KB at B=16), enough for 3 chunk slots at B=16 (2x long-context
+  streaming at B=16) and the first step toward B=32 (needs also the rope PSUM
+  limit M <= 25 lifted). Each needs the 4-prompt 40-layer check (`batch_tp
+  16 40 5 --kv8`).
+- Prefill: key streaming beyond 2560 and fp8 KV in prefill_stream not
+  started; the decode pieces (blocked fp8 layout, chunk slots, online
+  softmax with the min-of-negated-scores trick, bf16 x fp8 PV) carry over;
+  prefill's queries-on-partition layout needs the max per partition (free
+  axis), which is the easy direction.
+- Decode short-context cost: per-row chain latency; row groups (8 rows x 16
+  heads on 128 partitions) would amortise it.
+- General POS (partial last cache block) and per-row positions.
