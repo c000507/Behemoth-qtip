@@ -204,14 +204,14 @@ No real long-context prompts were run (the long caches are tiled), so the
 |---|---|---|---|
 | PSUM (all matmuls) | f32 | accumulation | stays f32 |
 | x, xT, h1, y (residual stream) | f32 | residual | stays f32 (emulation: bf16 residual flips top-1 2/4) |
-| sq, xn, hn (rms) | f32 | normed inputs, quantised to fp8 right after | candidate bf16 (not done) |
-| PT, PTr, t1, t2, rq (q/k/v, rope) | f32 | q feeds attention as bf16 (qm), k/v quantised to fp8 | candidate bf16 (not done) |
+| sq, xn, hn (rms) | xn / hn **bf16** (`rms`, section 8); sq f32 scratch | normed inputs, quantised to fp8 right after | done (sq aliased into the row buffer) |
+| PT, PTr, t1, t2, rq (q/k/v, rope) | f32 | q feeds attention as bf16 (qm), k/v quantised to fp8 | kept f32 (1.3 KB each at B = 16; t1 = rq, PTr = t2 = row buffer with `alias`) |
 | scores y [16, CH] | f32 | exp input (SB) | small (16 partitions); kept |
 | p, p^T x sv (pm), qm | **bf16** | attention | done |
-| o (attention out, per head row) | f32 [16, 128] + o tiles [128, NQ*M] | quantised to fp8 for o-proj | candidate bf16 |
+| o (attention out, per head row) | f32 [16, 128] + o tiles bf16 (`o`) | quantised to fp8 for o-proj | done |
 | K/V cache | **fp8** + f32 scales | | done |
 | Po, dn -> all-reduce payload | f32; **bf16 with --ar16** | AR | see below |
-| g, u, th (MLP) | f32 [128, FT*M] (largest: 3 x 4 KB/row) | quantised to fp8 for the down proj | candidate bf16: frees ~6 KB/row-of-M |
+| g, u, th (MLP) | **bf16** (`gu`) | quantised to fp8 for the down proj | done: +12.3 KB free at B = 16 |
 | absn, rowbuf | f32 scratch | quant / row layout | follow their producers |
 
 Device facts for the conversions (all verified): ACT out bf16 RNE, ACT in
@@ -292,19 +292,92 @@ POS = 2047, kv8 chunks of 512) reading the prefill's own cache tensors. vs the f
 Decode vs prefill rows: y rel-L2 5.4e-2, logits 2.7e-2. Ranks and both rows bit-identical. Decode step B = 2, S = 2048:
 51.79 ms.
 
+Prefill speed (40 layers, 128-row block at offset T0, TP = 2, layers only, `prefill8_tp.py time W 40 T0 K`; layer-0
+weights shared by all layers and a synthetic cache from the reference K / V, so the timing is exact but the activations are
+not meaningful; outputs finite):
+
+| T0 | chunks (own + HBM) | K layers / graph | block | tok/s | per layer | f32-SB-cache prefill (docs/neuron-prefill.md, 128-row blocks) |
+|---|---|---|---|---|---|---|
+| 0 | 1 | 5 | 72.38 ms | **1,768** | 1.81 ms | 1,792 |
+| 2048 | 1 + 4 | 5 | 82.71 ms | **1,548** | 2.07 ms | 1,598 |
+| 8192 | 1 + 16 | 4 | 113.23 ms | **1,130** | 2.83 ms | impossible (T0 <= 2560) |
+| 16384 | 1 + 32 | 2 | 154.75 ms | **827** | 3.87 ms | impossible |
+
+The own-cache chained run (16 blocks, 2048 tokens, K = 5): 1,248 ms = 1,641 tok/s. Cost: -1 % / -3 % at T0 = 0 / 2048 vs the
+f32 cache; the streamed attention costs ~4 us per (q head, 512-key chunk) (DVE: y, min-reduce, p^T x sv, l-sum, o rescale
+and add are ~10 serial ops, each also waiting on the previous one; 16 heads x chunks), 0.26 ms / layer extra at 2k, 1.0 ms
+at 8k, 2.1 ms at 16k. K is limited by the PE stream (65,536): 5 (T0 <= 2048), 4 (8192), 2 (16384).
+
+Ideas not built (measured cost is DVE op count, not bytes): dequantise K^T to bf16 once per (chunk, kv head) with the SK
+broadcast (so the 4 q heads need no y multiply) and V to bf16 with a ones column (the PV matmul then returns l, no l-sum), and
+copy p^T to SB on the ACT: ~5 DVE ops per unit instead of ~10; 256 rows per weight pass; 1024-key chunks.
+
+## 8. Step 3: f32 audit finished, SB freed, B = 32 (decode, batch_stream kv8)
+
+Switches (`Cfg.b16` = {gu, rms, o}, `Cfg.alias`; `batch_tp.py ... --kv8 --b16=gu,rms,o --alias`):
+- `gu`: the MLP g / u / tanh tiles are bf16 (ACT PSUM -> bf16 copy, DVE colscale 0xA6, ACT tanh with bf16 in / out, DVE
+  tt 0x66), the down-projection input is quantised from them. Frees 3 x FT*M*2 B (12.3 KB at B = 16).
+- `rms`: xn / hn (rms outputs) bf16, quantised right after (2.6 KB). `o`: attention output tiles bf16 (0.5 KB).
+- `alias` (no precision change, bit-identical): the all-reduce results land in place (arA = Po, arB = dn: src == dst, as the
+  prefill graph does), h1 and y live in the residual tile xT (in-place residual adds), the rope temporaries t1 = rq,
+  PTr = t2 = the row buffer, and the rms square scratch sq = the row buffer (16.6 KB at B = 16, 20.7 KB more at B = 32 in total).
+- Not converted: q / k / v and the rope temporaries (PT, PTr, t1, t2, rq: 5 x 1.3 KB at B = 16; the rot matmul and the
+  fp8 quantisation of k / v want f32, and the gain is small), the residual stream and PSUM (f32 by design), the scores y
+  (SB scratch of 16 partitions).
+
+SB freed at B = 16, S = 128, ring 8192 x 4, 2 chunk slots (free bytes per partition after the layout):
+
+| config | free | gain |
+|---|---|---|
+| f32 transients (before) | 12.5 KB | |
+| + gu | 24.8 KB | +12.3 KB |
+| + rms | 27.4 KB | +2.6 KB |
+| + o | 27.9 KB | +0.5 KB |
+| + alias | 44.5 KB | +16.6 KB |
+
+At S = 2048 / 16384 (512-key slots) B = 16 had room for only 2 chunk slots (3.3 KB free); with `gu` the 3-slot layout fits (9.4 KB
+free); with all switches 3 slots and a 12K x 4 weight ring (12.7 KB free).
+
+Accuracy (B = 16, 40 layers, K = 5, 4 prompts x 128 tokens, f64 reference as section 2; same rows 0-3 in every run):
+
+| config | y rel-L2 (4 prompts) | logits rel-L2 | top-1 | top-5 | top-10 | step (B = 16) |
+|---|---|---|---|---|---|---|
+| fp8 KV, f32 transients (section 2) | 4.8 / 4.7 / 5.2 / 4.6e-2 | 2.9 / 5.9 / 8.0 / 2.9e-2 | 3/4 | 5,5,5,4 | 10,10,10,10 | 55.97 ms |
+| + gu | 5.3 / 4.6 / 4.8 / 5.0e-2 | 8.5 / 4.6 / 6.1 / 4.8e-2 | 3/4 | 5,5,5,4 | 10,10,10,10 | 54.29 ms |
+| + gu, rms, o | 5.4 / 4.5 / 4.7 / 4.5e-2 | 6.5 / 3.3 / 3.2 / 3.2e-2 | 3/4 | 5,5,5,5 | 9,10,9,10 | 54.30 ms |
+| + gu, rms, o, alias | identical to the line above (bitwise, all 4 rows) | | | | | 54.41 ms |
+
+Top-1 3/4 = the known near-tie prompt 3 (ref top1-top2 gap 0.053; ours 0.047 resp. 0.000 for `gu` only) in every row; no
+other top-1 changes. Top-10 9/10 on prompts 0 and 2 for the full set (the f32-KV baseline had 9, 10, 9, 10): rank-10
+swaps. y rel-L2 stays inside the 4.5-5.9e-2 band that fp8 weights / activations / KV give. Rows with the same prompt are
+bitwise equal inside a batch and across B = 16 / 32.
+
+**B = 32** (rope PSUM limit lifted by rope waves; fits only with all switches: ring 8192 x 4, 3 chunk slots, 1.6 KB free):
+`batch_tp.py W 32 40 5 4 --kv8 --b16=gu,rms,o --alias`: **62.92 ms/step, 508.6 tok/s aggregate** (15.9 tok/s per stream;
+B = 16: 54.4 ms, 294 tok/s; the second 16 rows cost 8.5 ms = 0.53 ms/row, the attention at S = 128). Rows bitwise equal to the
+B = 16 run and within the batch (28/28). B = 24 also fits (24.1 KB free) but was not run.
+
+**B = 16 at long context** (3 chunk slots instead of 2 with `gu`, all switches; `batch_tp.py W 16 40 K 4 --kv8
+--b16=gu,rms,o --alias --ctx=N`, layers only, K as before: the PE stream, not SB, limits K):
+
+| ctx | K | step before (2 slots) | step now (3 slots) | aggregate tok/s before -> now | attention / row / layer now |
+|---|---|---|---|---|---|
+| 128 | 5 | 55.97 ms | 54.41 ms | 285.9 -> 294.1 | |
+| 2048 | 5 | 81.40 ms | **68.65 ms** | 196.5 -> 233.1 | 22 us (was 40) |
+| 8192 | 2 | 163.13 ms | **114.19 ms** | 98.1 -> 140.1 | 93 us (was 167) |
+| 16384 | 1 | 273.30 ms | **174.81 ms** | 58.5 -> 91.5 | 188 us (was 333) |
+
+(-16 % / -30 % / -36 % per step.) The streaming rate at B = 16 is now ~95 GB/s per row like B = 2 (section 3).
+
 ## 9. What is left (for a successor)
 
-- Step 3 conversions not done: g/u/th, xn/hn, PT/rq, o tiles to bf16 (all
-  device paths verified: section 6). g/u/th alone frees 3 x FT*M*2 B per
-  partition (6 KB at B=16), enough for 3 chunk slots at B=16 (2x long-context
-  streaming at B=16) and the first step toward B=32 (needs also the rope PSUM
-  limit M <= 25 lifted). Each needs the 4-prompt 40-layer check (`batch_tp
-  16 40 5 --kv8`).
-- Prefill: key streaming beyond 2560 and fp8 KV in prefill_stream not
-  started; the decode pieces (blocked fp8 layout, chunk slots, online
-  softmax with the min-of-negated-scores trick, bf16 x fp8 PV) carry over;
-  prefill's queries-on-partition layout needs the max per partition (free
-  axis), which is the easy direction.
-- Decode short-context cost: per-row chain latency; row groups (8 rows x 16
-  heads on 128 partitions) would amortise it.
-- General POS (partial last cache block) and per-row positions.
+- Prefill attention is DVE-op bound (section 7, last paragraph): the bf16-dequantised K^T / V variant would cut it ~2x.
+  Two 128-row blocks per weight pass (256 rows, the compute-bound regime) still needs the bf16 SB budget (the freed
+  prefill SB is only 0.9 KB with the 12K x 4 ring; the decode aliasing tricks of section 8 apply to prefill_stream too).
+- Decode short-context cost: per-row chain latency (section 3); row groups (8 rows x 16 heads on 128 partitions, PV as
+  V-stationary into o^T) would amortise it; at B = 32 the second 16 rows cost 0.53 ms / row / step, which that variant
+  would roughly halve.
+- B = 24 fits (not run); B > 32 needs the rope / q / k / v f32 temporaries (PT, rq: not converted) and the quant scratch
+  (absn, FT*M f32) in bf16 or aliased; PE stream K shrinks with B.
+- General POS (partial last cache block) and per-row positions (the handoff test pads the prompt to 2047 tokens so that
+  POS + 1 = 2048 is a multiple of the 512-key block).

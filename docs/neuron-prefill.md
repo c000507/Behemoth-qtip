@@ -168,7 +168,7 @@ layers, the in-graph collectives) is not yet applied here.
 | (3) two 128-row blocks per weight pass (256 rows) | not done | | | see below |
 | (4) bf16 all-reduce | not done | | | see below |
 | (5a) own KV append, chained blocks (`prefill_tp.py WORKDIR 40 0 --chain=4 --K=5`) | 512-token prompt (4 blocks at T0 = 0, 128, 256, 384) in **292 ms = 1,753 tok/s** | | no f64 cache | see below |
-| (5b) key-tile streaming beyond T0 = 2560 | not done | | | see below |
+| (5b) key-tile streaming beyond T0 = 2560 | done with the fp8 cache: docs/neuron-fp8kv.md section 7 (T0 up to 16384; 1,768 / 1,548 / 1,130 / 827 tok/s at T0 0 / 2048 / 8192 / 16384) | | | see below |
 
 Lever (2) notes:
 - Ring size is not the bottleneck: at one layer, 8K x 4 / 8K x 6 / 12K x 4
