@@ -137,6 +137,7 @@ VARIANTS = {
     "direct": dict(qsems=(8, 24), cc_sem=40, direct=True),
     "s8": dict(qsems=(8, 24), cc_sem=40, reps=8, distinct_sems=True),
     "b8": dict(qsems=(8, 24), cc_sem=40, reps=8, chain_bufs=True),
+    "bf16": dict(qsems=(8, 24), cc_sem=40, dtype=DT_BF16),   # same 20 KB, read as 10240 bf16
     "b64": dict(qsems=(8, 24), cc_sem=40, reps=64, chain_bufs=True),
     "rb8": dict(qsems=(24, 40), cc_sem=8, reps=8, chain_bufs=True),     # compiler layout, 8 chained
     "rp8": dict(qsems=(24, 40), cc_sem=8, reps=8),                       # compiler layout, 8 ping-pong

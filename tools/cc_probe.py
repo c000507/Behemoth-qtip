@@ -23,7 +23,20 @@ ORACLE = Path(__file__).resolve().parent / "oracle_cc"
 N = 5120
 
 
+def bf16_bits(a):
+    """f32 -> bf16 bit patterns, round to nearest even."""
+    u = np.asarray(a, np.float32).view(np.uint32).astype(np.uint64)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def bf16_f32(h):
+    return (np.asarray(h, np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+
 def expected(name, x0, x1):
+    if name == "bf16":            # rows are 10240 bf16 values packed in the f32 tensors
+        h = bf16_bits(bf16_f32(x0.view(np.uint16)) + bf16_f32(x1.view(np.uint16)))
+        return h.view(np.float32)
     s = x0 + x1
     if name == "ar8_f32":
         return s * np.float32(0.5)
@@ -40,6 +53,9 @@ def main(work: Path, names, iters=200, env=()):
     plan.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(1)
     xs = [rng.standard_normal(N).astype(np.float32) for _ in range(2)]
+    if "bf16" in names:           # then every graph gets bf16-packed rows (f32-sized tensors)
+        assert names == ["bf16"], "bf16 runs alone"
+        xs = [bf16_bits(rng.standard_normal(2 * N)).view(np.float32) for _ in range(2)]
     for r, x in enumerate(xs):
         x.tofile(plan / f"x{r}.bin")
     for nm in names:
@@ -73,6 +89,10 @@ def main(work: Path, names, iters=200, env=()):
                 ok = np.array_equal(y, xs[r])
             else:
                 ok = np.array_equal(y, e)
+            if nm == "bf16" and not ok:
+                d = np.abs(y.view(np.uint16).astype(np.int32) - e.view(np.uint16).astype(np.int32))
+                print(f"bf16 rank {r}: {int((d != 0).sum())} of {d.size} differ, max {int(d.max())} ulp")
+                continue
             print(f"{nm} rank {r}: {'EXACT' if ok else 'MISMATCH max|d| %.3e' % np.abs(y - (xs[r] if e is None else e)).max()}")
 
 

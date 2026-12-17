@@ -209,7 +209,9 @@ def main_cc(work: Path, L: int, K: int = 1, first: int = 0):
     and scales are inputs); graph g runs the layer slice
     [first + g*K, first + (g+1)*K). Its input row is graph g-1's output on the
     same core (device resident); the host queues one launch pair per graph."""
-    assert L % K == 0, "L must be a multiple of K (one NEFF per core per process, docs/neuron-collectives.md 4)"
+    # L % K != 0: a tail graph of L % K layers = a second collective NEFF per core
+    # (needs neffchain's lockstep collective loads, docs/neuron-collectives.md 4)
+    gsz = [K] * (L // K) + ([L % K] if L % K else [])
     assert first == 0, "tp-prep writes inputs from layer 0"
     c = b.Cfg(H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
     p = ChainPlan(work / "plan")
@@ -218,7 +220,11 @@ def main_cc(work: Path, L: int, K: int = 1, first: int = 0):
     sizes = {}
     sh = b.in_shapes(c, fp8=True, gdev=True)
     nm_ = "tpcc" if K == 1 else f"tpcc{K}"
-    nT = p.neffs._get(nm_, lambda d: b.emit(d, c, name=nm_, fp8=True, gdev=True, tp_cc=True, layers=K))
+    neffs = {}
+    for k_ in sorted(set(gsz), reverse=True):
+        nk = "tpcc" if k_ == 1 else f"tpcc{k_}"
+        neffs[k_] = p.neffs._get(nk, lambda d, k_=k_, nk=nk: b.emit(d, c, name=nk, fp8=True, gdev=True, tp_cc=True,
+                                                                     layers=k_))
     RB = 2 * c.H * 4                                     # [M, H] rows
     KV = 2 * 2 * c.NKV * 128 * 4
     p.lines.append("ccload 2")
@@ -235,15 +241,16 @@ def main_cc(work: Path, L: int, K: int = 1, first: int = 0):
             p.buf(f"Y{l}_{r}", RB)
             p.buf(f"KV{l}_{r}", KV)
     (p.root / "sizes.json").write_text(json.dumps(sizes))
-    for g in range(L // K):
-        l0 = first + g * K
+    l0 = first
+    for g, kg in enumerate(gsz):
         p.lines.append("par on")
         for r in range(2):
             p.lines.append(f"core {r}")
             ins = [f"L0_r{r}_0" if g == 0 else f"Y{l0 - 1}_{r}"] + \
-                [f"L{l}_r{r}_{i}" for l in range(l0, l0 + K) for i in range(1, len(sh))]
-            p.step(nT, [f"input{i}={nm}" for i, nm in enumerate(ins)],
-                   [f"output0=Y{l0 + K - 1}_{r}"] + [f"output{1 + j}=KV{l0 + j}_{r}" for j in range(K)])
+                [f"L{l}_r{r}_{i}" for l in range(l0, l0 + kg) for i in range(1, len(sh))]
+            p.step(neffs[kg], [f"input{i}={nm}" for i, nm in enumerate(ins)],
+                   [f"output0=Y{l0 + kg - 1}_{r}"] + [f"output{1 + j}=KV{l0 + j}_{r}" for j in range(kg)])
+        l0 += kg
         p.lines.append("par off")
     for r, nm in ((0, "YTP"), (1, "YTP1")):
         p.lines.append(f"core {r}")
@@ -256,7 +263,7 @@ def main_cc(work: Path, L: int, K: int = 1, first: int = 0):
     out = work / "out"
     neffchain_run.run(p.root, out, timeout=300, pre_timeout=5400)
     t = (out / "timing.txt").read_text().splitlines() if (out / "timing.txt").exists() else []
-    st = [float(x.split("avg")[1].split()[0]) for x in t if x.startswith("step") and nm_ in x]
+    st = [float(x.split("avg")[1].split()[0]) for x in t if x.startswith("step") and "tpcc" in x]
     chain = [x for x in t if x.startswith("chain")]
     if st and chain:
         tok = float(chain[0].split("avg")[1].split()[0])
