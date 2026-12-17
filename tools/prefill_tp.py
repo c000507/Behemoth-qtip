@@ -114,6 +114,74 @@ def main(work: Path, L: int, T0: int, dbg=False):
         print((out / "post.log").read_text())
 
 
+def main_k(work: Path, L: int, T0: int, K: int):
+    """K layers per graph (attention + MLP merged, ps.build_layers): one launch pair per K layers."""
+    c = ps.Cfg(T0=T0)
+    p = ChainPlan(work / "plan")
+    for m in rl.MODULES + ("batch_stream.py", "prefill_stream.py", "prefill_prep.py"):
+        shutil.copy(rl.TOOLS / m, p.root / m)
+    assert L % K == 0
+    nL = p.neffs._get(f"pfl{T0}k{K}", lambda d: ps.emit_layers(d, c, K, f"pfl{T0}k{K}"))
+    na, shA = ps.attn_inputs(c)
+    nm_, shM = ps.mlp_inputs(c)
+    RB = 4 * 128 * c.H
+    sizes = {}
+    p.lines.append("ccload 2")
+    for l in range(L):
+        for r in range(2):
+            p.lines.append(f"core {r}")
+            for tag, sh in (("A", shA), ("M", shM)):
+                for i, s_ in enumerate(sh):
+                    if i == 0 and (tag == "M" or l > 0):
+                        continue
+                    nm = f"{tag}{l}_r{r}_{i}"
+                    nb = 4 * int(np.prod(s_))
+                    sizes[nm] = nb
+                    p.lines.append(f"buf {nm} {nb} {nm}.bin")
+            for nm, nb in ((f"Y{l}_{r}", RB), (f"KN{l}_{r}", 4 * 128 * 4 * 128), (f"VN{l}_{r}", 4 * 128 * 4 * 128)):
+                p.buf(nm, nb)
+    (p.root / "sizes.json").write_text(json.dumps(sizes))
+    mi = [i for i, x in enumerate(nm_) if i > 0 and x != "ones"]
+    for g in range(L // K):
+        l0 = g * K
+        p.lines.append("par on")
+        for r in range(2):
+            p.lines.append(f"core {r}")
+            ins = [f"A0_r{r}_0" if g == 0 else f"Y{l0 - 1}_{r}"]
+            for l in range(l0, l0 + K):
+                ins += [f"A{l}_r{r}_{i}" for i in range(1, len(shA))] + [f"M{l}_r{r}_{i}" for i in mi]
+            outs = [f"output0=Y{l0 + K - 1}_{r}"]
+            for j in range(K):
+                outs += [f"output{1 + 2 * j}=KN{l0 + j}_{r}", f"output{2 + 2 * j}=VN{l0 + j}_{r}"]
+            p.step(nL, [f"input{i}={x}" for i, x in enumerate(ins)], outs)
+        p.lines.append("par off")
+    for r in range(2):
+        p.lines.append(f"core {r}")
+        p.view(f"Y{r}", f"Y{L - 1}_{r}", 0, RB)
+        p.out(f"Y{r}")
+        for l in sorted({0, L - 1}):
+            p.out(f"KN{l}_{r}")
+            p.out(f"VN{l}_{r}")
+    (p.root / "pre.sh").write_text(PRE.format(cache=CACHE, L=L, T0=T0))
+    (p.root / "post.sh").write_text(POST.format(cache=CACHE, L=L, T0=T0))
+    p.write(iters=10, bench=0)
+    out = work / "out"
+    neffchain_run.run(p.root, out, timeout=300, pre_timeout=5400)
+    t = (out / "timing.txt").read_text().splitlines() if (out / "timing.txt").exists() else []
+    chain = [x for x in t if x.startswith("chain")]
+    if chain:
+        tok = float(chain[0].split("avg")[1].split()[0])
+        print(f"L={L} T0={T0} K={K}: 128-row block {tok / 1000:.2f} ms -> {128e6 / tok:.0f} tok/s; "
+              f"per layer {tok / L:.0f} us")
+    if (out / "post.log").exists():
+        print((out / "post.log").read_text())
+
+
 if __name__ == "__main__":
+    kk = [int(x.split("=")[1]) for x in sys.argv if x.startswith("--K=")]
+    if kk:
+        a = [x for x in sys.argv[1:] if not x.startswith("--")]
+        main_k(Path(a[0]), int(a[1]), int(a[2]), kk[0])
+        sys.exit()
     a = [x for x in sys.argv[1:] if x != "--dbg"]
     main(Path(a[0]), int(a[1]), int(a[2]), "--dbg" in sys.argv)

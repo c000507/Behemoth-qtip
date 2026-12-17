@@ -542,3 +542,236 @@ if __name__ == "__main__":
             s, _, info = f(c)
             print(f"T0={T0} {kind}", {k: len(v) // 64 for k, v in s.items()}, "ring", info["ring"],
                   "SB free", info["L"]["sb_free"])
+
+
+# ----------------------------------------------------------------------------------- merged: K layers per graph
+def layers_inputs(c: Cfg, K: int):
+    na, sa = attn_inputs(c)
+    nm, sm = mlp_inputs(c)
+    names, sh = ["x"], [(M, c.H)]
+    for l in range(K):
+        names += [f"{x}#{l}" for x in na[1:]] + [f"{x}#{l}" for x in nm[1:] if x != "ones"]
+        sh += sa[1:] + [s_ for x, s_ in zip(nm[1:], sm[1:]) if x != "ones"]
+    return names, sh
+
+
+def layers_outputs(c: Cfg, K: int):
+    return [(M, c.H)] + [(128, c.NKV * M), (M, c.NKV * D)] * K
+
+
+def build_layers(c: Cfg, K: int, dbg=()):
+    """K consecutive layers (attention half + MLP half each) in one graph; layer l+1
+    reads layer l's y^T in place, h1 never leaves SB. Outputs: y rows of the last layer,
+    new K^T / V rows of every layer."""
+    KT, RT, VT, NQ, NKV, G, H, CT, I = c.KT, c.RT, c.VT, c.NQ, c.NKV, c.G, c.H, c.CT, c.I
+    NTq, NG = RT + VT, GC // 128
+    names, sh = layers_inputs(c, K)
+    idx = {nm: i for i, nm in enumerate(names)}
+    regions = [("xT", 4 * KT * M), ("xn", 4 * KT * M), ("absn", 4 * KT * M), ("sq", "xn+0"), ("hn", "xn+0"),
+               ("g", "xn+0"), ("dn", "xn+0"), ("xq8", KT * M), ("hn8", "xq8+0"), ("o8", NQ * M), ("a8", NG * M),
+               ("rowbuf", 4 * NTq * 128), ("PTr", "rowbuf+0"), ("PT", 4 * NTq * M), ("u", "PT+0"),
+               ("t1", "xn+0"), ("t2", f"xn+{4 * RT * M}"), ("vnew", 4 * NKV * D), ("o", f"xn+{4 * (KT - NQ) * M}"),
+               ("e", "xn+0"), ("etmp", 512), ("rsum", 512), ("kv", "absn+0"), ("Po", "absn+0"), ("dnr", "x+0"),
+               ("wsq", 4 * NTq), ("wso", 4 * KT), ("gw1", 4 * KT), ("wsg", 4 * c.FT), ("wsu", 4 * c.FT),
+               ("wsd", 4 * KT), ("gw2", 4 * KT), ("cs", 4 * 2 * M)] + QREGS
+    assert 4 * NG * M <= 4 * NTq * M
+    top = [("x", 4 * H), ("ones", 512), ("rot", 512), ("mask", 512)]
+    (L, sb, ns) = _fit(lambda sb_, ns_: _layout(regions, top, sb_, ns_))
+    assert (CT + 1) * 512 <= 4 * (KT - NQ) * M and 2 * CT * 512 <= 4 * KT * M, "cache does not fit SB"
+    outs = layers_outputs(c, K)
+    X = Ctx(c, L, sb, ns, len(names), len(outs) + (1 if dbg else 0))
+    P, ve, B, bk, R, SD = X.P, X.ve, X.B, X.bk, X.ring, X.SD
+    SD["kvo"] = SD["k2"]
+    tile = X.tile
+    groups = [(g0, min(GC, I - g0)) for g0 in range(0, I, GC)]
+    for l in range(K):
+        R.plan_rows(f"wcat#{l}", idx[f"wcat#{l}"], H, c.NC, GC)
+        R.plan_rows(f"wo#{l}", idx[f"wo#{l}"], NQ * D, H, GC)
+        for g0, ng in groups:
+            plan_sub(R, f"wg#{l}", idx[f"wg#{l}"], I, list(range(KT)), g0, ng)
+            plan_sub(R, f"wu#{l}", idx[f"wu#{l}"], I, list(range(KT)), g0, ng)
+            for h0 in range(0, H, DH):
+                plan_sub(R, f"wd#{l}", idx[f"wd#{l}"], H, list(range(g0 // 128, (g0 + ng) // 128)), h0, DH)
+    shared = ["ones", "rot", "mask", "cs"]
+    per_layer = ["wsq", "wso", "gw1", "wsg", "wsu", "wsd", "gw2"]
+    CW0, CWl = 16 * len(shared), 16 * len(per_layer)
+    kv_n, last_pv, d_y = [0], None, None
+    segs, dys = [0], []
+    for l in range(K):
+        nmx = lambda x: idx[f"{x}#{l}"]
+        # ---------------- attention half
+        if l == 0:
+            P.pe_wait(n.SEM_IDENT, 16)
+            a_x = X.to_tiles(L["x"], KT, L["xT"], 0, first_wait=(SD["x"], 16))
+            ext_x = (n.SEM_ACT, a_x)
+        else:
+            ext_x = None
+        P.pe_wait(SD["const"], CW0 + CWl * (l + 1))
+        d_xn = X.rms(L["xT"], L["xn"], L["gw1"], KT, 1, ext_x)
+        a_q, s_q = X.quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, reg="qs3")
+        if l > 0:
+            P.pe_wait(SD["kvo"], 32 * l)          # the previous layer's K/V rows have left PT / vnew
+        a_r = X.proj_rows(f"wcat#{l}", list(range(KT)), 0, c.NC, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7],
+                          (n.SEM_ACT, a_q), s_q, L["rowbuf"])
+        a_P = X.to_tiles(L["rowbuf"], NTq, L["PT"], 0, first_wait=(n.SEM_ACT, a_r))
+        X.colscale(L["PT"], L["wsq"], NTq, (n.SEM_ACT, a_P))
+        d_pt = ve.n
+        a_rot = None
+        for w0 in range(0, RT, 4):
+            bi = 1 if (w0 // 4) % 2 == 0 else 0
+            bk.claim(bi)
+            for t in range(w0, min(RT, w0 + 4)):
+                c_rot = P.pe_group([(L["rot"] + 0x1FC, tile(L["PT"], t))], (n.SEM_DVE, d_pt) if t == 0 else None,
+                                   128, 128, M, B[bi] + 4 * M * (t - w0), M, 3, False,
+                                   signal=t == min(RT, w0 + 4) - 1)
+            a_rot = P.act_op(B[bi], tile(L["PTr"], w0), (min(RT, w0 + 4) - w0) * M, n.F_COPY,
+                             wait=(n.SEM_PE, c_rot))
+            bk.read(bi, n.SEM_ACT, a_rot)
+        CS, SS = L["cs"], L["cs"] + 4 * M
+        ve.op(lambda wait=None, upd=None: tt3(L["PT"], flat(RT * M), CS, rep_m(M, RT), L["t1"], flat(RT * M),
+                                              n.ALU_MUL, wait, upd), ext=(n.SEM_ACT, a_rot))
+        ve.op(lambda wait=None, upd=None: tt3(L["PTr"], flat(RT * M), SS, rep_m(M, RT), L["t2"], flat(RT * M),
+                                              n.ALU_MUL, wait, upd))
+        ve.op(n.tensor_tensor, L["t1"], L["t2"], L["PT"], RT * M, n.ALU_ADD)
+        d_rope = ve.n
+        a_v = X.tiles_to_rows(tile(L["PT"], RT), VT, L["vnew"], 2, first_wait=(n.SEM_DVE, d_rope))
+        P.pool_items += n.dma(SD["kvo"], n.sbuf(tile(L["PT"], NQ)), (n.PART_STRIDE, 1, 128, 1),
+                              n.hbm(len(names) + 1 + 2 * l), (4 * NKV * M, 1, 128, 1), 4 * NKV * M,
+                              wait=(n.SEM_DVE, d_rope))
+        P.pool_items += n.dma(SD["kvo"], n.sbuf(L["vnew"]), (n.PART_STRIDE, 1, M, 1),
+                              n.hbm(len(names) + 2 + 2 * l), (4 * NKV * D, 1, M, 1), 4 * NKV * D,
+                              wait=(n.SEM_ACT, a_v))
+        KTB, VB = L["kv"], L["kv"] + 4 * CT * 128
+        e_of = lambda t: L["e"] + 512 * t
+        for j in range(NKV):
+            if CT:
+                w_ = (n.SEM_PE, last_pv) if last_pv else None
+                P.pool_items += n.dma(SD["kv"], n.hbm(nmx("kcT"), 4 * j * 128 * c.T0), (4 * c.T0, 1, 128, 1),
+                                      n.sbuf(KTB), (n.PART_STRIDE, 1, 128, 1), 4 * c.T0, wait=w_)
+                P.pool_items += n.dma(SD["kv"], n.hbm(nmx("vc"), 4 * j * c.T0 * D), (128 * 512, 512, CT, 128),
+                                      n.sbuf(VB), (512, n.PART_STRIDE, CT, 128), 512)
+                kv_n[0] += 2
+                P.pe_wait(SD["kv"], 16 * kv_n[0])
+            for h in range(j * G, (j + 1) * G):
+                ob_ = 5 + h % 2
+                keys = [(KTB + 512 * t, VB + 512 * t, False) for t in range(CT)] + \
+                    [(tile(L["PT"], NQ + j), L["vnew"] + 512 * j, True)]
+                a_e = None
+                for t, (kT, _, diag) in enumerate(keys):
+                    sb_ = (3, 4, 7)[(h * len(keys) + t) % 3]
+                    bk.claim(sb_)
+                    c_sc = P.pe_group([(kT + 0x1FC, tile(L["PT"], h))],
+                                      (n.SEM_DVE, d_rope) if (h == 0 and t == 0) else None, 128, 128, M,
+                                      B[sb_], M, 3, False)
+                    if diag:
+                        ve.op(n.tensor_tensor, B[sb_], L["mask"], L["etmp"], M, n.ALU_ADD, ext=(n.SEM_PE, c_sc))
+                        bk.read(sb_, n.SEM_DVE, ve.n)
+                        a_e = P.act_op(L["etmp"], e_of(t), M, n.F_EXP, wait=(n.SEM_DVE, ve.n))
+                    else:
+                        a_e = P.act_op(B[sb_], e_of(t), M, n.F_EXP, wait=(n.SEM_PE, c_sc))
+                        bk.read(sb_, n.SEM_ACT, a_e)
+                bk.claim(ob_)
+                P.pe_group([(L["ones"] + 0x1FC, e_of(t)) for t in range(len(keys))], (n.SEM_ACT, a_e),
+                           128, 128, M, B[ob_], M, 3, False)
+                if h == 0:
+                    P.pe_wait(n.SEM_ACT, a_v)
+                last_pv = P.pe_group([(vt + 0x1FC, e_of(t)) for t, (_, vt, _) in enumerate(keys)], None,
+                                     128, 128, M, B[ob_] + 512, M, 3, False)
+                ve.op(n.reciprocal, B[ob_], L["rsum"], M, ext=(n.SEM_PE, last_pv))
+                ve.op(n.tensor_tensor, B[ob_] + 512, L["rsum"], tile(L["o"], h), M, n.ALU_MUL)
+                bk.read(ob_, n.SEM_DVE, ve.n)
+        d_o = ve.n
+        a_q, s_o = X.quantize(L["o"], NQ, L["o8"], (n.SEM_DVE, d_o), 1, reg="qs2")
+        a_last = None
+        for g0 in range(0, H, GC):
+            nc_ = min(GC, H - g0)
+            a_r = X.proj_rows(f"wo#{l}", list(range(NQ)), g0, nc_, lambda h_: L["o8"] + M * h_, [2, 3, 4, 5, 6, 7],
+                              (n.SEM_ACT, a_q) if g0 == 0 else None, s_o, L["rowbuf"])
+            a_last = X.to_tiles(L["rowbuf"], nc_ // 128, tile(L["Po"], g0 // 128), 0, first_wait=(n.SEM_ACT, a_r))
+        X.colscale(L["Po"], L["wso"], KT, (n.SEM_ACT, a_last))
+        X.allreduce(L["Po"], L["Po"], 2 * l, (n.SEM_DVE, ve.n), KT)
+        ve.op(n.tensor_tensor, L["Po"], L["xT"], L["xT"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 1)))
+        # ---------------- MLP half (input h1^T in xT)
+        d_hn = X.rms(L["xT"], L["hn"], L["gw2"], KT, 1, None)
+        a_q, s_h = X.quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 1, reg="qs0")
+        first = True
+        for gi, (g0, ng) in enumerate(groups):
+            nt = ng // 128
+            a_g = X.proj_rows(f"wg#{l}", list(range(KT)), g0, ng, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5],
+                              (n.SEM_ACT, a_q) if gi == 0 else None, s_h, L["rowbuf"])
+            a_g = X.to_tiles(L["rowbuf"], nt, L["g"], 6, first_wait=(n.SEM_ACT, a_g))
+            a_u = X.proj_rows(f"wu#{l}", list(range(KT)), g0, ng, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5],
+                              None, s_h, L["rowbuf"])
+            a_u = X.to_tiles(L["rowbuf"], nt, L["u"], 7, first_wait=(n.SEM_ACT, a_u))
+            X.colscale(L["g"], L["wsg"] + 4 * (g0 // 128), nt, (n.SEM_ACT, a_g))
+            X.colscale(L["u"], L["wsu"] + 4 * (g0 // 128), nt, (n.SEM_ACT, a_u))
+            a_th = P.act_op(L["g"], L["absn"], nt * M, n.F_TANH, wait=(n.SEM_DVE, ve.n), scale=0.5)
+            ve.op(n.ts, L["absn"], L["absn"], nt * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5, ext=(n.SEM_ACT, a_th))
+            ve.op(n.tensor_tensor, L["absn"], L["g"], L["absn"], nt * M, n.ALU_MUL)
+            ve.op(n.tensor_tensor, L["absn"], L["u"], L["u"], nt * M, n.ALU_MUL)
+            a_qa, s_a = X.quantize(L["u"], nt, L["a8"], (n.SEM_DVE, ve.n), 7, reg=f"qs{1 + gi % 2}")
+            k0 = g0 // 128
+            for hh, h0 in enumerate(range(0, H, DH)):
+                a_d = X.proj_rows(f"wd#{l}", list(range(k0, k0 + nt)), h0, DH, lambda k: L["a8"] + M * (k - k0),
+                                  [0, 1, 2, 3, 4], (n.SEM_ACT, a_qa) if hh == 0 else None, s_a, L["rowbuf"])
+                if first:
+                    ve.op(n.ts, L["rowbuf"], L["dnr"] + 4 * h0, DH, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0,
+                          ext=(n.SEM_ACT, a_d))
+                else:
+                    ve.op(n.tensor_tensor, L["rowbuf"], L["dnr"] + 4 * h0, L["dnr"] + 4 * h0, DH, n.ALU_ADD,
+                          ext=(n.SEM_ACT, a_d))
+                P.pe_wait(n.SEM_DVE, ve.n)
+            first = False
+        a_dn = X.to_tiles(L["dnr"], KT, L["dn"], 0, first_wait=(n.SEM_DVE, ve.n))
+        X.colscale(L["dn"], L["wsd"], KT, (n.SEM_ACT, a_dn))
+        X.allreduce(L["dn"], L["dn"], 2 * l + 1, (n.SEM_DVE, ve.n), KT)
+        ve.op(n.tensor_tensor, L["dn"], L["xT"], L["xT"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 2)))
+        d_y = ve.n
+        segs.append(len(P.pool_items))
+        dys.append(d_y)
+    a_end = X.tiles_to_rows(L["xT"], KT, L["x"], 0, first_wait=(n.SEM_DVE, d_y))
+    # ---------------- Pool stream
+    pool = bytearray(n.PROLOGUE)
+    pool += n.dma(SD["x"], n.hbm(0), (4 * H, 1, M, 1), n.sbuf(L["x"]), (n.PART_STRIDE, 1, M, 1), 4 * H)
+    rbo = lambda i: 4 * int(np.prod(sh[i][1:]))
+    for nm in shared:
+        i = idx[f"{nm}#0"]
+        pool += n.dma(SD["const"], n.hbm(i), (rbo(i), 1, 128, 1), n.sbuf(L[nm]), (n.PART_STRIDE, 1, 128, 1), rbo(i))
+    for l in range(K):
+        gate = [(n.SEM_DVE, dys[l - 1]) if l else None]
+        for nm in per_layer:
+            i = idx[f"{nm}#{l}"]
+            w_, gate[0] = gate[0], None
+            pool += n.dma(SD["const"], n.hbm(i), (rbo(i), 1, 128, 1), n.sbuf(L[nm]), (n.PART_STRIDE, 1, 128, 1),
+                          rbo(i), wait=w_)
+        if l == 0:
+            for ch in R.chunks[:R.R]:
+                pool += R.dma(ch)
+        pool += P.pool_items[segs[l]:segs[l + 1]]
+    pool += n.dma(SD["y"], n.sbuf(L["x"]), (n.PART_STRIDE, 1, M, 1), n.hbm(len(names)), (4 * H, 1, M, 1), 4 * H,
+                  wait=(n.SEM_ACT, a_end))
+    off, total = 0, sum(nf for _, nf in dbg)
+    for name, nf in dbg:
+        pool += n.dma(SD["y"], n.sbuf(L[name]), (n.PART_STRIDE, 1, 128, 1), n.hbm(len(names) + len(outs), 4 * off),
+                      (4 * total, 1, 128, 1), 4 * nf, wait=(n.SEM_ACT, a_end))
+        off += nf
+    pool += n.slot(164, wait=(SD["y"], 16 * (1 + len(dbg))))[:32] + bytes(32)
+    pool += n.slot(164, wait=(SD["kvo"], 32 * K))[:32] + bytes(32)
+    sp_dma = {"#comment": "identity", "desc": [{
+        "from": "identity_0_sg0000", "from_dtype": "float32", "from_off": 0, "from_sizes": [512, 128],
+        "from_steps": [1, 512], "num_tiling_dimensions": 1, "op": "copy", "to": "SB", "to_dtype": "float32",
+        "to_off": n.IDENT, "to_sizes": [512, 128], "to_steps": [1, 262144]}],
+        "id": 0, "queue": "qSPSpillReload0", "semaphore": n.SEM_IDENT}
+    streams = {"PE0.bin": bytes(P.pe), "Activation0.bin": bytes(P.act), "DVE0.bin": bytes(ve.buf),
+               "Pool0.bin": bytes(pool), "SP0.bin": bytes(P.sp)}
+    return streams, sp_dma, dict(L=L, sh=sh, names=names, outs=outs, ring=(R.slot_bytes, R.R))
+
+
+def emit_layers(outdir, c: Cfg, K, name, dbg=()):
+    streams, sp_dma, info = build_layers(c, K, dbg)
+    assert max(len(v) for v in streams.values()) // 64 <= 65536, {k: len(v) // 64 for k, v in streams.items()}
+    outs = info["outs"] + ([(128, sum(nf for _, nf in dbg))] if dbg else [])
+    nb = 4 * 128 * c.KT * M
+    ccd = {"vvars": [(f"{name}_cc{i}", (i % 4) * ((nb + 4095) // 4096 * 4096), nb) for i in range(4 * K)],
+           "groups": [[0, 1]]}
+    return qr.container(outdir, streams, sp_dma, info["sh"], outs, name, act_set="exp", cc=ccd)
