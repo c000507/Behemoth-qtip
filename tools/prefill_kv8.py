@@ -359,7 +359,8 @@ class K8:
                     self.vdir(lambda wait=None, upd=None: n.ts(B[pvb], o_, D, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0,
                                                                wait=wait, upd=upd), (n.SEM_PE, cPV))
                 else:
-                    self.vdir(self.ttx(o_, flat(D), B[pvb], flat(D), o_, flat(D), n.ALU_ADD), (n.SEM_PE, cPV))
+                    # chain op (not vdir): it reads o_, which the rescale op above writes
+                    ve.op(self.ttx(o_, flat(D), B[pvb], flat(D), o_, flat(D), n.ALU_ADD), ext=(n.SEM_PE, cPV))
                 bk.read(pvb, n.SEM_DVE, ve.n)
             if ci["last"]:
                 ve.op(n.reciprocal, lr, rl, 1, ext=(n.SEM_PE, cPV) if single else None)

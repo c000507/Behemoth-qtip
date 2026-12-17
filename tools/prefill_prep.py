@@ -358,6 +358,13 @@ def post8attn(plan: Path, out: Path, T0: int, S: int):
             exp_o = Vd[j].astype(f64).T @ p                                 # [d, q]
             ob = o[:, h * M:(h + 1) * M]
             e_o.append(np.linalg.norm(ob - exp_o) / np.linalg.norm(exp_o))
+            if r == 0 and T0:
+                sc2 = np.where(kp <= qp, Kd[j].astype(f64) @ q, -np.inf)[T0:]
+                p2 = np.exp(sc2 - sc2.max(0)); p2 /= p2.sum(0)
+                cur_o = Vd[j][T0:].astype(f64).T @ p2
+                e_cur = np.linalg.norm(ob - cur_o) / np.linalg.norm(cur_o)
+                wc = np.exp(sc - sc.max(0))[:T0].sum(0) / np.exp(sc - sc.max(0)).sum(0)   # cache weight per query
+                print(f"  h{h:2d} err {e_o[-1]:.3e} vs cur-only {e_cur:.3e}  cache weight mean {wc.mean():.3f}")
         print(f"T0={T0} rank {r}: attention o rel err per head max {max(e_o):.3e} mean {np.mean(e_o):.3e} min {min(e_o):.3e}"
               f" | new K vs f32 {max(e_k):.3e} V {max(e_v):.3e} | o finite {np.isfinite(o).all()}")
 
