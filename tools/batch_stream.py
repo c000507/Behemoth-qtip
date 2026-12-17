@@ -101,6 +101,7 @@ class Cfg(bs.Cfg):
         self.TP = qr.tpad(M, self.RT)
         self.kv8, self.CH = kv8, CH
         self.NSLOT = KV8_SLOTS
+        self.alias = False        # all-reduce results in place (arA = Po, arB = dn), h1 / y in the residual tile xT
         self.b16 = set()          # bf16 transients: 'gu' (MLP g/u/th tiles), 'rms' (xn/hn), 'o' (attention output tiles)
         self.ar16 = False         # bf16 all-reduce payload (cast after the column scale, widened in the residual add)
         assert CH % 128 == 0
@@ -138,27 +139,33 @@ def layout(c: Cfg, slot_bytes, nslots):
               ("o0", 128), ("o1", 128), ("on", 128), ("mc0", 1), ("mc1", 1), ("mc2", 1), ("nb0", 1), ("nb1", 1),
               ("al0", 1), ("al1", 1), ("lc0", 1), ("lc1", 1), ("l0", 1), ("l1", 1), ("rl", 1), ("qm", 32 * M), ("kvabs", 256), ("amax", 2), ("ksc", 2), ("kinv", 2), ("nsk", 1), ("k8r", 32),
               ("v8r", 32)]
-    for name, size in (("sc", 1), ("xT", KT * M), ("sq", KT * M), ("xs", M), ("ms", M), ("r1", M),
-                       ("xn", KT * M // (2 if "rms" in c.b16 else 1)), ("hn", KT * M // (2 if "rms" in c.b16 else 1)), ("cs", 2 * c.TP), ("PT", NTq * M), ("PTr", RT * M), ("t1", RT * M),
-                       ("t2", RT * M), ("rq", RT * M), ("KT", 1 if c.kv8 else NKV * c.S), ("qb", NQ),
+    for name, size in (("sc", 1), ("xT", KT * M), ("sq", 0 if c.alias else KT * M), ("xs", M), ("ms", M), ("r1", M),
+                       ("xn", KT * M // (2 if "rms" in c.b16 else 1)), ("hn", KT * M // (2 if "rms" in c.b16 else 1)), ("cs", 2 * c.TP), ("PT", NTq * M), ("PTr", 0 if c.alias else RT * M), ("t1", 0 if c.alias else RT * M),
+                       ("t2", 0 if c.alias else RT * M), ("rq", RT * M), ("KT", 1 if c.kv8 else NKV * c.S), ("qb", NQ),
                        ("e", 1 if c.kv8 else NQ * ST), ("rs", NQ), ("p", 1 if c.kv8 else NQ * ST), ("oc", NQ), ("tmp", NQ), ("ob", NQ), ("o", NQ * M // (2 if "o" in c.b16 else 1)), ("Po", KT * M),
-                       ("arA", KT * M), ("h1", KT * M), ("g", FT * M // (2 if "gu" in c.b16 else 1)), ("u", FT * M // (2 if "gu" in c.b16 else 1)), ("th", FT * M // (2 if "gu" in c.b16 else 1)),
-                       ("dn", KT * M), ("arB", KT * M), ("y", KT * M), ("yo", c.H), ("kvo", 1 if c.kv8 else 2 * NKV * 128),
+                       ("arA", 0 if c.alias else KT * M), ("h1", 0 if c.alias else KT * M), ("g", FT * M // (2 if "gu" in c.b16 else 1)), ("u", FT * M // (2 if "gu" in c.b16 else 1)), ("th", FT * M // (2 if "gu" in c.b16 else 1)),
+                       ("dn", KT * M), ("arB", 0 if c.alias else KT * M), ("y", 0 if c.alias else KT * M), ("yo", c.H), ("kvo", 1 if c.kv8 else 2 * NKV * 128),
                        ("absn", NTX * M), ("cm", M), ("cmT", 128), ("gmax", 1), ("qi", 1),
                        ("dq", M), ("bcs", M), ("qs0", 1), ("qs1", 1), ("qs2", 1), ("qs3", 1),
                        ("xq8", KT * M // 4 + 1), ("o8", NQ * M // 4 + 1), ("hn8", KT * M // 4 + 1),
                        ("a8", FT * M // 4 + 1), ("wsq", NTq), ("wso", KT), ("wsg", FT), ("wsu", FT), ("wsd", KT),
-                       ("gw1", KT), ("gw2", KT), ("rowbuf", 512 * 6), ("ib", 8 if c.kv8 else 0),
+                       ("gw1", KT), ("gw2", KT), ("rowbuf", max(512 * 6, sum(_align(4 * z) for _, z in ex) // 4)), ("ib", 8 if c.kv8 else 0),
                        ("arS", KT * M // 2 if c.ar16 else 0)):
         lay[name] = s
         s += _align(4 * size)
+    if c.alias:
+        lay["arA"], lay["arB"], lay["h1"], lay["y"] = lay["Po"], lay["dn"], lay["xT"], lay["xT"]
+        # rope temporaries: PTr / t2 in the projection row buffer (free between the qkv projection and the attention),
+        # t1 = rq; the rms square scratch in the row buffer too
+        lay["PTr"] = lay["t2"] = lay["sq"] = lay["rowbuf"]
+        lay["t1"] = lay["rq"]
     # kv8 attention scratch aliases the projection row buffer (free between the qkv and o projections;
     # nothing in it lives across layers - the bf16 identity "ib" does, so it is outside)
     e_ = lay["rowbuf"]
     for name, size in ex:
         lay[name] = e_
         e_ += _align(4 * size)
-    assert e_ <= lay["rowbuf"] + 4 * 512 * 6, "kv8 scratch does not fit the row buffer"
+    assert e_ <= lay["rowbuf"] + 4 * max(512 * 6, sum(_align(4 * z) for _, z in ex) // 4), "kv8 scratch does not fit the row buffer"
     if s > top:
         raise ValueError(f"SB overflow: scratch to {s:#x}, operands from {top:#x} (M={M}, ring {slot_bytes}x{nslots})")
     lay["sb_free"] = top - s
@@ -188,7 +195,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
     M, KT, FT, RT, VT, NQ, NKV, ST, S, POS, G, H, I = (c.M, c.KT, c.FT, c.RT, c.VT, c.NQ, c.NKV, c.ST, c.S, c.POS,
                                                        c.G, c.H, c.I)
     NTq, NC = RT + VT, c.NC
-    assert 2 <= M <= 32 and 4 * M * RT <= n.BANK
+    assert 2 <= M <= 32
     assert c.kv8 or NKV * ST * 512 <= n.BANK
     NIN_ = nin(c)
     if c.kv8 and slot_bytes is None:      # 3 chunk slots if they fit next to the smallest ring, else 2
@@ -684,7 +691,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             if a_end is not None:
                 P.pe_wait(n.SEM_ACT, a_end)
             ve.op(n.ts, L["y"], L["xT"], KT * M, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0)
-            ext_x = None
+            ext_x = (SD["kv"], 16 * NW8 * l) if (c.alias and c.kv8) else None      # sq (row buffer) vs the append DMAs
         P.pe_wait(SD["ones"], CW * (l + 1))
         RB16 = BF if "rms" in B16 else gs.FP32
         d_xn = rms(L["xT"], L["xn"], L["gw1"], KT, 1, ext_x, RB16)
@@ -694,12 +701,16 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                    (n.SEM_ACT, a_q), s_q)
         colscale(L["PT"], L["wsq"], NTq, (n.SEM_ACT, a_P))
         d_pt = ve.n
-        bk.claim(1)
-        for t in range(RT):
-            c_rot = P.pe_group([(L["rot"] + 0x1FC, tile(L["PT"], t))], (n.SEM_DVE, d_pt) if t == 0 else None,
-                               128, 128, M, tile(B[1], t), M, 3, False, signal=t == RT - 1)
-        a_rot = P.act_op(B[1], L["PTr"], RT * M, n.F_COPY, wait=(n.SEM_PE, c_rot))
-        bk.read(1, n.SEM_ACT, a_rot)
+        per_rot = n.BANK // (4 * M)            # rope tiles per PSUM bank (waves through banks 1 / 0 beyond M = 25)
+        for w0 in range(0, RT, per_rot):
+            w1 = min(RT, w0 + per_rot)
+            bi = 1 if (w0 // per_rot) % 2 == 0 else 0
+            bk.claim(bi)
+            for t in range(w0, w1):
+                c_rot = P.pe_group([(L["rot"] + 0x1FC, tile(L["PT"], t))], (n.SEM_DVE, d_pt) if t == 0 else None,
+                                   128, 128, M, tile(B[bi], t - w0), M, 3, False, signal=t == w1 - 1)
+            a_rot = P.act_op(B[bi], tile(L["PTr"], w0), (w1 - w0) * M, n.F_COPY, wait=(n.SEM_PE, c_rot))
+            bk.read(bi, n.SEM_ACT, a_rot)
         CT, STb = L["cs"], L["cs"] + 4 * c.TP
         ve.op(n.tensor_tensor, L["PT"], CT, L["t1"], RT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_rot))
         ve.op(n.tensor_tensor, L["PTr"], STb, L["t2"], RT * M, n.ALU_MUL)
@@ -788,7 +799,8 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         P.pool_items += tp_allreduce(L["arS"] if c.ar16 else L["Po"], L["arA"], 2 * l, (n.SEM_DVE, ve.n))
         ve.op(ttx(L["arA"], flat(KT * M), L["xT"], flat(KT * M), L["h1"], flat(KT * M), n.ALU_ADD,
                   in_dt=0xA6 if c.ar16 else 0xAA), ext=(CC_IN, 16 * (2 * l + 1)))
-        d_hn = rms(L["h1"], L["hn"], L["gw2"], KT, 1, None, RB16)
+        d_hn = rms(L["h1"], L["hn"], L["gw2"], KT, 1, (SD["kv"], 16 * NW8 * (l + 1)) if (c.alias and c.kv8) else None,
+                   RB16)
         # ---------------- MLP
         GU = BF if "gu" in B16 else gs.FP32
         a_q, s_h = quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 7, RB16)

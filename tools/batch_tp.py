@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import batch_stream as bt  # noqa: E402
 AR16 = False
 B16 = ()
+ALIAS = False
 import neffchain_run  # noqa: E402
 import real_layer as rl  # noqa: E402
 from direct_plan import ChainPlan  # noqa: E402
@@ -46,7 +47,8 @@ def main(work: Path, B: int, L: int, K: int, NP: int | None = None, dbg=False, k
     c = bt.Cfg(B, kv8=kv8, CH=CH, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
     c.ar16 = AR16
     c.b16 = set(B16)
-    tag8 = ("kv8" if kv8 else "") + (f"c{ctx}h{CH}" if ctx else "") + ("ar16" if AR16 else "") + ("b" + "".join(sorted(B16)) if B16 else "")
+    c.alias = ALIAS
+    tag8 = ("kv8" if kv8 else "") + (f"c{ctx}h{CH}" if ctx else "") + ("ar16" if AR16 else "") + ("b" + "".join(sorted(B16)) if B16 else "") + ("al" if ALIAS else "")
     SHR = (3, 4, 12, 20) if ctx else ()
     p = ChainPlan(work / "plan")
     for mname in rl.MODULES + ("batch_stream.py", "batch_prep.py"):
@@ -120,6 +122,7 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     dbg_, kv8_ = "--dbg" in a, "--kv8" in a
     AR16 = "--ar16" in a
+    ALIAS = "--alias" in a
     B16 = tuple(x.split("=")[1].split(",") for x in a if x.startswith("--b16="))[0] if any(x.startswith("--b16=") for x in a) else ()
     kw = {k_[2:]: int(v_) for k_, v_ in (x.split("=") for x in a if x.startswith(("--ctx=", "--CH=")))}
     a = [x for x in a if not x.startswith("--")]

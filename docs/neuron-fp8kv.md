@@ -228,7 +228,71 @@ ranks identical. Kept as an option (default off); it frees no SB as built
 (arA/arB stay f32-sized), its value is the halved collective bytes for
 larger B.
 
-## 7. What is left (for a successor)
+## 7. Prefill with the fp8 cache and key streaming (branch neff-fp8kv-prefill)
+
+Builder `tools/prefill_kv8.py` (attention) hooked into `tools/prefill_stream.py` (`Cfg(kv8=True, S=cache capacity,
+MR=cache rows written)`, `build_layers`), runners `tools/prefill8_tp.py`, box-side `tools/prefill_prep.py`
+(prep8 / post8attn / prepchain8 / postchain8), handoff `tools/handoff_tp.py` (+ `batch_prep.py prep ... HANDDIR`,
+`posthand`).
+
+**Cache.** The prefill writes the decode kv8 layout (section 1, CHL = min(512, S)) for a single cache row, in place
+into four per-layer input tensors (`kc8 vc8 sk8 sv8`, MR copies of the row for tests): K^T codes + V codes + negated
+SK + SV. The new 128-row block is quantised on device (rows of k from the rope output by PE transposes, absmax / 224
+per (token, head) on the DVE, K^T codes = k^T tile x broadcast of 1/sk by a one-hot PE matmul from the [4, 128]
+scale row, V codes in row layout) and appended at T0 by 4 DMAs per layer. Nothing else leaves the graph (the f32 KN / VN
+outputs are gone).
+
+**Attention (queries on partitions).** Per (q head, chunk of <= 512 keys): PE scores [128 q, n] = bf16 q^T (stationary)
+x fp8 K^T (moving); DVE y = scores x SKb (SK row broadcast over the 128 queries by a one-hot f32 matmul, ACT copy to SB);
+running max as the min of the negated scores; ACT alpha = exp(nb_new - nb_old), p = exp(nb - y) -> bf16; PE bf16
+transposes; DVE pm = p^T x SV (bf16); PE PV = bf16 pm (stationary) x fp8 V (moving) -> [128 q, 128 d]; l = l alpha + sum p,
+o = o alpha + o_ps in SB (16 heads of state = 8 KB). Last chunk: o / l, PE transpose = the o-proj stationary tile.
+Chunk order: the block's own keys first (from the SB codes, causal mask added to y), then the HBM chunks
+(full 512-key blocks, then the partial block T0 % 512). Two SB chunk slots (4 DMAs each on one queue = one semaphore),
+next load issued after the last head's PV of the slot's chunk. The whole thing lives in the xn / absn / rowbuf regions
+that are dead during attention (0.9 KB of SB still free with the 12K x 4 weight ring, so no ring change).
+
+Device facts / bugs found:
+- A DVE op that reads what the previous DVE op wrote must be a chain op (carrier for the external wait). Using the
+  waits-on-PE-only form for `o += o_ps` right after the `o *= alpha` rescale gave a race: errors of 1e-2..1e-1 at the
+  heads that had an HBM chunk, fixed by the chain form (o rel err 1e-3 -> 3e-4..2e-3).
+- The one-hot f32 matmul with 4 contraction rows (LW rows = 4) works and is accurate enough for the scale broadcast.
+
+Attention check (1 layer, attention only, dbg o vs numpy on the device's own q and the cache the device holds incl. the
+new block; heads max / mean):
+
+| T0 | chunks | o rel err max / mean | new K / V vs f32 (fp8 error) |
+|---|---|---|---|
+| 0 | 1 (own block) | 1.9e-3 / 1.2e-3 | 2.6e-2 / 2.5e-2 |
+| 128 | own + partial 128 | 2.0e-3 / 8.9e-4 | 2.6e-2 / 2.5e-2 |
+| 640 | own + 512 + partial 128 | 2.0e-3 / 6.7e-4 | |
+| 2048 | own + 4 x 512 | 1.8e-3 / 5.5e-4 | |
+| 8192 | own + 16 x 512 | 2.0e-3 / 6.1e-4 | |
+
+Accuracy vs the f64 forward of the same 2176-token prompt, 40 layers, TP=2, chained 128-row blocks with the prefill's
+own fp8 cache (`prefill8_tp.py chain WORK 40 NB 5`; K = 5 layers per graph):
+
+| blocks | y rel-L2 mean per block | last row of the last block: logits rel-L2 / top-1 / top-5 / top-10 | cache K / V rel-L2 layer 0 / layer 39 (vs f64) |
+|---|---|---|---|
+| 4 (512 tokens) | 8.0 / 7.8 / 7.2 / 7.0e-2 | 9.6e-2 / == / 4 / 9 | 2.7e-2, 2.8e-2 / 4.1e-2, 6.4e-2 |
+| 16 (2048 tokens) | 8.0 .. 7.0 .. 8.7 / 10.0e-2 (block 15; one row 0.82) | 5.0e-2 / == / 5 / 10 (pos 2047) | 2.7e-2, 2.8e-2 / 4.4e-2, 6.7e-2 |
+
+(The f32-KV chain of docs/neuron-prefill.md lever 5a: 8.0 / 7.5 / 7.0 / 7.2e-2 for the first 4 blocks: the same.)
+
+**Prefill -> decode handoff** (`prefill8_tp.py chain /w 40 16 5 /home/ubuntu/work/handoff8`, then
+`handoff_tp.py /w 40 5`): 16 chained blocks = positions 0..2047 (the last row, position 2047, is the decode token: its
+cache slot is overwritten by the decode append), then the batch decode graph (B = 2 rows of the same prompt, S = 2048,
+POS = 2047, kv8 chunks of 512) reading the prefill's own cache tensors. vs the f64 forward (row 2047):
+
+| path | y rel-L2 | logits rel-L2 | top-1 | top-5 | top-10 | ref top1-top2 gap / ours |
+|---|---|---|---|---|---|---|
+| decode after prefill (this) | 6.8e-2 | **4.2e-2** | == | 5/5 | 10/10 | 0.295 / 0.522 |
+| the prefill's own row 127 of block 15 | 7.2e-2 | 5.0e-2 | == | 5/5 | 10/10 | 0.295 / 0.552 |
+
+Decode vs prefill rows: y rel-L2 5.4e-2, logits 2.7e-2. Ranks and both rows bit-identical. Decode step B = 2, S = 2048:
+51.79 ms.
+
+## 9. What is left (for a successor)
 
 - Step 3 conversions not done: g/u/th, xn/hn, PT/rq, o tiles to bf16 (all
   device paths verified: section 6). g/u/th alone frees 3 x FT*M*2 B per
