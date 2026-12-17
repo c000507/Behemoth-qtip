@@ -144,3 +144,23 @@ layers, the in-graph collectives) is not yet applied here.
 4. **bf16 all-reduce** (exact on device): 2.6 -> 1.3 MB per all-reduce.
 5. **Stream key tiles** for T0 > 2560; build the chained KV append (our
    own cache) and the chunk-size bit-consistency check.
+
+## 6. Levers (measured after each; 40 layers, 128-row block, logits vs f64, bit-exact re-run)
+
+| lever | T0 = 0 | T0 = 2048 | gain | notes |
+|---|---|---|---|---|
+| baseline: two graphs per layer | 98.5-100.4 ms, 1,275-1,299 tok/s | 107.1 ms, 1,195 tok/s | | |
+| (1) one graph per layer, K = 5 layers per graph (`build_layers`, `prefill_tp.py --K=5`) | **76.5 ms, 1,673 tok/s** (1.91 ms/layer) | **85.1 ms, 1,505 tok/s** (2.13 ms/layer) | -22 ms (-23 %) / -22 ms (-21 %) | outputs bit-identical to the two-graph runs and across re-runs; same logits as section 2 |
+
+(1) details:
+- h1 never leaves SB: the MLP half reads the attention half's residual tiles,
+  which removes one h1 rows transpose pair per layer, and layer l+1 reads y^T
+  in place.
+- The down-projection accumulator aliases the x-rows region, which is idle
+  between the first input and the last output; that makes the merged layout
+  fit (ring 12K x 4).
+- PE instructions: 8.0k per layer at T0 = 0 and 11.3k at T0 = 2048, so
+  K = 5 is 38.6k / 55.2k of the 65,536 stream.
+- The two graphs per layer cost 2.52 ms at one layer; merged it is 2.04 ms,
+  and 1.91 ms per layer at K = 5.
+- Engine for reference: 1.49 ms per layer per 128 rows.
