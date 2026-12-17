@@ -38,9 +38,11 @@ rm -f ./*.bin
 '''
 
 
-def main(work: Path, L: int = 40, combine=False):
+def main(work: Path, L: int = 40, combine=False, cc=False):
     if combine:
         return main_combine(work, L)
+    if cc:
+        return main_cc(work, L)
     c = b.Cfg(H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
     p = ChainPlan(work / "plan")
     for mname in rl.MODULES:
@@ -200,6 +202,65 @@ def main_combine(work: Path, L: int):
         print((out / "post.log").read_text())
 
 
+def main_cc(work: Path, L: int):
+    """One graph per core per layer with both all-reduces inside it
+    (block_stream tp_cc=True: runtime collectives, docs/neuron-collectives.md).
+    Layer l's input row is layer l-1's output on the same core (device
+    resident); the host only queues one concurrent launch pair per layer."""
+    c = b.Cfg(H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
+    p = ChainPlan(work / "plan")
+    for mname in rl.MODULES:
+        shutil.copy(rl.TOOLS / mname, p.root / mname)
+    sizes = {}
+    sh = b.in_shapes(c, fp8=True, gdev=True)
+    nT = p.neffs._get("tpcc", lambda d: b.emit(d, c, name="tpcc", fp8=True, gdev=True, tp_cc=True))
+    RB = 2 * c.H * 4                                     # [M, H] rows
+    KV = 2 * 2 * c.NKV * 128 * 4
+    p.lines.append("ccload 2")
+    for l in range(L):
+        for r in range(2):
+            p.lines.append(f"core {r}")
+            for i, s_ in enumerate(sh):
+                if i == 0 and l > 0:
+                    continue
+                nm = f"L{l}_r{r}_{i}"
+                nb = 4 * int(np.prod(s_))
+                sizes[nm] = nb
+                p.lines.append(f"buf {nm} {nb} {nm}.bin")
+            p.buf(f"Y{l}_{r}", RB)
+            p.buf(f"KV{l}_{r}", KV)
+    (p.root / "sizes.json").write_text(json.dumps(sizes))
+    for l in range(L):
+        p.lines.append("par on")
+        for r in range(2):
+            p.lines.append(f"core {r}")
+            ins = [f"L0_r{r}_0" if l == 0 else f"Y{l - 1}_{r}"] + [f"L{l}_r{r}_{i}" for i in range(1, len(sh))]
+            p.step(nT, [f"input{i}={nm}" for i, nm in enumerate(ins)], [f"output0=Y{l}_{r}", f"output1=KV{l}_{r}"])
+        p.lines.append("par off")
+    for r, nm in ((0, "YTP"), (1, "YTP1")):
+        p.lines.append(f"core {r}")
+        p.view(nm, f"Y{L - 1}_{r}", 0, c.H * 4)
+        p.out(nm)
+    (p.root / "pre.sh").write_text(PRE.format(L=L))
+    (p.root / "post.sh").write_text(POST.replace("stack-post . \"$1\"",
+                                                 "stack-post . \"$1\"\ncmp \"$1/YTP\" \"$1/YTP1\" && echo RANKS_IDENTICAL"))
+    p.write(iters=20, bench=0)
+    out = work / "out"
+    neffchain_run.run(p.root, out, timeout=300, pre_timeout=5400)
+    t = (out / "timing.txt").read_text().splitlines() if (out / "timing.txt").exists() else []
+    st = [float(x.split("avg")[1].split()[0]) for x in t if x.startswith("step") and "tpcc" in x]
+    chain = [x for x in t if x.startswith("chain")]
+    if st and chain:
+        tok = float(chain[0].split("avg")[1].split()[0])
+        pl = [max(st[i], st[i + 1]) for i in range(0, len(st), 2)]
+        print(f"L={L} TP=2 one graph per core per layer, 2 in-graph all-reduces: per token {tok / 1000:.2f} ms "
+              f"-> {1e6 / tok:.1f} tokens/s (layers only, batch 1)")
+        print(f"  per layer launch pair {np.mean(pl):.1f} us (slower core), measured {tok / L:.1f} us/layer")
+        print("  ", chain[0])
+    if (out / "post.log").exists():
+        print((out / "post.log").read_text())
+
+
 if __name__ == "__main__":
     a_ = [x for x in sys.argv[1:] if not x.startswith("--")]
-    main(Path(a_[0]), int(a_[1]) if len(a_) > 1 else 40, "--combine" in sys.argv)
+    main(Path(a_[0]), int(a_[1]) if len(a_) > 1 else 40, "--combine" in sys.argv, "--cc" in sys.argv)

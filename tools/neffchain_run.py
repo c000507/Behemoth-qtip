@@ -66,7 +66,9 @@ def ssm(script: str, timeout: int) -> tuple[str, str, str]:
             return "LocalTimeout", "", ""
 
 
-def run(plandir: Path, outdir: Path, timeout: int = 900) -> str:
+def run(plandir: Path, outdir: Path, timeout: int = 900, pre_timeout: int | None = None) -> str:
+    """timeout: the neffchain device run (and post.sh); pre_timeout: pre.sh (default = timeout)."""
+    pre_timeout = pre_timeout or timeout
     plandir, outdir = Path(plandir), Path(outdir)
     rid = time.strftime("%H%M%S") + "_" + uuid.uuid4().hex[:6]
     tgz = outdir.parent / f".{outdir.name}_{rid}.tgz"
@@ -99,7 +101,7 @@ if [ ! -x {BOXDIR}/neffchain ] || ! cmp -s neffchain.cpp {BOXDIR}/neffchain.cpp;
       -L/opt/aws/neuron/lib -lnrt -pthread -Wl,-rpath,/opt/aws/neuron/lib 2>&1 | tail -5
 fi
 mkdir -p out
-if [ -f plan/pre.sh ]; then (cd plan && timeout {timeout} bash pre.sh) > out/pre.log 2>&1; echo "pre rc=$?"; tail -5 out/pre.log; fi
+if [ -f plan/pre.sh ]; then (cd plan && timeout {pre_timeout} bash pre.sh) > out/pre.log 2>&1; echo "pre rc=$?"; tail -5 out/pre.log; fi
 NEFFCHAIN_VERBOSE=1 timeout {timeout} {BOXDIR}/neffchain plan/plan.txt out > stdout.txt 2> stderr.txt
 echo "rc=$?"
 cp stdout.txt stderr.txt out/ 2>/dev/null
@@ -109,7 +111,7 @@ U=$(echo {url_b64} | base64 -d)
 curl -sS -X PUT -T out.tgz "$U" >/dev/null && echo PUT_OK
 tail -c 6000 stdout.txt; tail -c 3000 stderr.txt
 """
-    status, so, se = ssm(script, timeout + 60)
+    status, so, se = ssm(script, timeout + pre_timeout + 120)
     print(f"[ssm {status}]")
     print(so[-8000:])
     if se.strip():

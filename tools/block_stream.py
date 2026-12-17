@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import block_synth as bs  # noqa: E402
 import nisa as n  # noqa: E402
 import qkv_rope_synth as qr  # noqa: E402
+import cc_synth as cc  # noqa: E402
 from block_synth import M, D, Cfg, _align  # noqa: E402,F401
 
 BLK = 512                      # bytes of one f32 128x128 block row (per partition)
@@ -230,7 +231,7 @@ def _proj_rows(self, w, KT, N, gcols, stat, banks, out_tile, rowbuf, first_wait=
 Prog.proj_rows = _proj_rows
 
 
-def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False, rows=False, combine=False):
+def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False, rows=False, combine=False, tp_cc=False):
     KT, FT, RT, VT, TP, QC = c.KT, c.FT, c.RT, c.VT, c.TP, c.QC
     KVB = c.NKV * c.ST
     top = n.IDENT
@@ -260,7 +261,8 @@ def layout(c: Cfg, slot_bytes, nslots, fp8=False, gdev=False, rows=False, combin
                        ("a8", FT * M // 4 + 1), ("erow", M), ("cmask", max(FT, KT, c.NQ) * M),
                        ("wsq", (RT + VT) * M), ("wso", KT * M), ("wsg", FT * M), ("wsu", FT * M),
                        ("wsd", KT * M)) if fp8 else ()) + ((("gw1", KT * M), ("gw2", KT * M)) if gdev else ()) + (
-                       (("rowbuf", 512 * 6),) if rows else ()) + ((("so", c.H), ("cmb", M)) if combine else ()):
+                       (("rowbuf", 512 * 6),) if rows else ()) + ((("so", c.H), ("cmb", M)) if combine else ()) + (
+                       (("arA", KT * M), ("arB", KT * M)) if tp_cc else ()):
         lay[name] = s
         s += _align(4 * size)
     if s > top:
@@ -309,7 +311,7 @@ def rows_select(c: Cfg, rows, min_blocks=None):
 
 
 def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gdev=False,
-          attn=True, mlp=True, rows="auto", rows_min_blocks=None, combine=False):
+          attn=True, mlp=True, rows="auto", rows_min_blocks=None, combine=False, tp_cc=False):
     """gdev: the rms weights g1/g2 are applied on device (inputs gw1/gw2 =
     [128, KT*M] tiles) instead of being folded into the weights - keeps real
     checkpoint fp8 codes untouched.
@@ -328,17 +330,23 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     # LW(6 rows) x MM(moving C [6, M] = [-I; I; I]) per k-tile yields the
     # combined x^T directly. The combined row is also an output ("state") so
     # the next graph can subtract it again.
+    # tp_cc: tensor parallel with the runtime collectives inside the graph
+    # (docs/neuron-collectives.md): the o-proj partial Po^T and the down-proj
+    # partial dn^T ([128, KT*M] f32 each) are DMAd SB -> virtual var, all-reduced
+    # (sum over ranks {0, 1}, PSEUDO_TRIGGER_COLLECTIVE2), DMAd back, and the
+    # residual adds use the sums: one graph = one whole TP layer per core.
+    assert not tp_cc or (attn and mlp and fp8 and not combine), "tp_cc: fp8 full layer only"
     rows = bool(ROWS)
     """slot_bytes/nslots default: the first of RING_CHOICES that fits SB
     (h2048 sweep, trn1: 32K x 4 = 913 us vs 40K x 3 = 953 us vs cc 898 us)."""
     if slot_bytes is None:
         for slot_bytes, nslots in RING_CHOICES:
             try:
-                layout(c, slot_bytes, nslots, fp8, gdev, rows, combine)
+                layout(c, slot_bytes, nslots, fp8, gdev, rows, combine, tp_cc)
                 break
             except ValueError:
                 continue
-    L = layout(c, slot_bytes, nslots, fp8, gdev, rows, combine)
+    L = layout(c, slot_bytes, nslots, fp8, gdev, rows, combine, tp_cc)
     cmax = cmax or (32 if fp8 else 8)
     KT, FT, RT, VT, NC, TP, QC, G, ST = c.KT, c.FT, c.RT, c.VT, c.NC, c.TP, c.QC, c.G, c.ST
     H, I, S, POS, NQ, NKV = c.H, c.I, c.S, c.POS, c.NQ, c.NKV
@@ -357,6 +365,24 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     GCOLS = 512 * 6                         # rows path: 6 PSUM banks of [M, 512] per group
     ring_sems = [n.SEM_DMA0 + 6 + i for i in range(nslots)]      # after x, kc, const, vc, y, kv
     assert ring_sems[-1] < 24
+    # tp_cc: SB -> virtual DMAs on queue CC_OUT, virtual -> SB on CC_IN (the
+    # last two of the 16 qPoolDynamic queues), completion sems CC_SEM, +1
+    CC_OUT, CC_IN = 22, 23
+    assert not tp_cc or ring_sems[-1] < CC_OUT
+    NIN_ = (20 if fp8 else 13) + (2 if gdev else 0) + (3 if combine else 0)
+    VV0 = NIN_ + 2 + 1                     # first virtual var id (after inputs and the 2 outputs)
+
+    def tp_allreduce(src, dst, k, wait):
+        """Pool items: SB [128, KT*M] f32 at src -> all-reduce -> SB dst; the
+        k-th collective of the graph (virtual vars VV0+2k, +1; sem CC_SEM+k)."""
+        rb = 4 * KT * M
+        b = n.dma(CC_OUT, n.sbuf(src), (n.PART_STRIDE, 1, 128, 1), cc.vaddr(VV0 + 2 * k), (rb, 1, 128, 1), rb,
+                  wait=wait)
+        b += cc.allreduce(cc.vaddr(VV0 + 2 * k), cc.vaddr(VV0 + 2 * k + 1), 128 * KT * M, upd=cc.CC_SEM + k,
+                          wait=(CC_OUT, 16 * (k + 1)))
+        b += n.dma(CC_IN, cc.vaddr(VV0 + 2 * k + 1), (rb, 1, 128, 1), n.sbuf(dst), (n.PART_STRIDE, 1, 128, 1), rb,
+                   wait=(cc.CC_SEM + k, 1))
+        return b
     ring = Ring(L["ring"], slot_bytes, nslots, ring_sems, cmax, es=1 if fp8 else 4)
     for w, idx, K, N in (("wcat", 1, H, NC), ("wo", 5, NQ * D, H), ("wg", 6, H, I), ("wu", 7, H, I),
                          ("wd", 8, I, H)):
@@ -529,7 +555,11 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
                               first_wait=(n.SEM_ACT, a_q), fp8=True)
             a_Pos = P.act_op(L["p_op"], L["Pos"], KT * M, n.F_COPY, wait=(n.SEM_PE, c_op), scale_ptr=s_o)
             ve.op(n.tensor_tensor, L["Pos"], L["wso"], L["Po"], KT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_Pos))
-            ve.op(n.tensor_tensor, L["Po"], L["xT"], L["h1"], KT * M, n.ALU_ADD)
+            if tp_cc:
+                P.pool_items += tp_allreduce(L["Po"], L["arA"], 0, (n.SEM_DVE, ve.n))
+                ve.op(n.tensor_tensor, L["arA"], L["xT"], L["h1"], KT * M, n.ALU_ADD, ext=(CC_IN, 16))
+            else:
+                ve.op(n.tensor_tensor, L["Po"], L["xT"], L["h1"], KT * M, n.ALU_ADD)
         else:
             c_op = P.proj("wo", NQ, KT, lambda h: tile(L["o"], h), lambda t: tile(L["p_op"], t),
                           first_wait=(n.SEM_DVE, d_o))
@@ -594,7 +624,11 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
                       n.ALU_ADD, ext=(n.SEM_ACT, a_dns) if sg_ == 1 else None)
             ve.op(n.tensor_tensor, L["dseg"], L["wsd"], L["dn"], KT * M, n.ALU_MUL,
                   ext=(n.SEM_ACT, a_dns) if NSEG == 1 else None)
-            ve.op(n.tensor_tensor, L["dn"], L["h1"], L["y"], KT * M, n.ALU_ADD)
+            if tp_cc:
+                P.pool_items += tp_allreduce(L["dn"], L["arB"], 1, (n.SEM_DVE, ve.n))
+                ve.op(n.tensor_tensor, L["arB"], L["h1"], L["y"], KT * M, n.ALU_ADD, ext=(CC_IN, 32))
+            else:
+                ve.op(n.tensor_tensor, L["dn"], L["h1"], L["y"], KT * M, n.ALU_ADD)
         else:
             c_dn = P.proj("wd", FT, KT, lambda f: tile(L["a"], f), lambda t: tile(L["p_dseg"], t),
                           first_wait=(n.SEM_DVE, d_a), kseg=KSEG, segstride=4 * M * KT)
@@ -710,7 +744,14 @@ def emit(outdir, c: Cfg, name="blockstream", fp8=False, dbg=(), gdev=False, **kw
     combine = kw.get("combine", False)
     outs = [(M, c.H), (M, 2 * c.NKV * 128)] + ([(M, c.H)] if combine else []) + \
         ([(128, sum(nf for _, nf in dbg))] if dbg else [])
-    return qr.container(outdir, streams, sp_dma, in_shapes(c, fp8, gdev, combine), outs, name, act_set="exp")
+    ccd = None
+    if kw.get("tp_cc"):
+        assert not dbg
+        nb = 4 * 128 * c.KT * M
+        ccd = {"vvars": [(f"{name}_cc{i}", i * ((nb + 4095) // 4096 * 4096), nb) for i in range(4)],
+               "groups": [[0, 1]]}
+    return qr.container(outdir, streams, sp_dma, in_shapes(c, fp8, gdev, combine), outs, name, act_set="exp",
+                        cc=ccd)
 
 
 # ------------------------------------------------------------------ fp8 host side

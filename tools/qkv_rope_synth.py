@@ -170,11 +170,15 @@ ACT_SETS = {
 }
 
 
-def container(outdir, streams, sp_dma, in_shapes, out_shape, name, act_set="sigmoid"):
+def container(outdir, streams, sp_dma, in_shapes, out_shape, name, act_set="sigmoid", cc=None, qsems=(8, 24)):
     """glm_synth.emit's container assembly, generalized to N inputs / K outputs.
     out_shape: one shape tuple, or a list of shape tuples (multi-output).
     act_set: "sigmoid" (sigmoid_and_others) or "exp" (exp_and_others: exp,
-    tanh, square, copy, identity)."""
+    tanh, square, copy, identity).
+    qsems: first semaphore of the qPoolDynamic / qSPSpillReload0 sets (16 each).
+    cc: collectives (docs/neuron-collectives.md): {"vvars": [(name, backing_off,
+    size)], "groups": [[0, 1]]} -> `virtual` vars (var ids right after the
+    outputs, in list order), cc_streams.num_streams = 1, replica_groups."""
     out_shapes = out_shape if isinstance(out_shape, list) else [out_shape]
     set_dir, set_name = ACT_SETS[act_set]
     out = Path(outdir)
@@ -210,22 +214,29 @@ def container(outdir, streams, sp_dma, in_shapes, out_shape, name, act_set="sigm
     for j, s in enumerate(out_shapes):
         var[f"output{j}"] = {"ops": [], "size": 4 * int(np.prod(s)), "type": "output",
                              "var_id": nin + 1 + j}
+    nv = 0
+    for vname, voff, vsize in (cc or {}).get("vvars", []):
+        nv += 1
+        var[vname] = {"backing_variable_off": voff, "fabric_path": "main", "ops": [], "size": vsize,
+                      "type": "virtual", "var_id": nin + nout + nv}
     var["identity_0_sg0000"] = {"alignment": 65536, "fabric_path": "main", "file_name": "identity_0_sg0000.npy",
-                                "ops": [], "size": 65536, "type": "file", "var_id": nin + nout + 1}
+                                "ops": [], "size": 65536, "type": "file", "var_id": nin + nout + nv + 1}
     var["DGETable0"] = {"list": list(range(1, nin + nout + 1)), "type": "dge-table",
-                        "var_id": nin + nout + 2}
+                        "var_id": nin + nout + nv + 2}
     queue = lambda owner, sems, dyn: dict(
         ({"dynamic_dma": {"SB_scratch_partition_offset": 0, "SB_scratch_partition_size": 16384}} if dyn else {}),
         fabric_path="main", num_queues=16, owner=owner, semaphore_set=sems, type="dynamic" if dyn else "data")
     d = {"#rank_world_size": 0, "act": "Activation0.json", "act_asm_dbg": [], "act_dbg": [],
-         "act_instr": "Activation0.bin", "cc_streams": {"num_streams": 0}, "debug_info": {}, "dma_dbg": [],
-         "dma_queue": {"qPoolDynamic": queue("pool", list(range(8, 24)), True),
-                       "qSPSpillReload0": queue("sp", list(range(24, 40)), False)},
+         "act_instr": "Activation0.bin", "cc_streams": {"num_streams": 1 if cc else 0}, "debug_info": {},
+         "dma_dbg": [],
+         "dma_queue": {"qPoolDynamic": queue("pool", list(range(qsems[0], qsems[0] + 16)), True),
+                       "qSPSpillReload0": queue("sp", list(range(qsems[1], qsems[1] + 16)), False)},
          "dve": "DVE0.json", "dve_asm_dbg": [], "dve_dbg": [], "dve_instr": "DVE0.bin",
          "fp8_conversion_config": {"emax_fp8_e4m3": 7, "emax_fp8_e5m2": 14, "fp8_range_extension": True,
                                    "fp8_sis": False, "fp8_sns": False, "ocp_sat": True},
          "name": "definition", "neff_features": [], "pe": "PE0.json", "pe_asm_dbg": [], "pe_dbg": [],
          "pe_instr": "PE0.bin", "pool": "Pool0.json", "pool_asm_dbg": [], "pool_dbg": [], "pool_instr": "Pool0.bin",
+         **({"replica_groups": [cc.get("groups", [[0, 1]])]} if cc else {}),
          "runtime_event_count": 12, "runtime_semaphore_count": 3, "sp": "SP0.json", "sp_asm_dbg": [], "sp_dbg": [],
          "sp_instr": "SP0.bin", "var": var, "version": "0.6"}
     (sg / "def.json").write_text(json.dumps(d, indent=1))

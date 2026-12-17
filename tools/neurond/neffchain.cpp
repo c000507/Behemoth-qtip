@@ -33,6 +33,7 @@
 //                                  containing ccload sets NEURON_RT_ROOT_COMM_ID
 //                                  (default 127.0.0.1:62128) and
 //                                  NEURON_RT_VISIBLE_CORES=0-(N-1) before nrt_init
+//   env NAME VALUE                 setenv before nrt_init (e.g. NEURON_RT_* knobs)
 //
 // Semantics: the chain runs once (warm), outputs are read, then the chain
 // is re-run N times for timing. Steps must therefore be idempotent (no
@@ -118,11 +119,15 @@ int main(int argc, char** argv) {
         while (std::getline(pf0, l0)) {
             std::stringstream ls0(l0);
             std::string k0, a0;
-            if ((ls0 >> k0 >> a0) && k0 == "ccload" && a0 != "off") {
+            if ((ls0 >> k0 >> a0) && k0 == "env") {
+                std::string v0;
+                ls0 >> v0;
+                setenv(a0.c_str(), v0.c_str(), 1);
+                std::fprintf(stderr, "env %s=%s\n", a0.c_str(), v0.c_str());
+            } else if (k0 == "ccload" && a0 != "off") {
                 setenv("NEURON_RT_ROOT_COMM_ID", "127.0.0.1:62128", 0);
                 std::string vc = "0-" + std::to_string(std::max(1, std::stoi(a0)) - 1);
                 setenv("NEURON_RT_VISIBLE_CORES", vc.c_str(), 0);
-                break;
             }
         }
     }
@@ -201,6 +206,8 @@ int main(int argc, char** argv) {
             }
             s.src = s.ldst[0];
             steps.push_back(std::move(s));
+        } else if (kw == "env") {
+            // handled by the pre-scan
         } else if (kw == "ccload") {
             std::string a;
             ls >> a;
