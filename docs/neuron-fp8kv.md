@@ -396,6 +396,14 @@ Result (same harness, `prefill8_tp.py time W 40 T0 K`, 128-row block, TP = 2, 40
 
 Accuracy is unchanged (below). **256 rows per weight pass was not built**; section 10.4 says why and what it would need.
 
+Accuracy of the final build (vs the f64 forward of the same prompt, `prefill8_tp.py chain W 40 16 5`, own fp8 cache, 16 chained blocks =
+2048 tokens, K = 5): **1,090.0 ms = 1,879 tok/s** (section 7: 1,248 ms = 1,641). y rel-L2 per block 8.4 / 7.6 / 6.9 / 6.8 / 6.9 / 7.0 / 7.0 / 7.0 /
+7.5 / 7.5 / 7.2 / 7.5 / 8.2 / 8.6 / 8.2 / 9.8e-2 (section 7: 7.0-10.0e-2); last row (pos 2047) logits rel-L2 3.1e-2, top-1 ==, top-5 5/5,
+top-10 9/10 (section 7: 5.0e-2, ==, 5, 10); cache K / V layer 39 rel-L2 4.4-4.9 / 6.8-8.6e-2 (section 7: 4.4 / 6.7e-2); ranks bit-identical.
+Handoff (`handoff_tp.py`, decode B = 2, S = 2048, POS = 2047 on the prefill's cache): logits rel-L2 9.7e-2, top-1 ==, top-5 5/5, top-10 10/10,
+y 8.2e-2 (section 7: 4.2e-2, ==, 5, 10; one prompt, the decode logits moved by the different fp8 rounding path of the cache; the prefill's own
+row 127 is better, 3.1e-2 against 5.0e-2); decode step 51.79 ms unchanged.
+
 ### 10.1 Profile (neuron-profile, 2-rank capture, rank 0; `prefill8_tp.py time W 40 T0 K - --prof`, `PWIN="a b [gaps]"`)
 
 Added `--prof` to the runner (capture + `deploy/neuron-reap/decode-prof/ana.py` + `tools/prefill_win.py`: instruction window and
