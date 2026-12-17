@@ -164,7 +164,13 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         SD[nm] = SD["const"]
     CW = 16 * len(consts)
     ring_sems = [n.SEM_DMA0 + 6 + i for i in range(nslots)]
-    assert ring_sems[-1] < CC_OUT
+    # one semaphore per KV slot: a DMA's completion arrives as 16 separate +1s,
+    # so a wait for ">= 16k" is only safe if no other DMA on that semaphore is in
+    # flight (two rows' cache DMAs on one semaphore let row 0 read a half-loaded
+    # cache)
+    SKV = {("kc", 0): SD["kc"], ("vc", 0): SD["vc"], ("kc", 1): n.SEM_DMA0 + 6 + nslots,
+           ("vc", 1): n.SEM_DMA0 + 7 + nslots}
+    assert SKV[("vc", 1)] < CC_OUT
     NINT = 1 + layers * (NIN - 1)
     VV0 = NINT + 1 + layers + (1 if dbg else 0) + 1     # after inputs and outputs (y, kv x layers, dbg)
     hx = lambda l_, i: i if i == 0 else 1 + l_ * (NIN - 1) + (i - 1)
@@ -303,7 +309,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                     wait=(cc.CC_SEM + k, 1))
         return b_
 
-    kv_dmas = {"kc": 0, "vc": 0}
+    kv_dmas = {k_: 0 for k_ in SKV}
     slot_pe = {}                         # (kind, slot) -> PE count after its last consumer
 
     def kv_load(kind, l, b):
@@ -311,10 +317,11 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         wait = (n.SEM_PE, slot_pe[(kind, sl)]) if (kind, sl) in slot_pe else None
         rb = 512
         off = b * NKV * S * rb
-        P.pool_items += n.dma(SD[kind], n.hbm(hx(l, 3 if kind == "kc" else 4), off), (128 * rb, rb, NKV * S // 128, 128),
+        sem = SKV[(kind, sl)]
+        P.pool_items += n.dma(sem, n.hbm(hx(l, 3 if kind == "kc" else 4), off), (128 * rb, rb, NKV * S // 128, 128),
                               n.sbuf(L[f"{kind}{sl}"]), (rb, n.PART_STRIDE, NKV * S // 128, 128), rb, wait=wait)
-        kv_dmas[kind] += 1
-        return L[f"{kind}{sl}"], 16 * kv_dmas[kind]
+        kv_dmas[(kind, sl)] += 1
+        return L[f"{kind}{sl}"], (sem, 16 * kv_dmas[(kind, sl)])
 
     segs, dys, aends = [0], [], []
     a_end = None
@@ -353,8 +360,10 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         for b in range(M):
             kb_, ab_ = (2, 4) if b % 2 == 0 else (3, 5)
             kc_sl, kc_w = kv_load("kc", l, b)
-            P.pe_wait(SD["kc"], kc_w)
+            P.pe_wait(*kc_w)
             bk.claim(kb_)
+            if b == 0:
+                P.pe_wait(n.SEM_DVE, d_rope)      # so that the k inserts below only need to wait on ACT
             for q_ in range(NKV * ST):
                 c_KT = P.pe_group([(kc_sl + 512 * q_ + 0x1FC, ID)], None, 128, 128, 128, B[kb_] + 512 * q_,
                                   128, 2, True, signal=q_ == NKV * ST - 1)
@@ -362,8 +371,11 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             a_KT = P.act_op(B[kb_], L["KT"], NKV * S, n.F_COPY, wait=(n.SEM_PE, c_KT))
             bk.read(kb_, n.SEM_ACT, a_KT)
             for j in range(NKV):
+                # wait for the K^T copy to complete: ACT has no write-after-write
+                # interlock, and the copy also writes column POS (row 0 intermittently
+                # lost its new key without this)
                 a_kins = P.act_op(tile(L["rq"], NQ + j) + 4 * b, L["KT"] + 4 * (j * S + POS), 1, n.F_COPY,
-                                  wait=(n.SEM_DVE, d_rope) if j == 0 else None)
+                                  wait=(n.SEM_ACT, a_KT) if j == 0 else None)
             ve.op(lambda wait=None, upd=None, b=b: ts3(L["rq"] + 4 * b, ((M, 1, 1), (NQ, 1, 1)), L["qb"], flat(NQ),
                                                        n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, wait, upd))
             P.pe_wait(n.SEM_DVE, ve.n)
@@ -391,7 +403,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                           n.ALU_MUL)
             d_p = ve.n
             vc_sl, vc_w = kv_load("vc", l, b)
-            P.pe_wait(SD["vc"], vc_w)
+            P.pe_wait(*vc_w)
             P.pe_wait(SD["sel"], CW * (l + 1))
             for j in range(NKV):
                 c_pv = P.pe_group([(blk(vc_sl, j, st) + 0x1FC, L["p"] + sc(j, st)) for st in range(ST)],
