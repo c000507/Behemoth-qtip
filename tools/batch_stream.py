@@ -101,6 +101,7 @@ class Cfg(bs.Cfg):
         self.TP = qr.tpad(M, self.RT)
         self.kv8, self.CH = kv8, CH
         self.NSLOT = KV8_SLOTS
+        self.b16 = set()          # bf16 transients: 'gu' (MLP g/u/th tiles), 'rms' (xn/hn), 'o' (attention output tiles)
         self.ar16 = False         # bf16 all-reduce payload (cast after the column scale, widened in the residual add)
         assert CH % 128 == 0
 
@@ -138,10 +139,10 @@ def layout(c: Cfg, slot_bytes, nslots):
               ("al0", 1), ("al1", 1), ("lc0", 1), ("lc1", 1), ("l0", 1), ("l1", 1), ("rl", 1), ("qm", 32 * M), ("kvabs", 256), ("amax", 2), ("ksc", 2), ("kinv", 2), ("nsk", 1), ("k8r", 32),
               ("v8r", 32)]
     for name, size in (("sc", 1), ("xT", KT * M), ("sq", KT * M), ("xs", M), ("ms", M), ("r1", M),
-                       ("xn", KT * M), ("hn", KT * M), ("cs", 2 * c.TP), ("PT", NTq * M), ("PTr", RT * M), ("t1", RT * M),
+                       ("xn", KT * M // (2 if "rms" in c.b16 else 1)), ("hn", KT * M // (2 if "rms" in c.b16 else 1)), ("cs", 2 * c.TP), ("PT", NTq * M), ("PTr", RT * M), ("t1", RT * M),
                        ("t2", RT * M), ("rq", RT * M), ("KT", 1 if c.kv8 else NKV * c.S), ("qb", NQ),
-                       ("e", 1 if c.kv8 else NQ * ST), ("rs", NQ), ("p", 1 if c.kv8 else NQ * ST), ("oc", NQ), ("tmp", NQ), ("ob", NQ), ("o", NQ * M), ("Po", KT * M),
-                       ("arA", KT * M), ("h1", KT * M), ("g", FT * M), ("u", FT * M), ("th", FT * M),
+                       ("e", 1 if c.kv8 else NQ * ST), ("rs", NQ), ("p", 1 if c.kv8 else NQ * ST), ("oc", NQ), ("tmp", NQ), ("ob", NQ), ("o", NQ * M // (2 if "o" in c.b16 else 1)), ("Po", KT * M),
+                       ("arA", KT * M), ("h1", KT * M), ("g", FT * M // (2 if "gu" in c.b16 else 1)), ("u", FT * M // (2 if "gu" in c.b16 else 1)), ("th", FT * M // (2 if "gu" in c.b16 else 1)),
                        ("dn", KT * M), ("arB", KT * M), ("y", KT * M), ("yo", c.H), ("kvo", 1 if c.kv8 else 2 * NKV * 128),
                        ("absn", NTX * M), ("cm", M), ("cmT", 128), ("gmax", 1), ("qi", 1),
                        ("dq", M), ("bcs", M), ("qs0", 1), ("qs1", 1), ("qs2", 1), ("qs3", 1),
@@ -234,12 +235,27 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
     bk = Banks(P)
     ID = n.IDENT
     tile = lambda base, t: base + 4 * M * t
+    B16 = c.b16
+    BF = 6
+
+    def pdt(ins, i32=None, i33=None, i12=None, i13=None):
+        b_ = bytearray(ins)
+        if i32 is not None:
+            b_[32] = i32
+        if i33 is not None:
+            b_[33] = i33
+        if i12 is not None:
+            b_[12] = i12
+        if i13 is not None:
+            b_[13] = i13
+        return bytes(b_)
     blk = lambda base, j, st: base + 512 * (j * ST + st)
 
-    def to_tiles(src_row, nt, dst, bank, first_wait=None):
+    def to_tiles(src_row, nt, dst, bank, first_wait=None, odt=gs.FP32):
         """row-layout [M, 128 * nt] (SB, 512 B per 128 columns) -> [128, nt*M]
-        tiles at dst, transposing in waves through PSUM bank `bank`."""
+        tiles at dst, transposing in waves through PSUM bank `bank`. odt = bf16: the tiles are bf16 (2 * M B each)."""
         per = n.BANK // (4 * M)
+        es = 2 if odt == BF else 4
         a = None
         for w0 in range(0, nt, per):
             w1 = min(nt, w0 + per)
@@ -247,11 +263,17 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             for tt in range(w0, w1):
                 cpe = P.pe_group([(src_row + 512 * tt + 0x1FC, ID)], first_wait if tt == 0 else None,
                                  M, 128, M, B[bank] + 4 * M * (tt - w0), M, 2, True, signal=tt == w1 - 1)
-            a = P.act_op(B[bank], tile(dst, w0), (w1 - w0) * M, n.F_COPY, wait=(n.SEM_PE, cpe))
+            if odt == BF:
+                P.act += pdt(n.act(B[bank], dst + es * M * w0, (w1 - w0) * M, n.F_COPY, wait=(n.SEM_PE, cpe),
+                                   upd=n.SEM_ACT), i33=BF)
+                P.c["act"] += 1
+                a = P.c["act"]
+            else:
+                a = P.act_op(B[bank], tile(dst, w0), (w1 - w0) * M, n.F_COPY, wait=(n.SEM_PE, cpe))
             bk.read(bank, n.SEM_ACT, a)
         return a
 
-    def proj(w, KTp, N, stat, banks6, dst, stage, first_wait, qs):
+    def proj(w, KTp, N, stat, banks6, dst, stage, first_wait, qs, odt=gs.FP32):
         """weights-moving fp8 projection: dst [128, (N/128)*M] tiles = (A W) with
         the per-row act scale applied (ws column scales applied by the caller)."""
         R = ring
@@ -289,20 +311,28 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                           scale_ptr=qs)
             for j in range(len(runs)):
                 bk.read(banks6[j], n.SEM_ACT, ar)
-            a = to_tiles(L["rowbuf"], ncols // 128, tile(dst, g0 // 128), stage, first_wait=(n.SEM_ACT, ar))
+            a = to_tiles(L["rowbuf"], ncols // 128, dst + (2 if odt == BF else 4) * M * (g0 // 128), stage,
+                         first_wait=(n.SEM_ACT, ar), odt=odt)
         return a
 
     qcount = [0]
 
-    def quantize(A, NT, dst8, ext, bank):
+    def quantize(A, NT, dst8, ext, bank, adt=gs.FP32):
         """per-row fp8 quantization of A [128, NT*M] -> dst8 (bytes); returns
         (ACT count of the cast, SB address of the per-row scales s_m on
         partitions 0..M-1)."""
         qs = L[f"qs{qcount[0] % 4}"]
         qcount[0] += 1
         k = NT * M
-        ve.op(n.ts, A, L["absn"], k, n.ALU_MUL, -1.0, n.ALU_BYPASS, 0.0, ext=ext)
-        ve.op(n.tensor_tensor, A, L["absn"], L["absn"], k, n.ALU_MAX)        # |A|, in place
+        bf_ = adt == BF
+        if bf_:
+            ve.op(lambda wait=None, upd=None: pdt(n.ts(A, L["absn"], k, n.ALU_MUL, -1.0, n.ALU_BYPASS, 0.0, wait=wait,
+                                                       upd=upd), i32=BF), ext=ext)
+            ve.op(lambda wait=None, upd=None: pdt(n.tensor_tensor(A, L["absn"], L["absn"], k, n.ALU_MAX, wait=wait,
+                                                                  upd=upd), i12=0xA6))
+        else:
+            ve.op(n.ts, A, L["absn"], k, n.ALU_MUL, -1.0, n.ALU_BYPASS, 0.0, ext=ext)
+            ve.op(n.tensor_tensor, A, L["absn"], L["absn"], k, n.ALU_MAX)        # |A|, in place
         # per-row max over the NT tiles: pairwise max tree over contiguous tile
         # blocks (a strided TENSOR_REDUCE ignored its step on device)
         nt = NT
@@ -321,19 +351,20 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         c2 = P.pe_group([(L["ones"] + 0x1FC, L["dq"])], (n.SEM_ACT, a2), M, 128, M, B[bank] + 512, M, 3, False)
         a3 = P.act_op(B[bank] + 512, L["bcs"], M, n.F_COPY, wait=(n.SEM_PE, c2))
         bk.read(bank, n.SEM_ACT, a3)
-        ve.op(lambda wait=None, upd=None: tt3(A, flat(k), L["bcs"], rep_m(M, NT), L["absn"], flat(k), n.ALU_MUL,
-                                              wait, upd), ext=(n.SEM_ACT, a3))
+        ve.op(lambda wait=None, upd=None: pdt(tt3(A, flat(k), L["bcs"], rep_m(M, NT), L["absn"], flat(k), n.ALU_MUL,
+                                                  wait, upd), i12=0xA6 if bf_ else None), ext=(n.SEM_ACT, a3))
         cast = bytearray(n.act(L["absn"], dst8, k, n.F_COPY, upd=n.SEM_ACT, wait=(n.SEM_DVE, ve.n)))
         cast[33] = FP8
         P.act += cast
         P.c["act"] += 1
         return P.c["act"], qs
 
-    def colscale(dst, ws, NT, ext):
-        ve.op(lambda wait=None, upd=None: tt3(dst, flat(NT * M), ws, rep_t(M, NT), dst, flat(NT * M), n.ALU_MUL,
-                                              wait, upd), ext=ext)
+    def colscale(dst, ws, NT, ext, dt=gs.FP32):
+        ve.op(lambda wait=None, upd=None: pdt(tt3(dst, flat(NT * M), ws, rep_t(M, NT), dst, flat(NT * M), n.ALU_MUL,
+                                                  wait, upd), i12=0xA6 if dt == BF else None,
+                                              i13=BF if dt == BF else None), ext=ext)
 
-    def rms(src, dst, gw, NT, bank, ext):
+    def rms(src, dst, gw, NT, bank, ext, odt=gs.FP32):
         ve.op(n.tensor_tensor, src, src, L["sq"], NT * M, n.ALU_MUL, ext=ext)
         bk.claim(bank)
         cx = P.pe_group([(L["ones"] + 0x1FC, tile(L["sq"], kt)) for kt in range(NT)], (n.SEM_DVE, ve.n),
@@ -341,10 +372,12 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         am = P.act_op(B[bank], L["ms"], M, n.F_COPY, wait=(n.SEM_PE, cx), scale=1.0 / H, bias=c.eps)
         bk.read(bank, n.SEM_ACT, am)
         pr = P.pool_rsqrt(L["ms"], L["r1"], M, wait=(n.SEM_ACT, am))
-        ve.op(lambda wait=None, upd=None: tt3(src, flat(NT * M), L["r1"], rep_m(M, NT), dst, flat(NT * M), n.ALU_MUL,
-                                              wait, upd), ext=(n.SEM_POOL, pr))
-        ve.op(lambda wait=None, upd=None: tt3(dst, flat(NT * M), gw, rep_t(M, NT), dst, flat(NT * M), n.ALU_MUL,
-                                              wait, upd))
+        ve.op(lambda wait=None, upd=None: pdt(tt3(src, flat(NT * M), L["r1"], rep_m(M, NT), dst, flat(NT * M),
+                                                  n.ALU_MUL, wait, upd), i13=BF if odt == BF else None),
+              ext=(n.SEM_POOL, pr))
+        ve.op(lambda wait=None, upd=None: pdt(tt3(dst, flat(NT * M), gw, rep_t(M, NT), dst, flat(NT * M), n.ALU_MUL,
+                                                  wait, upd), i12=0xA6 if odt == BF else None,
+                                              i13=BF if odt == BF else None))
         return ve.n
 
     def tp_allreduce(src, dst, k, wait):
@@ -619,8 +652,12 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                 bk.claim(X)
                 cE = P.pe_group([(L["on"] + 0x1FC, ID)], (n.SEM_ACT, a_on), NQ, 128, NQ, B[X] + 1536, NQ, 2, True)
                 # scatter [128 d, NQ] into the o tiles (column h * M + b) with a strided ACT write
-                b_ = bytearray(n.act(B[X] + 1536, L["o"] + 4 * b, NQ, n.F_COPY, wait=(n.SEM_PE, cE), upd=n.SEM_ACT))
-                gs._pattern(b_, 48, L["o"] + 4 * b, NQ, step=M)
+                ob16 = "o" in B16
+                b_ = bytearray(n.act(B[X] + 1536, L["o"] + (2 if ob16 else 4) * b, NQ, n.F_COPY, wait=(n.SEM_PE, cE),
+                                     upd=n.SEM_ACT))
+                gs._pattern(b_, 48, L["o"] + (2 if ob16 else 4) * b, NQ, step=M)
+                if ob16:
+                    b_[33] = BF16
                 P.act += b_
                 P.c["act"] += 1
                 bk.read(X, n.SEM_ACT, P.c["act"])
@@ -649,9 +686,10 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             ve.op(n.ts, L["y"], L["xT"], KT * M, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0)
             ext_x = None
         P.pe_wait(SD["ones"], CW * (l + 1))
-        d_xn = rms(L["xT"], L["xn"], L["gw1"], KT, 1, ext_x)
+        RB16 = BF if "rms" in B16 else gs.FP32
+        d_xn = rms(L["xT"], L["xn"], L["gw1"], KT, 1, ext_x, RB16)
         # ---------------- qkv (rows) + rope
-        a_q, s_q = quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1)
+        a_q, s_q = quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, RB16)
         a_P = proj(wn("wcat", l), KT, NC, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7], L["PT"], 0,
                    (n.SEM_ACT, a_q), s_q)
         colscale(L["PT"], L["wsq"], NTq, (n.SEM_ACT, a_P))
@@ -741,7 +779,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                                                            n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, wait, upd))
         d_o = ve.n
         # ---------------- o-proj + all-reduce + residual, rms2
-        a_q, s_o = quantize(L["o"], NQ, L["o8"], (n.SEM_DVE, d_o), 1)
+        a_q, s_o = quantize(L["o"], NQ, L["o8"], (n.SEM_DVE, d_o), 1, BF if "o" in B16 else gs.FP32)
         a_P = proj(wn("wo", l), NQ, H, lambda h: L["o8"] + M * h, [2, 3, 4, 5, 6, 7], L["Po"], 0,
                    (n.SEM_ACT, a_q), s_o)
         colscale(L["Po"], L["wso"], KT, (n.SEM_ACT, a_P))
@@ -750,18 +788,31 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         P.pool_items += tp_allreduce(L["arS"] if c.ar16 else L["Po"], L["arA"], 2 * l, (n.SEM_DVE, ve.n))
         ve.op(ttx(L["arA"], flat(KT * M), L["xT"], flat(KT * M), L["h1"], flat(KT * M), n.ALU_ADD,
                   in_dt=0xA6 if c.ar16 else 0xAA), ext=(CC_IN, 16 * (2 * l + 1)))
-        d_hn = rms(L["h1"], L["hn"], L["gw2"], KT, 1, None)
+        d_hn = rms(L["h1"], L["hn"], L["gw2"], KT, 1, None, RB16)
         # ---------------- MLP
-        a_q, s_h = quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 7)
-        proj(wn("wg", l), KT, I, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5], L["g"], 6, (n.SEM_ACT, a_q), s_h)
-        a_u = proj(wn("wu", l), KT, I, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5], L["u"], 7, None, s_h)
-        colscale(L["g"], L["wsg"], FT, (n.SEM_ACT, a_u))
-        colscale(L["u"], L["wsu"], FT, None)
-        a_th = P.act_op(L["g"], L["th"], FT * M, n.F_TANH, wait=(n.SEM_DVE, ve.n), scale=0.5)
-        ve.op(n.ts, L["th"], L["th"], FT * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5, ext=(n.SEM_ACT, a_th))
-        ve.op(n.tensor_tensor, L["th"], L["g"], L["th"], FT * M, n.ALU_MUL)
-        ve.op(n.tensor_tensor, L["th"], L["u"], L["th"], FT * M, n.ALU_MUL)
-        a_q, s_a = quantize(L["th"], FT, L["a8"], (n.SEM_DVE, ve.n), 7)
+        GU = BF if "gu" in B16 else gs.FP32
+        a_q, s_h = quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 7, RB16)
+        proj(wn("wg", l), KT, I, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5], L["g"], 6, (n.SEM_ACT, a_q), s_h, GU)
+        a_u = proj(wn("wu", l), KT, I, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5], L["u"], 7, None, s_h, GU)
+        colscale(L["g"], L["wsg"], FT, (n.SEM_ACT, a_u), GU)
+        colscale(L["u"], L["wsu"], FT, None, GU)
+        if GU == BF:
+            P.act += pdt(n.act(L["g"], L["th"], FT * M, n.F_TANH, wait=(n.SEM_DVE, ve.n), upd=n.SEM_ACT, scale=0.5),
+                         i32=0xA6, i33=BF)
+            P.c["act"] += 1
+            a_th = P.c["act"]
+            ve.op(lambda wait=None, upd=None: pdt(n.ts(L["th"], L["th"], FT * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5,
+                                                       wait=wait, upd=upd), i32=BF, i33=BF), ext=(n.SEM_ACT, a_th))
+            ve.op(lambda wait=None, upd=None: pdt(n.tensor_tensor(L["th"], L["g"], L["th"], FT * M, n.ALU_MUL,
+                                                                  wait=wait, upd=upd), i12=0x66, i13=BF))
+            ve.op(lambda wait=None, upd=None: pdt(n.tensor_tensor(L["th"], L["u"], L["th"], FT * M, n.ALU_MUL,
+                                                                  wait=wait, upd=upd), i12=0x66, i13=BF))
+        else:
+            a_th = P.act_op(L["g"], L["th"], FT * M, n.F_TANH, wait=(n.SEM_DVE, ve.n), scale=0.5)
+            ve.op(n.ts, L["th"], L["th"], FT * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5, ext=(n.SEM_ACT, a_th))
+            ve.op(n.tensor_tensor, L["th"], L["g"], L["th"], FT * M, n.ALU_MUL)
+            ve.op(n.tensor_tensor, L["th"], L["u"], L["th"], FT * M, n.ALU_MUL)
+        a_q, s_a = quantize(L["th"], FT, L["a8"], (n.SEM_DVE, ve.n), 7, GU)
         a_d = proj(wn("wd", l), FT, H, lambda f: L["a8"] + M * f, [0, 1, 2, 3, 4, 5], L["dn"], 6, (n.SEM_ACT, a_q),
                    s_a)
         colscale(L["dn"], L["wsd"], KT, (n.SEM_ACT, a_d))
@@ -857,8 +908,8 @@ def in_shapes(c: Cfg, layers=1):
 
 def dbg_regions(c: Cfg):
     M, KT, FT, NQ, NTq = c.M, c.KT, c.FT, c.NQ, c.RT + c.VT
-    return [("xT", KT * M), ("xn", KT * M), ("PT", NTq * M), ("rq", c.RT * M), ("o", NQ * M), ("Po", KT * M),
-            ("h1", KT * M), ("hn", KT * M), ("g", FT * M), ("u", FT * M), ("th", FT * M), ("dn", KT * M),
+    return [("xT", KT * M), ("xn", KT * M // (2 if "rms" in c.b16 else 1)), ("PT", NTq * M), ("rq", c.RT * M), ("o", NQ * M // (2 if "o" in c.b16 else 1)), ("Po", KT * M),
+            ("h1", KT * M), ("hn", KT * M // (2 if "rms" in c.b16 else 1)), ("g", FT * M // (2 if "gu" in c.b16 else 1)), ("u", FT * M // (2 if "gu" in c.b16 else 1)), ("th", FT * M // (2 if "gu" in c.b16 else 1)), ("dn", KT * M),
             ("y", KT * M), ("qs0", 1), ("qs1", 1), ("qs2", 1), ("qs3", 1), ("bcs", M)]
 
 
