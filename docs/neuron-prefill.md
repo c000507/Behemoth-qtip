@@ -164,3 +164,61 @@ layers, the in-graph collectives) is not yet applied here.
 - The two graphs per layer cost 2.52 ms at one layer; merged it is 2.04 ms,
   and 1.91 ms per layer at K = 5.
 - Engine for reference: 1.49 ms per layer per 128 rows.
+| (2) pipelined MLP (1536-column groups, double-buffered g/u/a8; g's tanh queued on ACT ahead of g+1's evacuations, g's quant transposes queued on PE behind g+1's matmuls) | **71.4 ms, 1,792 tok/s** (1.79 ms/layer) | **80.1 ms, 1,598 tok/s** (2.00 ms/layer) | -5.1 ms (-7 %) / -5.0 ms (-6 %) | re-run bit-exact. Quant granularity is finer (per row x 1536 columns), so numbers move by fp8 noise: mean y rel-L2 8.0e-2 (was 7.4e-2); row 127 top-1 flips (top-10 8/10), rows 0 / 64 keep top-1 |
+| (3) two 128-row blocks per weight pass (256 rows) | not done | | | see below |
+| (4) bf16 all-reduce | not done | | | see below |
+| (5a) own KV append, chained blocks (`prefill_tp.py WORKDIR 40 0 --chain=4 --K=5`) | 512-token prompt (4 blocks at T0 = 0, 128, 256, 384) in **292 ms = 1,753 tok/s** | | no f64 cache | see below |
+| (5b) key-tile streaming beyond T0 = 2560 | not done | | | see below |
+
+Lever (2) notes:
+- Ring size is not the bottleneck: at one layer, 8K x 4 / 8K x 6 / 12K x 4
+  rings give 2.11 / 2.06 / 2.03 ms.
+- The remaining PE idle is the per-group quantization tail. Its transposes,
+  the reductions and the cast form a short PE -> ACT -> DVE -> ACT chain that
+  the down projection of the same group must wait for.
+
+Lever (5a): block b's attention reads blocks 0..b-1's new-K^T / new-V output
+tensors as its cache, device resident (one DMA per cache tile per kv head).
+- Accuracy per block vs f64 does not drift: y rel-L2 mean 8.0 / 7.5 / 7.0 /
+  7.2e-2 for blocks 0..3; layer-39 K 3.4-4.1e-2 and V 6.0-7.2e-2;
+  layer-0 K 0.8e-2 and V 1.7e-2.
+- Ranks are identical. A re-run is bit-exact for every block's output and
+  its K/V, and block 0 is bit-identical to the unchained T0 = 0 run.
+
+The chunk-size check the lead asked for (128-row chunks vs 256-row passes
+vs chunk-chained) needs (3), which does not exist. With only 128-row passes,
+"chunk 256" is two chained 128-row blocks, i.e. (5a); it is deterministic
+and bit-exact across runs.
+
+Levers not done, and why:
+- **(3) Two blocks per weight pass (256 rows).**
+  - SB: the merged layout has 3.2 KB per partition free. A second block needs
+    ~60-80 KB of additional working set (its x^T / residual, quant scratch,
+    the fp8 activation tiles, its q/k/v and o tiles).
+  - The fix is bf16 activations. Our DVE / ACT emitters have no verified
+    bf16-input path yet (fp8 output casts only).
+  - proj_rows also needs two stationary loads per weight chunk with 3-bank
+    column groups.
+  - Expected: the PE becomes the bound (71 GFLOP per 128 rows at the measured
+    74 TFLOPS active rate = ~0.96 ms per block, against ~1.1 ms of weight
+    stream per pass), so up to ~30 % per token. Multi-day.
+- **(4) bf16 all-reduce.** The two 2.6 MB all-reduces take ~0.13-0.15 ms each
+  per layer. bf16 halves the bytes: an estimated -0.13 ms/layer (~7 %).
+  - It needs an f32 -> bf16 cast before (ACT output dtype, untested for
+    bf16) and a bf16 -> f32 widening after (ACT/DVE input dtype or a
+    dtype-converting DMA, both unverified).
+  - It changes the numerics: the partials are rounded to bf16.
+  - Deferred behind (3), which shares the bf16 path.
+- **(5b) Key-tile streaming.** The per-kv-head cache region and the e tiles
+  hold up to 20 key tiles (T0 <= 2560). Beyond that, the sums / PV PSUM
+  accumulation must be split across chunks of key tiles (start / end flags
+  per chunk) and e re-used per chunk. Not built.
+
+Cumulative (40 layers, 128-row block, layers only):
+
+| | T0 = 0 | T0 = 2048 |
+|---|---|---|
+| baseline (two graphs per layer) | 1,275-1,299 tok/s (2.46-2.51 ms/layer) | 1,195 tok/s (2.68) |
+| + (1) merged, K = 5 | 1,673 (1.91) | 1,505 (2.13) |
+| + (2) pipelined MLP | **1,792 (1.79)** | **1,598 (2.00)** |
+| engine (neuronx-cc + NKI, 256-row chunks) | ~2,150-2,290 (1.49 ms per 128 rows) | |
