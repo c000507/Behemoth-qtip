@@ -115,3 +115,41 @@ as a row has >= 3 chunks (NRT_EXEC_SW_NQ_OVERFLOW 1204, or exec status
 5 / 1200), even with the extra wait carried by a dummy DMA instead of a Pool
 event slot. With every load waiting for the appends it is fine. Not
 understood; the cost is one append latency per layer.
+
+## 3. Step 2: key streaming with online softmax (decode)
+
+The decode graph above already streams: the cache stays in HBM, chunks of
+CH = 512 keys go through an SB ring of chunk slots, the PV result is
+accumulated per chunk in PSUM and folded into o with the max/sum rescale.
+`batch_tp.py ... --kv8 --ctx=N` builds S = N, POS = N - 1 with one cache per
+rank shared by all layers (timing; filled by tiling the real 127-token
+layer-0 cache; the f64 reference is for 128 tokens, so accuracy at long
+context is checked per layer with `--dbg`).
+
+Attention check vs numpy on the same fp8 cache (1 layer, B=2, `--dbg`):
+o rel err per row 5.7e-4 / 7.4e-4 (rank 0) at ctx 1536 (3 chunks, the
+rescale path), 7.9e-4 / 1.4e-3 at ctx 16384 (32 chunks).
+
+What made streaming fast (1 layer, B=2, ctx 16384, us per layer incl. launch):
+
+| version | us / layer | attention per row per layer |
+|---|---|---|
+| token-major V, K^T [NKV][128][S]; 2 slots, one DMA queue per slot | 3480 | ~1.07 ms (16 GB/s) |
+| 3 queues per slot (K / V / scales), same layout | 4520 | slower |
+| blocked layout (one 2 KB descriptor per partition per block), 2 slots x 1 queue | 2830 | |
+| blocked, 2 slots x 3 queues | 2330 | |
+| blocked, 3 slots x 2 queues | **1710** | ~0.18 ms (94 GB/s) |
+
+The Pool engine expands each PSEUDO_DMA_DIRECT2D into descriptors, so the
+cost is per descriptor (one per partition per contiguous run): the token-
+major layout made 512 B / 16 B descriptors (~1,500 per chunk); the blocked
+layout ~400. Splitting queues only pays once descriptors are large.
+(Occasional "slow mode" runs: the same 16k graph measured 2.36 ms once,
+1.71 ms three times.)
+
+HBM layouts (per core, per layer; CHL = min(CH, S), whole blocks):
+K^T [M][S/CHL][128 d][NKV][CHL] uint8, V [M][S/CHL][128 p][CHL/128][NKV*128]
+uint8 (key = block*CHL + kt*128 + p), SV [M][S/CHL][128][CHL/128][NKV] f32,
+SK [M][NKV][S] f32 (negated). Restriction: chunks are whole blocks, i.e.
+POS + 1 must be a multiple of CHL (all rows share POS, as before); a general
+POS needs a partial last block (more descriptors) - not built.
