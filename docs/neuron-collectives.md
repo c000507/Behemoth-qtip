@@ -105,8 +105,9 @@ virtual vars; the `*0.5` between them is done by DMA (`op: "fma"`, `scale` in
   `NEURON_RT_ROOT_COMM_ID=127.0.0.1:62128` and `NEURON_RT_VISIBLE_CORES=0-1`
   set before `nrt_init`. Plain `nrt_load` of a collective NEFF fails status 2
   ("Global communicator not created", AGENTS.md). Load 11-26 ms per NEFF per
-  rank. Several collective NEFFs per core all load (status 0), but only one per
-  process computes reliably (section 4).
+  rank. **Collective NEFFs must be loaded in lockstep across ranks**: every
+  rank finishes loading its k-th collective NEFF before any rank starts its
+  (k+1)-th (section 4). Any number of collective NEFFs per core then coexist.
 - Execute: `nrt_execute` on both ranks concurrently (neffchain `par`
   workers); a rank that executes alone would wait in the collective.
 - The aws-ofi-nccl "Failed to initialize rdma protocol / is EFA enabled?"
@@ -146,14 +147,15 @@ virtual vars; the `*0.5` between them is done by DMA (`op: "fma"`, `scale` in
 | Our own container, our own semaphore layout works: DMA queues stay on 8..23 / 24..39, collective completion sems 40+ | `ours`, `b8`, `b64`, `tpcc`: exact |
 | The compiler's layout (queues 24.., cc sem 8) also works from our writer (Pool stream byte-identical to the oracle) | `replica`: exact |
 | Within one NEFF, any number of collectives can be chained: ping-pong over two virtual vars with one counting semaphore (`ours8`, `ours64`), one semaphore per collective (`s8`), or a fresh var pair per collective as the compiler does (`b8`, `b64`, `sb8`) - all exact when the NEFF is the only collective NEFF in the process | isolation runs, one NEFF per process |
-| **Only one collective NEFF per core per process is reliable.** With two or more of our collective NEFFs loaded (all loads succeed, status 0), a later one can silently return the earlier one's result (exactly: `ours` after `b8` returns b8's 128 x sum; `b8` after `ours` returns 1 x sum; `replica` after `rp8` or `rb8` wrong; `rb8` after `replica` wrong; `rb8` third after `rp8`, `replica` exact). 8 of 12 mixed loads were wrong, depending on order. It is not the semaphore layout (the compiler's sems 8.. / queues 24.. fail the same way). The three compiler oracles happened to coexist. Most likely the runtime keeps one collective op list or scratch per global communicator and indexes it across models (`enc_op_list::validate_and_merge_ccops`); not pinned down. The TP layer runs one collective NEFF per core, so it is unaffected; a second collective graph type (e.g. a head or prefill graph) needs this solved first, or must be folded into the same NEFF | `cc_probe.py` mixed runs, section 5 |
+| **Load collective NEFFs in lockstep across ranks.** The first neffchain loaded each core's list in a free-running thread per core, so rank 0 could load NEFF B while rank 1 was still loading NEFF A. Every load returned status 0, but a later NEFF then silently returned another NEFF's collective result (`ours` after `b8` returned b8's 128 x sum, `b8` after `ours` 1 x sum; 8 of 12 mixed loads wrong). With a barrier after every load (`ccmulti`, and neffchain since 92175cb) every combination is exact: both orders, executing only the later NEFF, unload then load, unload all and reload in reverse, disjoint virtual offsets / semaphores / channel ids, and 5 different collective NEFFs in one process. `NEFFCHAIN_CC_FREE_LOAD=1` brings the failure back. The runtime presumably pairs the ranks' collective setups by arrival order during load. Nothing else is shared that we had to separate: two collective NEFFs with the same var ids, offsets and semaphore coexist | `ccmulti.cpp` / `cc_multi.py`, `cc_probe.py` lockstep vs free runs; 40-layer K=6 run (two layer NEFFs per core) |
 | A completion semaphore counts: one semaphore for k collectives with waits >= 1, 2, ... k works | `b8`, `b64` |
 | The collective's operands must be `virtual` vars; it is fed and drained by ordinary DMAs (SB or HBM) | all |
 | f32 sum of 2 ranks is bit-exact (= IEEE a + b), both ranks bit-identical | all, `tpcc` RANKS_IDENTICAL |
 
-Not tried: pointing the collective directly at input/output vars (`direct`
-variant exists, not run: the compiler never does it, and a malformed
-collective can wedge both cores); bf16 from our writer; more than 2 ranks.
+| The collective cannot address input/output vars directly: load fails status 2 with `TDRV:build_enc_op_list_args_with_tensor_id Collective instruction: unable to find mr for input tensor id 1` / `Failed to translate PTC2E instruction` (collectives are translated at load against registered memory regions; I/O tensors are only bound at execute). No hang | `cc_probe.py direct` |
+| bf16 all-reduce from our writer (dtype 0x06, 10240 values in the same 20 KB) is exact against round-to-nearest-even of the f32 sum; launch 124 us min | `cc_probe.py bf16` |
+
+Not tried: more than 2 ranks.
 
 ## 5. Measurements
 
@@ -203,14 +205,58 @@ graphs all go away, for 2 x ~3.5 us of all-reduce plus 4 small DMAs plus the
 a few percent of the MLP-half weight stream (1146-1176 us measured alone)
 plus the attention half's device time.
 
+### 5.1 K layers per graph (`block_stream build(..., tp_cc=True, layers=K)`, `real_tp.py --cc --K=`)
+
+The graph is layer-agnostic. Inputs are x, then each layer's 21 inputs
+(weights, KV cache, scales, tables); outputs are the last layer's y and each
+layer's kv row. The plan binds a layer slice to each launch. Inside the graph,
+layer l+1's x^T is layer l's y^T (an SB copy, no HBM round trip). The weight
+ring runs straight across the layer boundary, so layer l+1's first chunks
+prefetch during layer l's down projection. Layer l+1's small inputs reuse the
+same SB regions and are DMAd once layer l's y is final. The PE waits for
+layer l's last PSUM read before it starts layer l+1, and for layer l's kv DMA
+before it overwrites the kv staging. Collectives are numbered globally
+(sems 40 + 2l, 40 + 2l + 1; 4 virtual vars per layer over 4 reused windows).
+K = 1 is byte-identical to the previous builder (5 configurations checked).
+
+| K | per token | tokens/s | us/layer | PE instr. / graph | graph inputs |
+|---|---|---|---|---|---|
+| 1 | 51.57 ms | 19.4 | 1289 | 9,973 | 22 |
+| 2 | 50.10 ms | 20.0 | 1252 | 19,621 | 43 |
+| 4 | **48.71 ms** | **20.5** | 1218 | 38,917 | 85 |
+| 5 | **48.68 ms** | **20.5** | 1217 | 48,565 | 106 |
+| 6 (6 x 6 + one 4-layer tail NEFF) | 48.83 ms | 20.5 | 1221 | 58,213 | 127 |
+| 7 / 8 / 10 | not buildable | | | 67,861 / 77,509 / 96,805 | |
+
+All runs: 40 real Devstral layers, TP=2, 20 in-chain iterations. The final
+row is bit-identical for every K (and to K = 1): logits rel-L2 8.43e-2,
+top-1 ==, top-5 5/5, top-10 9/10 vs the f64 reference, ranks identical.
+
+Best K: 4 or 5 (48.7 ms, 17 % below the engine's ~58.7 ms). Two things stop
+larger K from helping:
+1. **The per-graph overhead is already amortised.** K=1 -> 4 saves 71 us/layer
+   = (1 - 1/4) x O, so O is about 95 us per launch pair (host fan-out + launch
+   + the ~60 us collective premium). At K=4 only O/K = 24 us/layer is left,
+   and K=5 leaves 19 us/layer. What remains is ~1195 us/layer of device time,
+   dominated by the MLP weight stream (252 MB fp8 per core per layer at
+   ~220 GB/s = ~1.15 ms). The per-layer gates added at the layer boundary
+   (small-input DMAs after y, PE waits) cost about what K=5 would save.
+2. **The 65,536-instruction engine stream.** One TP layer is 9.6k PE
+   instructions, so K <= 6. K = 8 or 10 would need fewer PE instructions per
+   layer, or a loop / branch in the stream (neuron-direct-tricks.md 2.2).
+   Weight tensors per NEFF are not a limit: 127 inputs load in 34 ms, and HBM
+   use is unchanged because all 40 layers' weights are resident anyway.
+
 ## 6. What next
 
-- Several layers per graph: the collective launch premium (~60 us) and the
-  launch itself are paid per graph; the PE stream of one TP layer is ~10k
-  instructions, so 4-6 layers fit the 65,536-instruction stream limit
-  (2.1 in neuron-direct-tricks.md).
+- Head / prefill graphs with a collective can now coexist with the layer
+  graph: load all collective NEFFs in lockstep (neffchain does). No
+  folding into one NEFF and no second process is needed (a NeuronCore
+  belongs to one process anyway).
+- The remaining time is the weight stream: ~1.15 of 1.22 ms per layer. The
+  levers left are the per-core read ceiling (neuron-hbm-bandwidth.md) and
+  batch > 1.
 - 40 KB instead of 20 KB per all-reduce: the pad row (M = 2) is all-reduced
-  too; a strided DMA of row 0 only, or a row-orientation copy, halves it
-  (saves ~1 us per all-reduce, minor).
+  too. A strided DMA of row 0 halves it (~1 us per all-reduce, minor).
 - More ranks (trn1.32xlarge, inf2.48xlarge): `replica_groups` and
   `g_device_count` are the only rank-count inputs we write; untested.
