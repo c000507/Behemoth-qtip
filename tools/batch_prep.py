@@ -230,9 +230,13 @@ def dbg(plan: Path, out: Path, B: int, kv8=False, S=None, POS_=None):
         if kv8:
             u8 = lambda a_: np.ascontiguousarray(a_).view(np.uint8)
             SK = -I_[12].reshape(M, NKV, c.S).astype(f64)        # stored negated
-            SV = I_[20].reshape(M, c.S, NKV).astype(f64)
-            KC = decode_e4m3(u8(I_[3]).reshape(M, NKV, D_, c.S)).astype(f64).transpose(0, 1, 3, 2) * SK[..., None]
-            VC = decode_e4m3(u8(I_[4]).reshape(M, c.S, NKV, D_)).astype(f64) * SV[..., None]
+            CHL = min(c.CH, c.S)
+            nb_, ntl = c.S // CHL, CHL // 128
+            K8 = u8(I_[3]).reshape(M, nb_, D_, NKV, CHL).transpose(0, 3, 2, 1, 4).reshape(M, NKV, D_, c.S)
+            V8 = u8(I_[4]).reshape(M, nb_, 128, ntl, NKV, D_).transpose(0, 1, 3, 2, 4, 5).reshape(M, c.S, NKV, D_)
+            SV = I_[20].reshape(M, nb_, 128, ntl, NKV).transpose(0, 1, 3, 2, 4).reshape(M, c.S, NKV).astype(f64)
+            KC = decode_e4m3(K8).astype(f64).transpose(0, 1, 3, 2) * SK[..., None]
+            VC = decode_e4m3(V8).astype(f64) * SV[..., None]
             VC = VC.transpose(0, 2, 1, 3)
             dq8 = lambda v_: (lambda cs: decode_e4m3(cs[0]).astype(f64) * cs[1].astype(f64)[..., None])(
                 bt.kv8_quant(v_.astype(np.float32)))

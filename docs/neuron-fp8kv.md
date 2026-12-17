@@ -63,3 +63,55 @@ Per layer:
 Attention scratch aliases the projection row buffer (free between the qkv
 and o projections), so SB use is about the same as the f32 graph's (ring
 24K x 4 at B=2, 8K x 4 at B=16, as before).
+
+## 2. Step 1 results: fp8 KV at S = 128 (40 layers, K = 5, 4 prompts)
+
+Same prompts / f64 reference as docs/neuron-batch-decode.md (128 tokens, the
+cache = the f64 reference K/V quantised on the host with the device's
+convention; the new token is quantised and appended by the graph).
+
+| prompt | y rel-L2 | logits rel-L2 | top-1 | top-5 | top-10 | ref top1-top2 gap | ours |
+|---|---|---|---|---|---|---|---|
+| 0 | 4.82e-2 | 2.94e-2 | == | 5/5 | 10/10 | 0.130 | 0.149 |
+| 1 | 4.71e-2 | 5.90e-2 | == | 5/5 | 10/10 | 1.131 | 1.062 |
+| 2 | 5.18e-2 | 7.97e-2 | == | 5/5 | 10/10 | 0.270 | 0.223 |
+| 3 | 4.63e-2 | 2.90e-2 | **!=** | 4/5 | 10/10 | **0.053** | 0.060 (swapped) |
+
+f32-KV baseline (same graph family): logits rel-L2 8.4 / 11.9 / 2.5 / 1.9e-2,
+top-1 4/4, top-10 9,10,9,10. fp8 KV: logits rel-L2 within the baseline range
+on all 4 (better on 0 and 1), top-10 10/10 on all 4 (better), y rel-L2 the
+same 4.5-5.9e-2 band. Prompt 3's top-1 flip is a near-tie: the reference's
+top-2 logits are 0.053 apart (logit scale ~10-20), ours 0.060 in the other
+order; 3/4 strictly, the miss is inside the noise any fp8 path has.
+
+- 1-layer stage check (batch_prep dbg, B=16): attention output o vs numpy
+  on the same fp8 cache: rel err 5.5e-4 .. 1.3e-3 per row (bf16 p); every
+  other stage unchanged.
+- **Batch invariance holds bitwise**: kv8 rows identical for B = 2, 4, 16
+  (and within the batch); ranks bit-identical.
+
+Timing (layers only, 20 in-chain iterations):
+
+| B | f32 KV (neuron-batch-decode) | fp8 KV v1 | fp8 KV v2 |
+|---|---|---|---|
+| 2 | 49.05 ms | | 51.10 ms (+4.2 %) |
+| 4 | 49.84 ms | 52.36 ms (+5.1 %) | |
+| 16 | 56.74 ms | 62.53 ms | 62.12 ms (+9.5 %) |
+
+B = 1 has no batch graph (the PE rejects 1-row LW/MM geometries, M >= 2);
+B = 2 is the nearest shape (the f32 B=1 graph is 48.68 ms).
+
+At S = 128 the fp8 graph is slower: ~+65 us/layer fixed (new-token
+quantisation, 7 append DMAs - 4 of them 1-byte-element K^T column writes -
+and every chunk load of the layer waiting for them) plus ~5 us/row/layer
+(the per-row chain PE -> DVE -> ACT -> PE -> DVE -> PE -> ACT). v2 cut the
+DVE ops per row from ~19 (incl. VeChain carriers) to 6 and moved the
+normalisation / scatter to ACT; that bought only 0.4 ms at B=16, so DVE issue
+was not the limit - the cross-engine chain latency per row is.
+
+**Device rule found:** letting chunk loads that do not touch POS start before
+the layer's append DMAs complete (only the POS chunk waiting) fails as soon
+as a row has >= 3 chunks (NRT_EXEC_SW_NQ_OVERFLOW 1204, or exec status
+5 / 1200), even with the extra wait carried by a dummy DMA instead of a Pool
+event slot. With every load waiting for the appends it is fine. Not
+understood; the cost is one append latency per layer.
