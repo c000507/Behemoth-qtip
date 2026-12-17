@@ -34,10 +34,16 @@ rm -f ./*.bin
 '''
 
 
-def main(work: Path, B: int, L: int, K: int, NP: int | None = None, dbg=False, kv8=False):
+def main(work: Path, B: int, L: int, K: int, NP: int | None = None, dbg=False, kv8=False, ctx=0, CH=512):
+    """ctx > 0 (kv8 only): cache capacity S = ctx, new token at POS = ctx - 1; one cache per rank shared by all
+    layers (timing / attention checks only: the f64 reference is for 128 tokens), filled by tiling the real
+    127-token layer-0 cache."""
     NP = NP or min(B, 4)
-    c = bt.Cfg(B, kv8=kv8, H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
-    tag8 = "kv8" if kv8 else ""
+    assert not ctx or kv8
+    S = ctx or 128
+    c = bt.Cfg(B, kv8=kv8, CH=CH, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
+    tag8 = ("kv8" if kv8 else "") + (f"c{ctx}h{CH}" if ctx else "")
+    SHR = (3, 4, 12, 20) if ctx else ()
     p = ChainPlan(work / "plan")
     for mname in rl.MODULES + ("batch_stream.py", "batch_prep.py"):
         shutil.copy(rl.TOOLS / mname, p.root / mname)
@@ -56,9 +62,9 @@ def main(work: Path, B: int, L: int, K: int, NP: int | None = None, dbg=False, k
         for r in range(2):
             p.lines.append(f"core {r}")
             for i, s_ in enumerate(sh):
-                if i == 0 and l > 0:
+                if (i == 0 or i in SHR) and l > 0:
                     continue
-                nm = f"L{l}_r{r}_{i}"
+                nm = f"C_r{r}_{i}" if i in SHR else f"L{l}_r{r}_{i}"
                 nb = 4 * int(np.prod(s_))
                 sizes[nm] = nb
                 p.lines.append(f"buf {nm} {nb} {nm}.bin")
@@ -77,7 +83,7 @@ def main(work: Path, B: int, L: int, K: int, NP: int | None = None, dbg=False, k
         for r in range(2):
             p.lines.append(f"core {r}")
             ins = [f"L0_r{r}_0" if g == 0 else f"Y{l0 - 1}_{r}"] + \
-                [f"L{l}_r{r}_{i}" for l in range(l0, l0 + kg) for i in range(1, len(sh))]
+                [f"C_r{r}_{i}" if i in SHR else f"L{l}_r{r}_{i}" for l in range(l0, l0 + kg) for i in range(1, len(sh))]
             p.step(neffs[kg], [f"input{i}={nm}" for i, nm in enumerate(ins)],
                    [f"output0=Y{l0 + kg - 1}_{r}"] + ([] if kv8 else [f"output{1 + j}=KV{l0 + j}_{r}" for j in range(kg)])
                    + ([f"output{1 + (0 if kv8 else kg)}=DBG{r}"] if dbg else []))
@@ -87,8 +93,11 @@ def main(work: Path, B: int, L: int, K: int, NP: int | None = None, dbg=False, k
         p.lines.append(f"core {r}")
         p.view(f"Y{r}", f"Y{L - 1}_{r}", 0, RB)
         p.out(f"Y{r}")
-    (p.root / "pre.sh").write_text(PRE.format(cache=CACHE, NP=NP, L=L, B=B, kv8=int(kv8)))
-    (p.root / "post.sh").write_text(POST.format(cache=CACHE, NP=NP, L=L, B=B, K=f"{K}{tag8}", kv8=int(kv8)))
+    (p.root / "pre.sh").write_text(PRE.format(cache=CACHE, NP=NP, L=L, B=B, kv8=f"{int(kv8)} {ctx} {CH}"))
+    post = POST.format(cache=CACHE, NP=NP, L=L, B=B, K=f"{K}{tag8}", kv8=f"{int(kv8)} {S} {S - 1}")
+    if ctx:
+        post = post.replace(f"B{B}_L{L}_K{K}{tag8}", f"c{ctx}B{B}L{L}K{K}")
+    (p.root / "post.sh").write_text(post)
     p.write(iters=20, bench=0)
     out = work / "out"
     neffchain_run.run(p.root, out, timeout=300, pre_timeout=5400)
@@ -106,5 +115,6 @@ def main(work: Path, B: int, L: int, K: int, NP: int | None = None, dbg=False, k
 if __name__ == "__main__":
     a = sys.argv[1:]
     dbg_, kv8_ = "--dbg" in a, "--kv8" in a
-    a = [x for x in a if x not in ("--dbg", "--kv8")]
-    main(Path(a[0]), int(a[1]), int(a[2]), int(a[3]), int(a[4]) if len(a) > 4 else None, dbg_, kv8_)
+    kw = {k_[2:]: int(v_) for k_, v_ in (x.split("=") for x in a if x.startswith(("--ctx=", "--CH=")))}
+    a = [x for x in a if not x.startswith("--")]
+    main(Path(a[0]), int(a[1]), int(a[2]), int(a[3]), int(a[4]) if len(a) > 4 else None, dbg_, kv8_, **kw)

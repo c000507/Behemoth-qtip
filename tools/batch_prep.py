@@ -63,13 +63,15 @@ def ref(cache: Path, NP: int, L: int):
         print(f"ref layer {l}: {time.time() - t0:.1f} s", flush=True)
 
 
-def prep(plan: Path, cache: Path, B: int, L: int, NP: int, kv8=False):
+def prep(plan: Path, cache: Path, B: int, L: int, NP: int, kv8=False, ctx=0, CH=512):
     import json
     import time
     import batch_stream as bt
     TPn = rp.TP
-    c = bt.Cfg(B, kv8=kv8, H=rp.H, NQ=rp.NQ // TPn, NKV=rp.NKV // TPn, S=rp.S, I=rp.I // TPn, POS=POS, eps=rp.EPS,
-               theta=rp.THETA)
+    S_ = ctx or rp.S
+    c = bt.Cfg(B, kv8=kv8, CH=CH, H=rp.H, NQ=rp.NQ // TPn, NKV=rp.NKV // TPn, S=S_, I=rp.I // TPn, POS=S_ - 1,
+               eps=rp.EPS, theta=rp.THETA)
+    SHR = (3, 4, 12, 20) if ctx else ()
     sizes = json.loads((plan / "sizes.json").read_text())
     FFl = rp.I // TPn
     x0 = np.stack([np.load(cache / f"p{b % NP}" / "x0.npy") for b in range(B)])
@@ -80,6 +82,11 @@ def prep(plan: Path, cache: Path, B: int, L: int, NP: int, kv8=False):
         f32v = lambda bb: bb.view(np.float32)
         Ks = [np.load(cache / f"p{p}" / f"K{l}.npy") for p in range(NP)]
         Vs = [np.load(cache / f"p{p}" / f"V{l}.npy") for p in range(NP)]
+        if ctx:      # tile the real 127-token cache to POS = ctx - 1 tokens
+            Ks = [np.concatenate([k_] * (-(-c.POS // k_.shape[1])), 1)[:, :c.POS] for k_ in Ks]
+            Vs = [np.concatenate([v_] * (-(-c.POS // v_.shape[1])), 1)[:, :c.POS] for v_ in Vs]
+            if l > 0:        # the cache tensors are shared by all layers (written once, from layer 0)
+                Ks, Vs = [k_[:, :0] for k_ in Ks], [v_[:, :0] for v_ in Vs]
         for r in range(TPn):
             Wr = {"q": (w[(r, 0)].reshape(rp.H, -1), f32v(w[(r, 1)])),
                   "k": (w[(r, 4)].reshape(rp.H, -1), f32v(w[(r, 5)])),
@@ -92,9 +99,9 @@ def prep(plan: Path, cache: Path, B: int, L: int, NP: int, kv8=False):
             ins = bt.assemble(c, x0, [Ks[b % NP][hk] for b in range(B)], [Vs[b % NP][hk] for b in range(B)],
                               Wr, g1, g2)
             for i, a_ in enumerate(ins):
-                if i == 0 and l > 0:
+                if (i == 0 or i in SHR) and l > 0:
                     continue
-                name = f"L{l}_r{r}_{i}"
+                name = f"C_r{r}_{i}" if i in SHR else f"L{l}_r{r}_{i}"
                 a_ = np.ascontiguousarray(a_)
                 assert a_.nbytes == sizes[name], (name, a_.nbytes, sizes[name])
                 a_.tofile(plan / f"{name}.bin")
@@ -128,7 +135,8 @@ def post(plan: Path, out: Path, cache: Path, B: int, L: int, NP: int, tag: str):
             print(f"row {b:2d} (prompt {p}): y rel-L2 {np.linalg.norm(y - yr) / np.linalg.norm(yr):.3e} | logits "
                   f"rel-L2 {np.linalg.norm(Lg - Lr[p]) / np.linalg.norm(Lr[p]):.3e} | top1 "
                   f"{'==' if top[0] == tr[0] else '!='} top5 {len(set(top[:5]) & set(tr[:5]))}/5 "
-                  f"top10 {len(set(top) & set(tr))}/10")
+                  f"top10 {len(set(top) & set(tr))}/10 | ref gap top1-top2 {Lr[p][tr[0]] - Lr[p][tr[1]]:.3f}, "
+                  f"ours {Lg[top[0]] - Lg[top[1]]:.3f}")
     same = [(b, b % NP) for b in range(NP, B)]
     if same:
         bad = [b for b, p in same if not np.array_equal(Y[b], Y[p])]
@@ -152,7 +160,8 @@ if __name__ == "__main__":
     if a[0] == "ref":
         ref(Path(a[1]), int(a[2]), int(a[3]))
     elif a[0] == "prep":
-        prep(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]), int(a[5]), len(a) > 6 and a[6] == "1")
+        prep(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]), int(a[5]), len(a) > 6 and a[6] == "1",
+             int(a[7]) if len(a) > 7 else 0, int(a[8]) if len(a) > 8 else 512)
     elif a[0] == "post":
         post(Path(a[1]), Path(a[2]), Path(a[3]), int(a[4]), int(a[5]), int(a[6]), a[7])
 
@@ -219,7 +228,7 @@ def dbg(plan: Path, out: Path, B: int, kv8=False, S=None, POS_=None):
         RQ = S_["rq"]
         if kv8:
             u8 = lambda a_: np.ascontiguousarray(a_).view(np.uint8)
-            SK = I_[12].reshape(M, NKV, c.S).astype(f64)
+            SK = -I_[12].reshape(M, NKV, c.S).astype(f64)        # stored negated
             SV = I_[20].reshape(M, c.S, NKV).astype(f64)
             KC = decode_e4m3(u8(I_[3]).reshape(M, NKV, D_, c.S)).astype(f64).transpose(0, 1, 3, 2) * SK[..., None]
             VC = decode_e4m3(u8(I_[4]).reshape(M, c.S, NKV, D_)).astype(f64) * SV[..., None]
