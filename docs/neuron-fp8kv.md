@@ -381,3 +381,102 @@ B = 16 run and within the batch (28/28). B = 24 also fits (24.1 KB free) but was
   (absn, FT*M f32) in bf16 or aliased; PE stream K shrinks with B.
 - General POS (partial last cache block) and per-row positions (the handoff test pads the prompt to 2047 tokens so that
   POS + 1 = 2048 is a multiple of the 512-key block).
+
+## 10. Prefill speed round (branch neff-prefill256, off neff-fp8kv-prefill)
+
+Starting point (section 7): 1,768 / 1,548 / 1,130 / 827 tok/s at T0 = 0 / 2048 / 8192 / 16384, 128-row blocks, layers only.
+Result (same harness, `prefill8_tp.py time W 40 T0 K`, 128-row block, TP = 2, 40 layers; K = layers per graph):
+
+| T0 | K | block | tok/s now | tok/s before | change |
+|---|---|---|---|---|---|
+| 0 | 5 | 65.24 ms | **1,962** | 1,768 | +11 % |
+| 2048 | 5 | 70.27 ms | **1,822** | 1,548 | +18 % |
+| 8192 | 4 | 84.76 ms | **1,510** | 1,130 | +34 % |
+| 16384 | 2 | 104.85 ms | **1,221** | 827 | +48 % |
+
+Accuracy is unchanged (below). **256 rows per weight pass was not built**; section 10.4 says why and what it would need.
+
+### 10.1 Profile (neuron-profile, 2-rank capture, rank 0; `prefill8_tp.py time W 40 T0 K - --prof`, `PWIN="a b [gaps]"`)
+
+Added `--prof` to the runner (capture + `deploy/neuron-reap/decode-prof/ana.py` + `tools/prefill_win.py`: instruction window and
+PE-gap list of the json export). T0 = 0, one layer, before this round (per layer, 1.81 ms):
+
+| interval (ends at its all-reduce) | wall | PE | DVE | ACT | DMA active | all-reduce |
+|---|---|---|---|---|---|---|
+| attention half | 401 us | 136 us | 153 us | 44 us | 185 us (38 MB) | 42 us |
+| MLP half | 1,383 us | 896 us | 475 us | 148 us | 1,080 us (257 MB, 238 GB/s while active) | 43 us |
+
+- Matmuls stream at the 91.75 TFLOPS peak when the PE runs (consecutive fp8 matmuls start 0.19 us apart for 512 columns), so the
+  MLP PE floor is 0.9 ms and the weight stream floor 1.0 ms: the half is stall bound (PE 65 % active), not rate bound.
+- PE gaps > 1 us: 99 per layer, 688 us in total. In the MLP, per 1536-column group (period 109 us, PE work 68 us): 7.7 us before the
+  second down-projection half (the PE waited for the DVE accumulate that frees the single row buffer), 4.9 us before the first down
+  half (the quantisation chain of the group ran behind the next group's evacuations in the in-order ACT queue), ~6 x 1.3 us
+  small waits. Outside the groups: rms + quantisation chains (DVE ops over [128, 5120] f32 take 9.4 us each: 6 of them per
+  rms + quantise, 72 us) and the two all-reduces (42-55 us each) leave the PE idle ~190 us per layer.
+- Attention at long context (T0 = 8192, 17 chunks x 16 heads): ~3.0 us per (q head, chunk) with every engine 30-50 % busy: pure
+  dependency chain (PE scores -> DVE reduce -> DVE min -> ACT alpha, p -> PE p^T -> ACT copy -> PE PV -> ...), because each engine's
+  queue is in order and the next unit's PE work sat behind the previous unit's ACT ops.
+
+### 10.2 Streaming attention: bf16-dequantised V, f32-dequantised K, three-stage pipeline (`Cfg.dq`, default on; `PF_DQ=0` = section 7 path)
+
+Per (chunk, kv head) once (not per q head): `kdq = K^T codes x (-sk)` (DVE, f32 [128 d, n]; skb is the one-hot broadcast of the SK row
+as before) and `vq = V codes x sv` (ACT, bf16, per-partition `sv` scale, 129th column = 1.0 so the PV matmul also returns
+l = sum p). Per unit (q head, chunk):
+PE scores = f32 q^T (the PT tile, PE fp32 mode) x kdq -> PSUM; DVE min-reduce of the PSUM scores, min with the previous chunk's
+max; ACT alpha = exp(nb_old - nb_new), p = exp(nb - S) -> bf16 (reads PSUM), o-state rescale; PE p^T; ACT p^T -> SB; PE
+o_ps [128 q, 129] = p^T x vq; DVE o += o_ps. DVE ops per unit 10 -> 3 (reduce, min, add); `l` needs none.
+The three stages run 0 / 2 / 4 units apart (`V, T, A` order per iteration), with 3 PSUM score banks and 3 K / V dequantisation
+buffers, the next group's dequantisation emitted 4-5 units ahead.
+
+Things that mattered or failed:
+- **Queue order, not op count, was the limit.** The first dq version (depth 2) cut DVE ops from 6,068 to 3,180 at 8192 and gained
+  1 %; the 3-stage version (same ops) gained 23 %. Measured: the ACT rescale queued behind the next unit's alpha / p stalled the PE
+  (`P.pe_wait`) until that unit's whole chain finished.
+- **ACT has no RAW interlock between consecutive instructions**: alpha written to SB and read as `scale_ptr` by the very next ACT
+  instruction gave wrong results (o error 0.1-1.0); one instruction (the p exp) in between fixed it.
+- **bf16-rounded K x sk is not good enough** (first version): attention check fine (3e-3) but the 16-block chain drifted
+  (y rel-L2 up to 15.4e-2 at block 15, pos-2047 logits 6.6e-2): a single large q.k term puts the 2^-9 rounding straight into the
+  exponent. K is now f32 (2-pass PE, fp32 stationary = the PT tile): attention error 1.7e-3 max (better than the fp8 path's 2.0e-3).
+  The V side stays bf16 (errors average over keys).
+- bf16 `skb` (faster dequantisation op): no gain (the DVE tensor_tensor time is ~1.8 ns/element whatever the dtype; fp32 and bf16
+  inputs take the same 9.4 us per [128, 5120] op, one-input tensor_scalar ops take half), error up, dropped.
+
+| T0 | section 7 | dq depth 2 | dq 3-stage, bf16 K | + V on ACT | f32 K (final attention) |
+|---|---|---|---|---|---|
+| 8192, K = 4 | 1,130 | 1,155 | 1,390 | 1,433 | 1,395 |
+| 2048, K = 5 | 1,548 | 1,558 | 1,655 | | 1,657 |
+| 16384, K = 2 | 827 | | 1,137 | | 1,143 |
+
+(The f32-K rows are before the MLP changes below; ~3 % of the 2048 / 8192 / 16384 gain over section 7 is the MLP.)
+
+Attention check (`prefill8_tp.py attn`, 1 layer, o vs numpy on the device's own q and cache; per head max / mean over the 16 heads,
+rank 0): T0 = 0 1.7e-3 / 1.2e-3; 2048 1.6e-3 / 4.6e-4; 8192 1.7e-3 / 5.1e-4; 16384 1.7e-3 / 4.7e-4 (section 7: 1.8-2.0e-3).
+
+### 10.3 MLP half: stalls removed (bit-identical outputs)
+
+1. **Down projection in 1024-column passes** (`PF_DH2`, `PF_DNS`): two PSUM bank sets and two row buffers alternate, so the PE of
+   pass p + 1 does not wait for the DVE accumulate of pass p (the 7.7 us gap per group). 1,772 -> 1,893 tok/s at T0 = 0 (1536:
+   1,854; 512 x 4 sets: 1,826; 1024 x 3 sets: 1,891; MLP group width 1024 instead of 1536: 1,662, worse).
+2. **Up projection of group g + 1 emitted after the quantisation chain of group g** in the instruction queues (G(g+1), then the chain
+   of g, then U(g+1), then D(g)): the chain's ACT / PE ops no longer sit behind U(g+1)'s evacuations. 1,893 -> 1,962.
+Output of the 40-layer timing graph is bit-identical across these (absmax 12.438179 at T0 = 0). MLP half after: 1,228 us wall
+(was 1,383), PE 894 us.
+
+Remaining PE idle per layer at T0 = 0 (profile of the final build): ~45 us rms1 + quantise chain before the qkv matmuls,
+~35 us qkv evacuation / rope chain, ~110 us o-proj -> all-reduce (50 us) -> residual -> rms2 -> quantise before the first gate matmul,
+~13 small 1.2-6 us waits per group. The rms / quantise DVE passes are the largest single item (~145 us of DVE per layer);
+moving the square (`F_SQUARE` exists on the ACT) and the norm-weight multiply (per-partition scalar per tile) to the ACT and folding
+the norm weight into the next weights offline would save ~15-20 us per rms; not done.
+
+### 10.4 Why not 256 rows per weight pass here (analysis)
+
+- Per layer the single-block PE work is 1.04 ms (attention 0.14 + MLP 0.9, all at the 91.75 TFLOPS stream rate) and the weight
+  stream 1.09 ms; the layer takes 1.63 ms. 256 rows per pass would be PE bound (2.1 ms per 256 rows = 1.05 per 128) and hides the
+  chain latencies of one block behind the other block's matmuls: ceiling ~3,000 tok/s, realistic ~2,300.
+- SB: the attention-phase layout is full at 128 rows (896 B free with the 12K x 4 ring). A second resident block needs its
+  residual (20 KB f32) and, in the MLP, a second down-projection accumulator (20 KB), g / u / th tiles and a second hn8. The aliases
+  that make it fit on paper (xn, absn on the two row regions, the down accumulators in place, ring 8K x 4) leave ~7 KB; the MLP
+  would then need column groups of <= 1024 with single buffering, so the quantisation chains of both blocks (DVE, ~35 us per group
+  and block at 1.8 ns / element for two-input ops) are no longer hidden by double buffering: DVE becomes the limit.
+- A cheaper route to the same overlap is per-block software pipelining of A's MLP against B's attention (the two are independent
+  within a layer once A's K / V are written), which needs the same SB headroom. Not attempted.
