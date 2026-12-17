@@ -190,6 +190,37 @@ def dbg(plan: Path, out: Path, T0: int):
         print(f"rank {r} MLP down partial (before wsd) vs numpy(device h1): rel {rel(DM, dn):.3e}")
 
 
+def prepchain(plan: Path, cache: Path, L: int, NB: int):
+    """inputs for NB chained 128-row blocks (block b at T0 = 128 b, cache = the earlier
+    blocks' own device outputs): weight files per layer (as prep at T0 = 0), plus the
+    block rows X{b} and rope tables CS{b}."""
+    import prefill_stream as ps
+    prep(plan, cache, L, 0)
+    emb = rp.bf16_rows(rp.safetensor("model.embed_tokens.weight")[tokens()[:128 * NB]]).astype(np.float32)
+    for b in range(NB):
+        np.ascontiguousarray(emb[128 * b:128 * b + 128]).tofile(plan / f"X{b}.bin")
+        ps.rope_cs(cfg(128 * b)).tofile(plan / f"CS{b}.bin")
+
+
+def postchain(plan: Path, out: Path, cache: Path, L: int, NB: int):
+    Hf = np.load(cache / f"H{L - 1}.npy", mmap_mode="r")
+    for b in range(NB):
+        Y = [np.fromfile(out / f"YB{b}_{r}", np.float32).reshape(128, rp.H) for r in range(2)]
+        yr = np.asarray(Hf[128 * b:128 * b + 128])
+        e = np.linalg.norm(Y[0] - yr, axis=1) / np.linalg.norm(yr, axis=1)
+        line = f"block {b} (T0={128 * b}): ranks identical {np.array_equal(Y[0], Y[1])}, y rel-L2 mean {e.mean():.3e} max {e.max():.3e}"
+        for l in sorted({0, L - 1}):
+            K = np.load(cache / f"K{l}.npy", mmap_mode="r")
+            V = np.load(cache / f"V{l}.npy", mmap_mode="r")
+            kn = np.fromfile(out / f"KN{l}_{b}_0", np.float32).reshape(128, 4, 128).transpose(1, 2, 0)
+            vn = np.fromfile(out / f"VN{l}_{b}_0", np.float32).reshape(128, 4, 128).transpose(1, 0, 2)
+            kr = np.asarray(K[0:4, 128 * b:128 * b + 128])
+            vr = np.asarray(V[0:4, 128 * b:128 * b + 128])
+            line += f" | L{l} K {np.linalg.norm(kn - kr) / np.linalg.norm(kr):.2e} V {np.linalg.norm(vn - vr) / np.linalg.norm(vr):.2e}"
+        print(line)
+    np.save(cache / f"chain_{NB}.npy", np.stack([np.fromfile(out / f"YB{b}_0", np.float32) for b in range(NB)]))
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a[0] == "ref":
@@ -198,5 +229,9 @@ if __name__ == "__main__":
         prep(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]))
     elif a[0] == "post":
         post(Path(a[1]), Path(a[2]), Path(a[3]), int(a[4]), int(a[5]))
+    elif a[0] == "prepchain":
+        prepchain(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]))
+    elif a[0] == "postchain":
+        postchain(Path(a[1]), Path(a[2]), Path(a[3]), int(a[4]), int(a[5]))
     elif a[0] == "dbg":
         dbg(Path(a[1]), Path(a[2]), int(a[3]))

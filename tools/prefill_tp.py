@@ -179,8 +179,94 @@ def main_k(work: Path, L: int, T0: int, K: int):
         print((out / "post.log").read_text())
 
 
+def main_chain(work: Path, L: int, NB: int, K: int):
+    """NB chained 128-row blocks of one prompt (block b at T0 = 128 b); block b's KV cache =
+    blocks 0..b-1's new K^T / V outputs, device resident (no f64 cache)."""
+    p = ChainPlan(work / "plan")
+    for m in rl.MODULES + ("batch_stream.py", "prefill_stream.py", "prefill_prep.py"):
+        shutil.copy(rl.TOOLS / m, p.root / m)
+    assert L % K == 0
+    c0 = ps.Cfg(T0=0)
+    na, shA = ps.attn_inputs(c0)
+    nm_, shM = ps.mlp_inputs(c0)
+    neffs = {b: p.neffs._get(f"pfc{b}k{K}", lambda d, b=b: ps.emit_layers(d, ps.Cfg(T0=128 * b, chain=b > 0), K,
+                                                                          f"pfc{b}k{K}")) for b in range(NB)}
+    RB = 4 * 128 * c0.H
+    KVB = 4 * 128 * 4 * 128
+    sizes = {}
+    p.lines.append("ccload 2")
+    for r in range(2):
+        p.lines.append(f"core {r}")
+        for b in range(NB):
+            p.lines.append(f"buf X{b}_{r} {RB} X{b}.bin")
+            p.lines.append(f"buf CS{b}_{r} {4 * 128 * 256} CS{b}.bin")
+        for l in range(L):
+            for tag, sh in (("A", shA), ("M", shM)):
+                for i, s_ in enumerate(sh):
+                    if i == 0 or (tag == "A" and i == 2):
+                        continue
+                    nm = f"{tag}{l}_r{r}_{i}"
+                    nb = 4 * int(np.prod(s_))
+                    sizes[nm] = nb
+                    p.lines.append(f"buf {nm} {nb} {nm}.bin")
+            for b in range(NB):
+                p.buf(f"Y{l}_{b}_{r}", RB)
+                p.buf(f"KN{l}_{b}_{r}", KVB)
+                p.buf(f"VN{l}_{b}_{r}", KVB)
+    sizes.update({f"A{l}_r{r}_2": 4 * 128 * 256 for l in range(L) for r in range(2)})
+    sizes.update({f"A0_r{r}_0": RB for r in range(2)})          # prep also writes block 0's rows
+    (p.root / "sizes.json").write_text(json.dumps(sizes))
+    mi = [i for i, x in enumerate(nm_) if i > 0 and x != "ones"]
+    for b in range(NB):
+        for g in range(L // K):
+            l0 = g * K
+            p.lines.append("par on")
+            for r in range(2):
+                p.lines.append(f"core {r}")
+                ins = [f"X{b}_{r}" if g == 0 else f"Y{l0 - 1}_{b}_{r}"]
+                for l in range(l0, l0 + K):
+                    ins += [f"CS{b}_{r}" if i == 2 else f"A{l}_r{r}_{i}" for i in range(1, len(shA))]
+                    for bb in range(b):
+                        ins += [f"KN{l}_{bb}_{r}", f"VN{l}_{bb}_{r}"]
+                    ins += [f"M{l}_r{r}_{i}" for i in mi]
+                outs = [f"output0=Y{l0 + K - 1}_{b}_{r}"]
+                for j in range(K):
+                    outs += [f"output{1 + 2 * j}=KN{l0 + j}_{b}_{r}", f"output{2 + 2 * j}=VN{l0 + j}_{b}_{r}"]
+                p.step(neffs[b], [f"input{i}={x}" for i, x in enumerate(ins)], outs)
+            p.lines.append("par off")
+    for r in range(2):
+        p.lines.append(f"core {r}")
+        for b in range(NB):
+            p.view(f"YB{b}_{r}", f"Y{L - 1}_{b}_{r}", 0, RB)
+            p.out(f"YB{b}_{r}")
+            for l in sorted({0, L - 1}):
+                p.out(f"KN{l}_{b}_{r}")
+                p.out(f"VN{l}_{b}_{r}")
+    (p.root / "pre.sh").write_text(PRE.replace("prefill_prep.py prep . {cache} {L} {T0}",
+                                               "prefill_prep.py prepchain . {cache} {L} {NB}").format(cache=CACHE, L=L,
+                                                                                                    NB=NB))
+    (p.root / "post.sh").write_text(f"/opt/aws_neuronx_venv_jax_0_9/bin/python prefill_prep.py postchain . \"$1\" "
+                                    f"{CACHE} {L} {NB}\nrm -f ./*.bin\n")
+    p.write(iters=5, bench=0)
+    out = work / "out"
+    neffchain_run.run(p.root, out, timeout=300, pre_timeout=5400)
+    t = (out / "timing.txt").read_text().splitlines() if (out / "timing.txt").exists() else []
+    chain = [x for x in t if x.startswith("chain")]
+    if chain:
+        tok = float(chain[0].split("avg")[1].split()[0])
+        print(f"L={L} chained {NB} blocks (K={K}): {128 * NB} tokens in {tok / 1000:.2f} ms -> "
+              f"{128 * NB * 1e6 / tok:.0f} tok/s")
+    if (out / "post.log").exists():
+        print((out / "post.log").read_text())
+
+
 if __name__ == "__main__":
     kk = [int(x.split("=")[1]) for x in sys.argv if x.startswith("--K=")]
+    nb = [int(x.split("=")[1]) for x in sys.argv if x.startswith("--chain=")]
+    if nb:
+        a = [x for x in sys.argv[1:] if not x.startswith("--")]
+        main_chain(Path(a[0]), int(a[1]), nb[0], kk[0] if kk else 5)
+        sys.exit()
     if kk:
         a = [x for x in sys.argv[1:] if not x.startswith("--")]
         main_k(Path(a[0]), int(a[1]), int(a[2]), kk[0])

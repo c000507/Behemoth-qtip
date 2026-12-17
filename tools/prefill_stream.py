@@ -46,8 +46,12 @@ DH = 2560                       # down-projection column half (5 banks)
 
 
 class Cfg:
-    def __init__(self, H=5120, NQ=16, NKV=4, I=16384, T0=0, eps=1e-5, theta=1e9):
+    def __init__(self, H=5120, NQ=16, NKV=4, I=16384, T0=0, eps=1e-5, theta=1e9, chain=False):
+        """chain: the KV cache arrives as the earlier blocks' own outputs (one new-K^T
+        [128 d, (j, s)] and one new-V [128 s, (j, d)] tensor per earlier block) instead
+        of one K^T [j*d, T0] / V [j*T0, d] pair."""
         self.H, self.NQ, self.NKV, self.I, self.T0, self.eps, self.theta = H, NQ, NKV, I, T0, eps, theta
+        self.chain = chain
         assert T0 % 128 == 0
         self.KT, self.FT, self.G = H // 128, I // 128, NQ // NKV
         self.RT, self.VT = NQ + NKV, NKV
@@ -254,7 +258,11 @@ def attn_inputs(c: Cfg):
     sh = [(M, c.H), (c.H, c.NC // 4), (128, 2 * M), (c.NQ * D, c.H // 4), (128, 128), (128, 128), (128, 128),
           (128, c.RT + c.VT), (128, c.KT), (128, c.KT)]
     names = ["x", "wcat", "cs", "wo", "ones", "rot", "mask", "wsq", "wso", "gw1"]
-    if c.CT:
+    if c.CT and c.chain:
+        for b in range(c.CT):
+            sh += [(128, c.NKV * M), (M, c.NKV * D)]
+            names += [f"kn{b}", f"vn{b}"]
+    elif c.CT:
         sh += [(c.NKV * 128, c.T0), (c.NKV * c.T0, D)]       # K^T cache [j, d, s], V cache [j, s, d]
         names += ["kcT", "vc"]
     return names, sh
@@ -661,7 +669,17 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
         KTB, VB = L["kv"], L["kv"] + 4 * CT * 128
         e_of = lambda t: L["e"] + 512 * t
         for j in range(NKV):
-            if CT:
+            if CT and c.chain:
+                w_ = [(n.SEM_PE, last_pv) if last_pv else None]
+                rbk = 4 * NKV * M
+                for b in range(CT):        # earlier blocks' own new-K^T / new-V tiles of kv head j
+                    for nm_, dst in ((f"kn{b}", KTB), (f"vn{b}", VB)):
+                        ww, w_[0] = w_[0], None
+                        P.pool_items += n.dma(SD["kv"], n.hbm(nmx(nm_), 4 * j * 128), (rbk, 1, 128, 1),
+                                              n.sbuf(dst + 512 * b), (n.PART_STRIDE, 1, 128, 1), 512, wait=ww)
+                        kv_n[0] += 1
+                P.pe_wait(SD["kv"], 16 * kv_n[0])
+            elif CT:
                 w_ = (n.SEM_PE, last_pv) if last_pv else None
                 P.pool_items += n.dma(SD["kv"], n.hbm(nmx("kcT"), 4 * j * 128 * c.T0), (4 * c.T0, 1, 128, 1),
                                       n.sbuf(KTB), (n.PART_STRIDE, 1, 128, 1), 4 * c.T0, wait=w_)
