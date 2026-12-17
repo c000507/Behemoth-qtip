@@ -101,6 +101,7 @@ class Cfg(bs.Cfg):
         self.TP = qr.tpad(M, self.RT)
         self.kv8, self.CH = kv8, CH
         self.NSLOT = KV8_SLOTS
+        self.ar16 = False         # bf16 all-reduce payload (cast after the column scale, widened in the residual add)
         assert CH % 128 == 0
 
 
@@ -146,7 +147,8 @@ def layout(c: Cfg, slot_bytes, nslots):
                        ("dq", M), ("bcs", M), ("qs0", 1), ("qs1", 1), ("qs2", 1), ("qs3", 1),
                        ("xq8", KT * M // 4 + 1), ("o8", NQ * M // 4 + 1), ("hn8", KT * M // 4 + 1),
                        ("a8", FT * M // 4 + 1), ("wsq", NTq), ("wso", KT), ("wsg", FT), ("wsu", FT), ("wsd", KT),
-                       ("gw1", KT), ("gw2", KT), ("rowbuf", 512 * 6), ("ib", 8 if c.kv8 else 0)):
+                       ("gw1", KT), ("gw2", KT), ("rowbuf", 512 * 6), ("ib", 8 if c.kv8 else 0),
+                       ("arS", KT * M // 2 if c.ar16 else 0)):
         lay[name] = s
         s += _align(4 * size)
     # kv8 attention scratch aliases the projection row buffer (free between the qkv and o projections;
@@ -346,10 +348,11 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         return ve.n
 
     def tp_allreduce(src, dst, k, wait):
-        rb = 4 * KT * M
+        rb = (2 if c.ar16 else 4) * KT * M
         b_ = n.dma(CC_OUT, n.sbuf(src), (n.PART_STRIDE, 1, 128, 1), cc.vaddr(VV0 + 2 * k), (rb, 1, 128, 1), rb,
                    wait=wait)
         b_ += cc.allreduce(cc.vaddr(VV0 + 2 * k), cc.vaddr(VV0 + 2 * k + 1), 128 * KT * M, upd=cc.CC_SEM + k,
+                           dtype=cc.DT_BF16 if c.ar16 else cc.DT_F32,
                            wait=(CC_OUT, 16 * (k + 1)))
         b_ += n.dma(CC_IN, cc.vaddr(VV0 + 2 * k + 1), (rb, 1, 128, 1), n.sbuf(dst), (n.PART_STRIDE, 1, 128, 1), rb,
                     wait=(cc.CC_SEM + k, 1))
@@ -742,8 +745,11 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         a_P = proj(wn("wo", l), NQ, H, lambda h: L["o8"] + M * h, [2, 3, 4, 5, 6, 7], L["Po"], 0,
                    (n.SEM_ACT, a_q), s_o)
         colscale(L["Po"], L["wso"], KT, (n.SEM_ACT, a_P))
-        P.pool_items += tp_allreduce(L["Po"], L["arA"], 2 * l, (n.SEM_DVE, ve.n))
-        ve.op(n.tensor_tensor, L["arA"], L["xT"], L["h1"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 1)))
+        if c.ar16:
+            ve.op(ttx(L["Po"], flat(KT * M), L["Po"], flat(KT * M), L["arS"], flat(KT * M), n.ALU_MAX, out_dt=6))
+        P.pool_items += tp_allreduce(L["arS"] if c.ar16 else L["Po"], L["arA"], 2 * l, (n.SEM_DVE, ve.n))
+        ve.op(ttx(L["arA"], flat(KT * M), L["xT"], flat(KT * M), L["h1"], flat(KT * M), n.ALU_ADD,
+                  in_dt=0xA6 if c.ar16 else 0xAA), ext=(CC_IN, 16 * (2 * l + 1)))
         d_hn = rms(L["h1"], L["hn"], L["gw2"], KT, 1, None)
         # ---------------- MLP
         a_q, s_h = quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 7)
@@ -759,8 +765,11 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         a_d = proj(wn("wd", l), FT, H, lambda f: L["a8"] + M * f, [0, 1, 2, 3, 4, 5], L["dn"], 6, (n.SEM_ACT, a_q),
                    s_a)
         colscale(L["dn"], L["wsd"], KT, (n.SEM_ACT, a_d))
-        P.pool_items += tp_allreduce(L["dn"], L["arB"], 2 * l + 1, (n.SEM_DVE, ve.n))
-        ve.op(n.tensor_tensor, L["arB"], L["h1"], L["y"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 2)))
+        if c.ar16:
+            ve.op(ttx(L["dn"], flat(KT * M), L["dn"], flat(KT * M), L["arS"], flat(KT * M), n.ALU_MAX, out_dt=6))
+        P.pool_items += tp_allreduce(L["arS"] if c.ar16 else L["dn"], L["arB"], 2 * l + 1, (n.SEM_DVE, ve.n))
+        ve.op(ttx(L["arB"], flat(KT * M), L["h1"], flat(KT * M), L["y"], flat(KT * M), n.ALU_ADD,
+                  in_dt=0xA6 if c.ar16 else 0xAA), ext=(CC_IN, 16 * (2 * l + 2)))
         d_y = ve.n
         # ---------------- output rows (y: last layer; kv: every layer), waves of 4 tiles per bank
         outs = [(tile(L["y"], t), L["yo"] + 512 * t) for t in range(KT)] if l == layers - 1 else []

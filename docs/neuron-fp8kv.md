@@ -185,3 +185,36 @@ each row's whole cache in SB: NKV*S*512 B per slot, 4 slots).
 1,056), f32 163,840. Pool: **~141,000 tokens fp8 vs ~36,400 f32** (3.9x),
 e.g. 8 x 16k or 34 x 4k sequences; minus whatever the serving loop adds
 (the batch NEFFs, an on-device fp8 lm_head ~335 MB/core = ~8,300 tokens).
+
+## 5. Overflow of the old exp without max subtraction (tools/score_max.py)
+
+f64 forward of the 4 prompts (128 tokens) through 40 layers, largest
+attention logit q.k/sqrt(D) per layer: 4.9 .. 12.5 (layer 0 12.5, layers
+37-39 11.2-12.2; at the decode position <= 11.3). f32 / bf16 exp overflows
+above 88.7, so the old graphs never came close on these prompts (e^12.5 =
+2.7e5; the sum over 128 keys is far from 3.4e38). The running max matters
+for long contexts and adversarial / attention-sink-heavy inputs, and it
+costs nothing measurable here (the max is a min-reduce that runs anyway).
+No real long-context prompts were run (the long caches are tiled), so the
+"would have overflowed" count at 2k-16k is not measured: 0 cases found.
+
+## 6. f32 audit (decode graph, batch_stream kv8)
+
+| buffer | dtype now | role | status |
+|---|---|---|---|
+| PSUM (all matmuls) | f32 | accumulation | stays f32 |
+| x, xT, h1, y (residual stream) | f32 | residual | stays f32 (emulation: bf16 residual flips top-1 2/4) |
+| sq, xn, hn (rms) | f32 | normed inputs, quantised to fp8 right after | candidate bf16 (not done) |
+| PT, PTr, t1, t2, rq (q/k/v, rope) | f32 | q feeds attention as bf16 (qm), k/v quantised to fp8 | candidate bf16 (not done) |
+| scores y [16, CH] | f32 | exp input (SB) | small (16 partitions); kept |
+| p, p^T x sv (pm), qm | **bf16** | attention | done |
+| o (attention out, per head row) | f32 [16, 128] + o tiles [128, NQ*M] | quantised to fp8 for o-proj | candidate bf16 |
+| K/V cache | **fp8** + f32 scales | | done |
+| Po, dn -> all-reduce payload | f32; **bf16 with --ar16** | AR | see below |
+| g, u, th (MLP) | f32 [128, FT*M] (largest: 3 x 4 KB/row) | quantised to fp8 for the down proj | candidate bf16: frees ~6 KB/row-of-M |
+| absn, rowbuf | f32 scratch | quant / row layout | follow their producers |
+
+Device facts for the conversions (all verified): ACT out bf16 RNE, ACT in
+bf16 (byte 32 low nibble), DVE TT byte 12 = (in1 dtype << 4) | in0 dtype
+(**tools/mixed_probe.py: 0xA6 = bf16 in0 + f32 in1, exact**), DVE TS byte
+32/33, PE bf16 stationary with fp8 moving.
