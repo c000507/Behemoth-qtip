@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import real_prep as rp  # noqa: E402
 
 POS = rp.POS
+POS_H = 2047          # handoff: the decode token's position (prefill covers 0..2046, S = 2048)
 
 
 def tokens(p):
@@ -63,7 +64,7 @@ def ref(cache: Path, NP: int, L: int):
         print(f"ref layer {l}: {time.time() - t0:.1f} s", flush=True)
 
 
-def prep(plan: Path, cache: Path, B: int, L: int, NP: int, kv8=False, ctx=0, CH=512):
+def prep(plan: Path, cache: Path, B: int, L: int, NP: int, kv8=False, ctx=0, CH=512, hand=None):
     import json
     import time
     import batch_stream as bt
@@ -71,18 +72,25 @@ def prep(plan: Path, cache: Path, B: int, L: int, NP: int, kv8=False, ctx=0, CH=
     S_ = ctx or rp.S
     c = bt.Cfg(B, kv8=kv8, CH=CH, H=rp.H, NQ=rp.NQ // TPn, NKV=rp.NKV // TPn, S=S_, I=rp.I // TPn, POS=S_ - 1,
                eps=rp.EPS, theta=rp.THETA)
-    SHR = (3, 4, 12, 20) if ctx else ()
+    SHR = (3, 4, 12, 20) if ctx and not hand else ()
     sizes = json.loads((plan / "sizes.json").read_text())
     FFl = rp.I // TPn
     x0 = np.stack([np.load(cache / f"p{b % NP}" / "x0.npy") for b in range(B)])
+    if hand:      # prefill -> decode handoff: x = the embedding of prompt token POS, cache = the prefill's fp8 cache
+        import prefill_prep as pp
+        emb = rp.bf16_rows(rp.safetensor("model.embed_tokens.weight")[pp.tokens()[POS_H:POS_H + 1]]).astype(np.float32)
+        x0 = np.repeat(emb, B, 0)
     for l in range(L):
         t0 = time.time()
         w = rp.load_prepared(l)
         _, g1, g2 = rp.layer_codes(l)
         f32v = lambda bb: bb.view(np.float32)
-        Ks = [np.load(cache / f"p{p}" / f"K{l}.npy") for p in range(NP)]
-        Vs = [np.load(cache / f"p{p}" / f"V{l}.npy") for p in range(NP)]
-        if ctx:      # tile the real 127-token cache to POS = ctx - 1 tokens
+        if hand:
+            Ks = Vs = [np.zeros((rp.NKV, 0, 128), np.float32)] * NP
+        else:
+            Ks = [np.load(cache / f"p{p}" / f"K{l}.npy") for p in range(NP)]
+            Vs = [np.load(cache / f"p{p}" / f"V{l}.npy") for p in range(NP)]
+        if ctx and not hand:      # tile the real 127-token cache to POS = ctx - 1 tokens
             Ks = [np.concatenate([k_] * (-(-c.POS // k_.shape[1])), 1)[:, :c.POS] for k_ in Ks]
             Vs = [np.concatenate([v_] * (-(-c.POS // v_.shape[1])), 1)[:, :c.POS] for v_ in Vs]
             if l > 0:        # the cache tensors are shared by all layers (written once, from layer 0)
@@ -98,6 +106,10 @@ def prep(plan: Path, cache: Path, B: int, L: int, NP: int, kv8=False, ctx=0, CH=
             hk = slice(r * rp.NKV // TPn, (r + 1) * rp.NKV // TPn)
             ins = bt.assemble(c, x0, [Ks[b % NP][hk] for b in range(B)], [Vs[b % NP][hk] for b in range(B)],
                               Wr, g1, g2)
+            if hand:
+                for i, nm_, dt_ in ((3, "KC", np.uint8), (4, "VC", np.uint8), (12, "SK", np.float32), (20, "SV", np.float32)):
+                    a_ = np.fromfile(Path(hand) / f"{nm_}{l}_{r}", dt_)
+                    ins[i] = np.tile(a_, B).view(np.float32).reshape(ins[i].shape)
             for i, a_ in enumerate(ins):
                 if (i == 0 or i in SHR) and l > 0:
                     continue
@@ -155,13 +167,45 @@ def post(plan: Path, out: Path, cache: Path, B: int, L: int, NP: int, tag: str):
         print(f"vs run {f.stem}: rows 0..{k - 1} bitwise equal {eq}, max|d| {md:.3e}")
 
 
+def posthand(out: Path, B: int, L: int, hand: Path, prefcache: Path):
+    """decode rows after the prefill handoff vs the f64 forward of the 2176-token prompt (row POS_H) and vs the
+    prefill's own output for that position."""
+    import prefill_prep as pp
+    normf = rp.bf16_rows(rp.safetensor("model.norm.weight"))
+    head = rp.safetensor("lm_head.weight")
+
+    def logits(y):
+        h = rp.rms(np.asarray(y, np.float64)[None], normf)[0].astype(np.float32)
+        o = np.empty(head.shape[0], np.float32)
+        for i in range(0, head.shape[0], 8192):
+            o[i:i + 8192] = rp.bf16_rows(head[i:i + 8192]) @ h
+        return o
+    Y = [np.fromfile(out / f"Y{r}", np.float32).reshape(B, rp.H) for r in range(2)]
+    print(f"ranks bit-identical: {np.array_equal(Y[0], Y[1])}; rows identical: {np.array_equal(Y[0][0], Y[0][1])}")
+    yr = np.asarray(np.load(prefcache / f"H{L - 1}.npy", mmap_mode="r")[POS_H])
+    yp = np.fromfile(hand / "y_prefill", np.float32)
+    Lr, Lp = logits(yr), logits(yp)
+    tr = np.argsort(-Lr)[:10]
+    for name, y in (("decode after prefill", Y[0][0]), ("prefill row (same position)", yp)):
+        Lg = logits(y)
+        top = np.argsort(-Lg)[:10]
+        print(f"{name:28s}: y rel-L2 {np.linalg.norm(y - yr) / np.linalg.norm(yr):.3e} | logits rel-L2 "
+              f"{np.linalg.norm(Lg - Lr) / np.linalg.norm(Lr):.3e} | top1 {'==' if top[0] == tr[0] else '!='} "
+              f"top5 {len(set(top[:5]) & set(tr[:5]))}/5 top10 {len(set(top) & set(tr))}/10 | gap ref "
+              f"{Lr[tr[0]] - Lr[tr[1]]:.3f} ours {Lg[top[0]] - Lg[top[1]]:.3f}")
+    print(f"decode vs prefill rows: y rel-L2 {np.linalg.norm(Y[0][0] - yp) / np.linalg.norm(yp):.3e}, logits rel-L2 "
+          f"{np.linalg.norm(logits(Y[0][0]) - Lp) / np.linalg.norm(Lp):.3e}")
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a[0] == "ref":
         ref(Path(a[1]), int(a[2]), int(a[3]))
     elif a[0] == "prep":
         prep(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]), int(a[5]), len(a) > 6 and a[6] == "1",
-             int(a[7]) if len(a) > 7 else 0, int(a[8]) if len(a) > 8 else 512)
+             int(a[7]) if len(a) > 7 else 0, int(a[8]) if len(a) > 8 else 512, a[9] if len(a) > 9 else None)
+    elif a[0] == "posthand":
+        posthand(Path(a[1]), int(a[2]), int(a[3]), Path(a[4]), Path(a[5]))
     elif a[0] == "post":
         post(Path(a[1]), Path(a[2]), Path(a[3]), int(a[4]), int(a[5]), int(a[6]), a[7])
 

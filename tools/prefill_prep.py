@@ -420,6 +420,7 @@ def postchain8(plan: Path, out: Path, cache: Path, L: int, NB: int, S: int, save
             for r in range(2):
                 for nm in ("KC", "VC", "SK", "SV"):
                     os.replace(out / f"{nm}{l}_{r}", Path(save) / f"{nm}{l}_{r}")
+        np.fromfile(out / f"YB{NB - 1}_0", np.float32).reshape(128, rp.H)[127].tofile(Path(save) / "y_prefill")
 
 
 if __name__ == "__main__":

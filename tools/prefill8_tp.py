@@ -117,6 +117,7 @@ def chain(work, L, NB, K, save=""):
                         continue
                     nm = f"{tag}{l}_r{r}_{i}"
                     p.lines.append(f"buf {nm} {4 * int(np.prod(s_))} {nm}.bin")
+                    p.sizes[nm] = 4 * int(np.prod(s_))
             for b in range(NB):
                 p.buf(f"Y{l}_{b}_{r}", RB)
     mi = [i for i, x in enumerate(nm_) if i > 0 and x != "ones"]
