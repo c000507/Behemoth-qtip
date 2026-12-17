@@ -121,7 +121,9 @@ def main_k(work: Path, L: int, T0: int, K: int):
     for m in rl.MODULES + ("batch_stream.py", "prefill_stream.py", "prefill_prep.py"):
         shutil.copy(rl.TOOLS / m, p.root / m)
     assert L % K == 0
-    nL = p.neffs._get(f"pfl{T0}k{K}", lambda d: ps.emit_layers(d, c, K, f"pfl{T0}k{K}"))
+    import os
+    tag = os.environ.get("PREFILL_RING", "")
+    nL = p.neffs._get(f"pfl{T0}k{K}{tag}", lambda d: ps.emit_layers(d, c, K, f"pfl{T0}k{K}{tag}"))
     na, shA = ps.attn_inputs(c)
     nm_, shM = ps.mlp_inputs(c)
     RB = 4 * 128 * c.H

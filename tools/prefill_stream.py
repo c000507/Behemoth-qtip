@@ -233,6 +233,10 @@ def _layout(regions, top_regions, slot_bytes, nslots):
 
 
 def _fit(make):
+    import os
+    if os.environ.get("PREFILL_RING"):        # e.g. 8192x6: force a ring (experiments)
+        sb, ns = (int(v) for v in os.environ["PREFILL_RING"].split("x"))
+        return make(sb, ns), sb, ns
     for sb, ns in ((32768, 4), (24576, 4), (16384, 4), (12288, 4), (8192, 4)):
         try:
             return make(sb, ns), sb, ns
@@ -559,12 +563,15 @@ def layers_outputs(c: Cfg, K: int):
     return [(M, c.H)] + [(128, c.NKV * M), (M, c.NKV * D)] * K
 
 
-def build_layers(c: Cfg, K: int, dbg=()):
+GCP = 1536                     # pipelined MLP column group (double-buffered g / u / a8)
+
+
+def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
     """K consecutive layers (attention half + MLP half each) in one graph; layer l+1
     reads layer l's y^T in place, h1 never leaves SB. Outputs: y rows of the last layer,
     new K^T / V rows of every layer."""
     KT, RT, VT, NQ, NKV, G, H, CT, I = c.KT, c.RT, c.VT, c.NQ, c.NKV, c.G, c.H, c.CT, c.I
-    NTq, NG = RT + VT, GC // 128
+    NTq, NG, NGP = RT + VT, GC // 128, GCP // 128
     names, sh = layers_inputs(c, K)
     idx = {nm: i for i, nm in enumerate(names)}
     regions = [("xT", 4 * KT * M), ("xn", 4 * KT * M), ("absn", 4 * KT * M), ("sq", "xn+0"), ("hn", "xn+0"),
@@ -583,15 +590,25 @@ def build_layers(c: Cfg, K: int, dbg=()):
     P, ve, B, bk, R, SD = X.P, X.ve, X.B, X.bk, X.ring, X.SD
     SD["kvo"] = SD["k2"]
     tile = X.tile
-    groups = [(g0, min(GC, I - g0)) for g0 in range(0, I, GC)]
+    gcs = GCP if pipe else GC
+    groups = [(g0, min(gcs, I - g0)) for g0 in range(0, I, gcs)]
     for l in range(K):
         R.plan_rows(f"wcat#{l}", idx[f"wcat#{l}"], H, c.NC, GC)
         R.plan_rows(f"wo#{l}", idx[f"wo#{l}"], NQ * D, H, GC)
-        for g0, ng in groups:
-            plan_sub(R, f"wg#{l}", idx[f"wg#{l}"], I, list(range(KT)), g0, ng)
-            plan_sub(R, f"wu#{l}", idx[f"wu#{l}"], I, list(range(KT)), g0, ng)
-            for h0 in range(0, H, DH):
-                plan_sub(R, f"wd#{l}", idx[f"wd#{l}"], H, list(range(g0 // 128, (g0 + ng) // 128)), h0, DH)
+        gu = lambda g0, ng: (plan_sub(R, f"wg#{l}", idx[f"wg#{l}"], I, list(range(KT)), g0, ng),
+                             plan_sub(R, f"wu#{l}", idx[f"wu#{l}"], I, list(range(KT)), g0, ng))
+        dd = lambda g0, ng: [plan_sub(R, f"wd#{l}", idx[f"wd#{l}"], H, list(range(g0 // 128, (g0 + ng) // 128)),
+                                      h0, DH) for h0 in range(0, H, DH)]
+        if pipe:        # PE order: G0 U0 | G1 U1 D0 | G2 U2 D1 | ... | D_last
+            gu(*groups[0])
+            for gi in range(len(groups)):
+                if gi + 1 < len(groups):
+                    gu(*groups[gi + 1])
+                dd(*groups[gi])
+        else:
+            for g0, ng in groups:
+                gu(g0, ng)
+                dd(g0, ng)
     shared = ["ones", "rot", "mask", "cs"]
     per_layer = ["wsq", "wso", "gw1", "wsg", "wsu", "wsd", "gw2"]
     CW0, CWl = 16 * len(shared), 16 * len(per_layer)
@@ -694,25 +711,44 @@ def build_layers(c: Cfg, K: int, dbg=()):
         # ---------------- MLP half (input h1^T in xT)
         d_hn = X.rms(L["xT"], L["hn"], L["gw2"], KT, 1, None)
         a_q, s_h = X.quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 1, reg="qs0")
+        gbuf = lambda gi: L["g"] + (4 * NGP * M if pipe else 0) * (gi % 2)
+        ubuf = lambda gi: L["u"] + (4 * NGP * M if pipe else 0) * (gi % 2)
+        abuf = lambda gi: L["a8"] + (NGP * M if pipe else 0) * (gi % 2)
+
+        def stage_a(gi, first_wait):
+            g0, ng = groups[gi]
+            nt = ng // 128
+            ag = X.proj_rows(f"wg#{l}", list(range(KT)), g0, ng, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5],
+                             first_wait, s_h, L["rowbuf"])
+            ag = X.to_tiles(L["rowbuf"], nt, gbuf(gi), 6, first_wait=(n.SEM_ACT, ag))
+            au = X.proj_rows(f"wu#{l}", list(range(KT)), g0, ng, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5],
+                             None, s_h, L["rowbuf"])
+            au = X.to_tiles(L["rowbuf"], nt, ubuf(gi), 7, first_wait=(n.SEM_ACT, au))
+            return ag, au
+
+        a_gu = stage_a(0, (n.SEM_ACT, a_q))
         first = True
         for gi, (g0, ng) in enumerate(groups):
             nt = ng // 128
-            a_g = X.proj_rows(f"wg#{l}", list(range(KT)), g0, ng, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5],
-                              (n.SEM_ACT, a_q) if gi == 0 else None, s_h, L["rowbuf"])
-            a_g = X.to_tiles(L["rowbuf"], nt, L["g"], 6, first_wait=(n.SEM_ACT, a_g))
-            a_u = X.proj_rows(f"wu#{l}", list(range(KT)), g0, ng, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5],
-                              None, s_h, L["rowbuf"])
-            a_u = X.to_tiles(L["rowbuf"], nt, L["u"], 7, first_wait=(n.SEM_ACT, a_u))
-            X.colscale(L["g"], L["wsg"] + 4 * (g0 // 128), nt, (n.SEM_ACT, a_g))
-            X.colscale(L["u"], L["wsu"] + 4 * (g0 // 128), nt, (n.SEM_ACT, a_u))
-            a_th = P.act_op(L["g"], L["absn"], nt * M, n.F_TANH, wait=(n.SEM_DVE, ve.n), scale=0.5)
-            ve.op(n.ts, L["absn"], L["absn"], nt * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5, ext=(n.SEM_ACT, a_th))
-            ve.op(n.tensor_tensor, L["absn"], L["g"], L["absn"], nt * M, n.ALU_MUL)
-            ve.op(n.tensor_tensor, L["absn"], L["u"], L["u"], nt * M, n.ALU_MUL)
-            a_qa, s_a = X.quantize(L["u"], nt, L["a8"], (n.SEM_DVE, ve.n), 7, reg=f"qs{1 + gi % 2}")
+            # B(g), part 1: column scales and tanh (ACT) ahead of A(g+1) in the ACT queue
+            X.colscale(gbuf(gi), L["wsg"] + 4 * (g0 // 128), nt, (n.SEM_ACT, a_gu[0]))
+            X.colscale(ubuf(gi), L["wsu"] + 4 * (g0 // 128), nt, (n.SEM_ACT, a_gu[1]))
+            # tanh temp after the quant scratch (absn[0 : nt*M]): ACT has no interlock between
+            # g's fp8 cast (reads the scratch) and g+1's tanh
+            th = L["absn"] + 4 * NGP * M
+            a_th = P.act_op(gbuf(gi), th, nt * M, n.F_TANH, wait=(n.SEM_DVE, ve.n), scale=0.5)
+            if pipe and gi + 1 < len(groups):
+                nxt = stage_a(gi + 1, None)          # A(g+1): PE matmuls overlap the DVE chain of g
+            # B(g), part 2: silu * up, per-(row, group) quant
+            ve.op(n.ts, th, th, nt * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5, ext=(n.SEM_ACT, a_th))
+            ve.op(n.tensor_tensor, th, gbuf(gi), th, nt * M, n.ALU_MUL)
+            ve.op(n.tensor_tensor, th, ubuf(gi), ubuf(gi), nt * M, n.ALU_MUL)
+            a_qa, s_a = X.quantize(ubuf(gi), nt, abuf(gi), (n.SEM_DVE, ve.n), 7 if not pipe else 5,
+                                   reg=f"qs{1 + gi % 2}")
+            # C(g): down partial
             k0 = g0 // 128
             for hh, h0 in enumerate(range(0, H, DH)):
-                a_d = X.proj_rows(f"wd#{l}", list(range(k0, k0 + nt)), h0, DH, lambda k: L["a8"] + M * (k - k0),
+                a_d = X.proj_rows(f"wd#{l}", list(range(k0, k0 + nt)), h0, DH, lambda k: abuf(gi) + M * (k - k0),
                                   [0, 1, 2, 3, 4], (n.SEM_ACT, a_qa) if hh == 0 else None, s_a, L["rowbuf"])
                 if first:
                     ve.op(n.ts, L["rowbuf"], L["dnr"] + 4 * h0, DH, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0,
@@ -722,6 +758,10 @@ def build_layers(c: Cfg, K: int, dbg=()):
                           ext=(n.SEM_ACT, a_d))
                 P.pe_wait(n.SEM_DVE, ve.n)
             first = False
+            if not pipe and gi + 1 < len(groups):
+                nxt = stage_a(gi + 1, None)
+            if gi + 1 < len(groups):
+                a_gu = nxt
         a_dn = X.to_tiles(L["dnr"], KT, L["dn"], 0, first_wait=(n.SEM_DVE, ve.n))
         X.colscale(L["dn"], L["wsd"], KT, (n.SEM_ACT, a_dn))
         X.allreduce(L["dn"], L["dn"], 2 * l + 1, (n.SEM_DVE, ve.n), KT)
