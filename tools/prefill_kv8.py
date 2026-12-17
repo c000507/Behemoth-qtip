@@ -19,6 +19,7 @@ last chunk: o / l, PE transpose to [128 d, 128 q] = the o-proj stationary tiles.
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -75,7 +76,12 @@ def kv8_items(c, nslk):
         it = [(nm, nb) for nm, nb in it if nm not in ("lst", "ost", "yb0", "yb1", "krow", "absk", "tmpv")]
         it += [("lst", 4 * NQ), ("ost", 4 * (D + 1) * NQ), ("tmpv", 64 + 4 * NQ)]
         it += [(f"yb{k}", 4 * 128) for k in range(3)]
-        it += [(f"kdq{k}", 2 * CHLx) for k in range(3)] + [(f"vq{k}", 2 * 136 * NTL) for k in range(3)]
+        if os.environ.get("PF_KF32", "1") == "1":       # K scores in f32 (2-pass PE): no bf16 rounding of K x sk
+            it = [(nm, nb) for nm, nb in it if nm != "qb"]
+            it += [(f"kdq{k}", 4 * CHLx) for k in range(2)]
+        else:
+            it += [(f"kdq{k}", 2 * CHLx) for k in range(3)]
+        it += [(f"vq{k}", 2 * 136 * NTL) for k in range(3)]
     for s_ in range(nslk):
         it += [(f"ks{s_}", NKV * CHLx), (f"vs{s_}", 512 * NTL), (f"svs{s_}", 16 * NTL), (f"skr{s_}", 4 * CHLx)]
     return it
@@ -113,6 +119,7 @@ class K8:
         self.dq = getattr(c, "dq", False)
         import os
         self.skb16 = os.environ.get("PF_SKB16", "0") == "1"
+        self.kf32 = self.dq and os.environ.get("PF_KF32", "1") == "1"
         self.vqact = os.environ.get("PF_VQACT", "1") == "1"
 
     # ---- instruction helpers (same encodings as batch_stream.build's closures)
@@ -176,7 +183,8 @@ class K8:
         # ---- q -> bf16, k rows for the quantisation
         if l == 0:
             st["ib"] = self.actx(ID, L["ib"], 128, n.F_COPY, nch=128, out_dt=BF16, wait=(n.SEM_IDENT, 16))
-        a_qb = self.actx(tile(L["PT"], 0), L["qb"], NQ * M, n.F_COPY, out_dt=BF16, wait=(n.SEM_DVE, d_rope))
+        a_qb = None if self.kf32 else self.actx(tile(L["PT"], 0), L["qb"], NQ * M, n.F_COPY, out_dt=BF16,
+                                                wait=(n.SEM_DVE, d_rope))
         a_k = X.tiles_to_rows(tile(L["PT"], NQ), NKV, L["krow"], 0, first_wait=(n.SEM_DVE, d_rope))
         # ---- new block: absmax -> scales -> codes
         ve.op(n.ts, L["krow"], L["absk"], NKV * D, n.ALU_MUL, -1.0, n.ALU_BYPASS, 0.0, ext=(n.SEM_ACT, a_k))
@@ -421,11 +429,13 @@ class K8:
             prep_skb(ci, j)
             skb, a_skb, par = skb_ready[(ci["i"], j)]
             gp = g % 3
+            kp = g % 2 if self.kf32 else gp
             kvpar[g] = gp
-            kd, vq = L[f"kdq{gp}"], L[f"vq{gp}"]
+            kvpar[(g, "k")] = kp
+            kd, vq = L[f"kdq{kp}"], L[f"vq{gp}"]
             kop = self.ttx(ci["ks"] + ci["jst"] * j, flat(n_), skb, flat(n_), kd, flat(n_), n.ALU_MUL,
                            in_dt=0x6E if self.skb16 else 0xAE,
-                           out_dt=BF16)
+                           out_dt=gs.FP32 if self.kf32 else BF16)
 
             def vop(wait=None, upd=None):
                 b_ = bytearray(tt3(0, flat(1), 0, flat(1), 0, flat(1), n.ALU_MUL, wait, upd))
@@ -461,15 +471,19 @@ class K8:
             g = (i // NQ) * NKV + j
             n_, p_ = ci["n"], i % 2
             sb = BK_SCd[i % 3]
-            while len(d_prep) <= min((i + 5) // G, ngrp - 1):
+            while len(d_prep) <= min((i + (4 if self.kf32 else 5)) // G, ngrp - 1):
                 prep_dq(len(d_prep))
             bk.claim(sb)
             if i == 0:
-                P.pe_wait(n.SEM_ACT, a_qb)
+                P.pe_wait(n.SEM_ACT, a_qb) if a_qb else P.pe_wait(n.SEM_DVE, d_rope)
             if h == j * G:
                 P.pe_wait(n.SEM_DVE, d_prep[g])
-            self.lwx(L["qb"] + 2 * M * h, M, 128, BF16, 2)
-            cS = self.mmx(L[f"kdq{kvpar[g]}"], n_, 128, M, 3, B[sb], BF16, sig=True)
+            if self.kf32:
+                cS = P.pe_group([(tile(L["PT"], h) + 0x1FC, L[f"kdq{kvpar[(g, 'k')]}"])], None, 128, 128, n_, B[sb],
+                                n_, 3, False)
+            else:
+                self.lwx(L["qb"] + 2 * M * h, M, 128, BF16, 2)
+                cS = self.mmx(L[f"kdq{kvpar[(g, 'k')]}"], n_, 128, M, 3, B[sb], BF16, sig=True)
             nb, nbp = L["mst"] + 4 * (2 * h + ci["i"] % 2), L["mst"] + 4 * (2 * h + (ci["i"] - 1) % 2)
             tm = L["lst"] + 4 * h
             al = L["tmpv"] + 8 + 4 * (i % 2)
@@ -578,11 +592,13 @@ class K8:
             prep_skb(ci, j)
             skb, a_skb, par = skb_ready[(ci["i"], j)]
             gp = g % 3
+            kp = g % 2 if self.kf32 else gp
             kvpar[g] = gp
-            kd, vq = L[f"kdq{gp}"], L[f"vq{gp}"]
+            kvpar[(g, "k")] = kp
+            kd, vq = L[f"kdq{kp}"], L[f"vq{gp}"]
             kop = self.ttx(ci["ks"] + ci["jst"] * j, flat(n_), skb, flat(n_), kd, flat(n_), n.ALU_MUL,
                            in_dt=0x6E if self.skb16 else 0xAE,
-                           out_dt=BF16)
+                           out_dt=gs.FP32 if self.kf32 else BF16)
 
             def vop(wait=None, upd=None):
                 b_ = bytearray(tt3(0, flat(1), 0, flat(1), 0, flat(1), n.ALU_MUL, wait, upd))
@@ -618,15 +634,19 @@ class K8:
             g = (i // NQ) * NKV + j
             n_, p_ = ci["n"], i % 2
             sb = BK_SCd[i % 3]
-            while len(d_prep) <= min((i + 5) // G, ngrp - 1):
+            while len(d_prep) <= min((i + (4 if self.kf32 else 5)) // G, ngrp - 1):
                 prep_dq(len(d_prep))
             bk.claim(sb)
             if i == 0:
-                P.pe_wait(n.SEM_ACT, a_qb)
+                P.pe_wait(n.SEM_ACT, a_qb) if a_qb else P.pe_wait(n.SEM_DVE, d_rope)
             if h == j * G:
                 P.pe_wait(n.SEM_DVE, d_prep[g])
-            self.lwx(L["qb"] + 2 * M * h, M, 128, BF16, 2)
-            cS = self.mmx(L[f"kdq{kvpar[g]}"], n_, 128, M, 3, B[sb], BF16, sig=True)
+            if self.kf32:
+                cS = P.pe_group([(tile(L["PT"], h) + 0x1FC, L[f"kdq{kvpar[(g, 'k')]}"])], None, 128, 128, n_, B[sb],
+                                n_, 3, False)
+            else:
+                self.lwx(L["qb"] + 2 * M * h, M, 128, BF16, 2)
+                cS = self.mmx(L[f"kdq{kvpar[(g, 'k')]}"], n_, 128, M, 3, B[sb], BF16, sig=True)
             nb, nbp = L["mst"] + 4 * (2 * h + ci["i"] % 2), L["mst"] + 4 * (2 * h + (ci["i"] - 1) % 2)
             tm = L["lst"] + 4 * h
             al = L["tmpv"] + 8 + 4 * (i % 2)

@@ -163,7 +163,7 @@ neuron-profile capture -n graph.neff -s ../prof.ntff --collectives-workers-per-n
 for f in ../prof*.ntff; do b=${{f%.ntff}}; neuron-profile view -n graph.neff -s $f --output-format json --output-file $b.json > view.log 2>&1; done
 cd ..
 for j in prof*.json; do echo == $j; {py} ana.py $j --seg {seg} --bins {bins} --top 14; done
-if [ -n "{win}" ]; then {py} prefill_win.py prof_rank_0_exec_3.json {win} | head -400; fi
+if [ -n "{win}" ]; then {py} prefill_win.py prof_rank_0_exec_3.json {win} | head -600; fi
 rm -f prof*.json prof*.ntff
 """
 

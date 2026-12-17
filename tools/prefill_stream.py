@@ -587,7 +587,8 @@ def layers_outputs(c: Cfg, K: int):
     return [(M, c.H)] + [(128, c.NKV * M), (M, c.NKV * D)] * K
 
 
-GCP = 1536                     # pipelined MLP column group (double-buffered g / u / a8)
+import os as _os
+GCP = int(_os.environ.get('PF_GCP', 1536))      # pipelined MLP column group (double-buffered g / u / a8)
 
 
 def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
@@ -621,6 +622,10 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
     P, ve, B, bk, R, SD = X.P, X.ve, X.B, X.bk, X.ring, X.SD
     SD["kvo"] = SD["k2"]
     tile = X.tile
+    import os
+    DH2 = int(os.environ.get("PF_DH2", "0"))          # down-projection pass width (0: DH = 2560, one bank set)
+    dpass = [(h0, min(DH2, H - h0)) for h0 in range(0, H, DH2)] if DH2 else [(h0, DH) for h0 in range(0, H, DH)]
+    dacc = [0, 0]
     gcs = GCP if pipe else GC
     groups = [(g0, min(gcs, I - g0)) for g0 in range(0, I, gcs)]
     for l in range(K):
@@ -631,7 +636,7 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
         gu = lambda g0, ng: (plan_sub(R, f"wg#{l}", idx[f"wg#{l}"], I, list(range(KT)), g0, ng),
                              plan_sub(R, f"wu#{l}", idx[f"wu#{l}"], I, list(range(KT)), g0, ng))
         dd = lambda g0, ng: [plan_sub(R, f"wd#{l}", idx[f"wd#{l}"], H, list(range(g0 // 128, (g0 + ng) // 128)),
-                                      h0, DH) for h0 in range(0, H, DH)]
+                                      h0, nc_) for h0, nc_ in dpass]
         if pipe:        # PE order: G0 U0 | G1 U1 D0 | G2 U2 D1 | ... | D_last
             gu(*groups[0])
             for gi in range(len(groups)):
@@ -804,6 +809,29 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
                                    reg=f"qs{1 + gi % 2}")
             # C(g): down partial
             k0 = g0 // 128
+            if DH2:
+                # down projection in passes of DH2 columns: two PSUM bank sets and two row buffers alternate, so the
+                # PE of pass p + 1 does not wait for the DVE accumulate of pass p
+                for hh, (h0, nc_) in enumerate(dpass):
+                    rbh = L["rowbuf"] + (4 * DH2 if hh % 2 else 0)
+                    if dacc[hh % 2]:
+                        P.pe_wait(n.SEM_DVE, dacc[hh % 2])
+                    a_d = X.proj_rows(f"wd#{l}", list(range(k0, k0 + nt)), h0, nc_, lambda k: abuf(gi) + M * (k - k0),
+                                      [3, 4, 5] if hh % 2 else [0, 1, 2], (n.SEM_ACT, a_qa) if hh == 0 else None, s_a,
+                                      rbh)
+                    if first:
+                        ve.op(n.ts, rbh, L["dnr"] + 4 * h0, nc_, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0,
+                              ext=(n.SEM_ACT, a_d))
+                    else:
+                        ve.op(n.tensor_tensor, rbh, L["dnr"] + 4 * h0, L["dnr"] + 4 * h0, nc_, n.ALU_ADD,
+                              ext=(n.SEM_ACT, a_d))
+                    dacc[hh % 2] = ve.n
+                first = False
+                if not pipe and gi + 1 < len(groups):
+                    nxt = stage_a(gi + 1, None)
+                if gi + 1 < len(groups):
+                    a_gu = nxt
+                continue
             for hh, h0 in enumerate(range(0, H, DH)):
                 a_d = X.proj_rows(f"wd#{l}", list(range(k0, k0 + nt)), h0, DH, lambda k: abuf(gi) + M * (k - k0),
                                   [0, 1, 2, 3, 4], (n.SEM_ACT, a_qa) if hh == 0 else None, s_a, L["rowbuf"])
