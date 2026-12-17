@@ -6,6 +6,7 @@
   chain WORK L NB K     NB chained 128-row blocks of the reference prompt, own fp8 cache, vs f64 (see prefill_prep)
 """
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -155,7 +156,19 @@ def chain(work, L, NB, K, save=""):
         print((out / "post.log").read_text())
 
 
-def timing(work, L, T0, K, S=None, nm="pf8t"):
+PROF_SH = """
+export PATH=/usr/local/bin:/opt/aws/neuron/bin:$PATH HOME=/home/ubuntu NEURON_RT_VISIBLE_CORES=0-1 NEURON_RT_ROOT_COMM_ID=127.0.0.1:62129
+mkdir -p prof.cap && cp {neff} prof.cap/graph.neff && cd prof.cap
+neuron-profile capture -n graph.neff -s ../prof.ntff --collectives-workers-per-node 2 --collectives-worker-count 2 --num-exec 3 --profile-nth-exec 3 > cap.log 2>&1 || echo capture rc $?
+for f in ../prof*.ntff; do b=${{f%.ntff}}; neuron-profile view -n graph.neff -s $f --output-format json --output-file $b.json > view.log 2>&1; done
+cd ..
+for j in prof*.json; do echo == $j; {py} ana.py $j --seg {seg} --bins {bins} --top 14; done
+if [ -n "{win}" ]; then {py} prefill_win.py prof_rank_0_exec_3.json {win} | head -400; fi
+rm -f prof*.json prof*.ntff
+"""
+
+
+def timing(work, L, T0, K, S=None, nm="pf8t", prof=False):
     c = ps.Cfg(T0=T0, kv8=True, S=S)
     p, nL, shA, shM, na, nm_ = setup(work, c, L, K, True, (), True, f"{nm}{T0}k{K}")
     steps(p, nL, shA, shM, L, K, nm_, False)
@@ -166,9 +179,15 @@ def timing(work, L, T0, K, S=None, nm="pf8t"):
         p.out(f"Y{r}")
     (p.root / "pre.sh").write_text(f"set -e\n{PY} prefill_prep.py ref {CACHE} 1\n{PY} prefill_prep.py prep8 . {CACHE} {L} {T0} {c.S} 1 1 1\n")
     (p.root / "post.sh").write_text(f"{PY} -c \"import numpy as np,sys;y=np.fromfile(sys.argv[1]+'/Y0',np.float32);print('Y finite',np.isfinite(y).all(),'absmax',np.abs(y).max())\" \"$1\"\nrm -f ./*.bin\n")
+    if prof:
+        shutil.copy(rl.TOOLS.parent / "deploy/neuron-reap/decode-prof/ana.py", p.root / "ana.py")
+        shutil.copy(rl.TOOLS / "prefill_win.py", p.root / "prefill_win.py")
+        seg = ",".join(["attn", "mlp"] * K)
+        with open(p.root / "post.sh", "a") as f:
+            f.write(PROF_SH.format(neff=f"{nm}{T0}k{K}.neff", py=PY, seg=seg, bins=int(os.environ.get("PBIN", "200")), win=os.environ.get("PWIN", "")))
     p.write(iters=10, bench=0)
     out = work / "out"
-    so = neffchain_run.run(p.root, out, timeout=600, pre_timeout=1800)
+    so = neffchain_run.run(p.root, out, timeout=1200 if prof else 600, pre_timeout=1800)
     chain = [x for x in so.splitlines() if x.startswith("chain")]
     if chain:
         tok = float(chain[0].split("avg")[1].split()[0])
@@ -182,6 +201,6 @@ if __name__ == "__main__":
     if a[0] == "chain":
         chain(Path(a[1]), int(a[2]), int(a[3]), int(a[4]), a[5] if len(a) > 5 else "")
     elif a[0] == "time":
-        timing(Path(a[1]), int(a[2]), int(a[3]), int(a[4]), int(a[5]) if len(a) > 5 else None)
+        timing(Path(a[1]), int(a[2]), int(a[3]), int(a[4]), int(a[5]) if len(a) > 5 and a[5] != "-" else None, prof="--prof" in sys.argv)
     elif a[0] == "attn":
         attn(Path(a[1]), int(a[2]), int(a[3]) if len(a) > 3 else None)

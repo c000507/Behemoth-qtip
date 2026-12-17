@@ -47,13 +47,15 @@ DH = 2560                       # down-projection column half (5 banks)
 
 class Cfg:
     def __init__(self, H=5120, NQ=16, NKV=4, I=16384, T0=0, eps=1e-5, theta=1e9, chain=False, kv8=False, S=None,
-                 MR=1, NSLK=2):
+                 MR=1, NSLK=2, dq=None):
         """chain: the KV cache arrives as the earlier blocks' own outputs (one new-K^T
         [128 d, (j, s)] and one new-V [128 s, (j, d)] tensor per earlier block) instead
         of one K^T [j*d, T0] / V [j*T0, d] pair."""
         self.H, self.NQ, self.NKV, self.I, self.T0, self.eps, self.theta = H, NQ, NKV, I, T0, eps, theta
         self.chain = chain
         self.kv8, self.MR, self.NSLK = kv8, MR, NSLK
+        import os
+        self.dq = bool(kv8 and (os.environ.get('PF_DQ', '1') == '1' if dq is None else dq))
         self.S = S or max(512, -(-(T0 + 128) // 512) * 512)     # kv8: cache capacity (keys), multiple of CHL = 512 (or < 512)
         assert not kv8 or (T0 + 128 <= self.S and (self.S % 512 == 0 or self.S < 512))
         assert T0 % 128 == 0
@@ -609,7 +611,8 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
         import prefill_kv8 as k8m
         top += [("ib", 256), ("sel8", 4 * NKV * 128)]
         regions += k8m.place(k8m.kv8_items(c, c.NSLK), [("xn", 0, 4 * (KT - NQ) * M), ("absn", 0, 4 * KT * M),
-                                                        ("rowbuf", 0, 4 * NTq * 128)])
+                                                        ("rowbuf", 0, 4 * NTq * 128)]
+                             + ([("xq8", 0, KT * M)] if c.dq else []))
     else:
         assert (CT + 1) * 512 <= 4 * (KT - NQ) * M and 2 * CT * 512 <= 4 * KT * M, "cache does not fit SB"
     (L, sb, ns) = _fit(lambda sb_, ns_: _layout(regions, top, sb_, ns_))

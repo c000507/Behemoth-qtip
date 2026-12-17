@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import block_stream as bst  # noqa: E402
 import glm_synth as gs  # noqa: E402
 import nisa as n  # noqa: E402
-from batch_stream import flat, rep_t, tt3  # noqa: E402
+from batch_stream import flat, pat as gs_pat, rep_t, tt3  # noqa: E402
 from block_synth import D, _align  # noqa: E402
 
 FP8, BF16 = bst.FP8, 6
@@ -71,6 +71,11 @@ def kv8_items(c, nslk):
           ("skb0", 4 * CHLx), ("skb1", 4 * CHLx), ("yb0", 4 * CHLx), ("yb1", 4 * CHLx), ("pb0", 2 * CHLx),
           ("pb1", 2 * CHLx), ("pm0", 2 * CHLx), ("pm1", 2 * CHLx), ("ost", 4 * D * NQ), ("mst", 4 * 2 * NQ),
           ("lst", 4 * NQ), ("tmpv", 64), ("on", 4 * D)]
+    if getattr(c, "dq", False):
+        it = [(nm, nb) for nm, nb in it if nm not in ("lst", "ost", "yb0", "yb1", "krow", "absk", "tmpv")]
+        it += [("lst", 4 * NQ), ("ost", 4 * (D + 1) * NQ), ("tmpv", 64 + 4 * NQ)]
+        it += [(f"yb{k}", 4 * 128) for k in range(3)]
+        it += [(f"kdq{k}", 2 * CHLx) for k in range(3)] + [(f"vq{k}", 2 * 136 * NTL) for k in range(3)]
     for s_ in range(nslk):
         it += [(f"ks{s_}", NKV * CHLx), (f"vs{s_}", 512 * NTL), (f"svs{s_}", 16 * NTL), (f"skr{s_}", 4 * CHLx)]
     return it
@@ -95,6 +100,8 @@ def place(items, arenas):
                 break
         else:
             raise ValueError(f"kv8 scratch does not fit: {name} {nb}")
+    if "skb0" in out and "krow" not in out:         # dq path: krow / absk are dead before the first skb is written
+        out["krow"], out["absk"] = out["skb0"], out["skb1"]
     return list(out.items())
 
 
@@ -103,6 +110,7 @@ class K8:
     def __init__(self, X, c, L, idx, nslk, sems):
         self.X, self.c, self.L, self.idx, self.nslk, self.sems = X, c, L, idx, nslk, sems
         self.P, self.ve, self.bk, self.B = X.P, X.ve, X.bk, X.B
+        self.dq = getattr(c, "dq", False)
 
     # ---- instruction helpers (same encodings as batch_stream.build's closures)
     def lwx(self, start, ncols, rows, dt, elem, wait=None):
@@ -372,8 +380,319 @@ class K8:
                 st["o_act"] = P.act_op(B[X_], tile(L["o"], h), M, n.F_COPY, wait=(n.SEM_PE, cE))
                 bk.read(X_, n.SEM_ACT, st["o_act"])
 
-        for i in range(len(units) + 1):
-            if i < len(units):
-                S_A(i)
-            if i >= 1:
-                rest(i - 1)
+        if not self.dq:
+            for i in range(len(units) + 1):
+                if i < len(units):
+                    S_A(i)
+                if i >= 1:
+                    rest(i - 1)
+            return
+
+        # ================= dequantised path (Cfg.dq): K^T / V dequantised to bf16 once per (chunk, kv head)
+        # PE  S = LW bf16 q^T x MM bf16 kdq  (= -scores: kdq = K codes x (-sk))      [128 q, n]  PSUM
+        # DVE min-reduce S (PSUM) / ACT alpha, p = exp(nb - S) bf16 / PE p^T / ACT p^T -> SB bf16
+        # PE  o_ps [128 q, 129] = sum_kt LW bf16 p^T x MM bf16 vq (V codes x sv | 1): column 128 = sum p
+        # ACT o *= alpha / DVE o += o_ps
+        # three software-pipeline stages per unit (q head, chunk): A (scores, max, alpha, p) at iteration u,
+        # T (p^T, copy) at u + 1, V (rescale, PV, o update) at u + 2
+        ALN = 136
+        BK_SCd = (3, 4, 7)
+        d_prep, kvpar = {}, {}
+        dadd = {}                                    # head -> DVE count of its last o update
+        ngrp = len(chunks) * NKV
+        for q_ in range(3):                # the ones column (128) of every vq tile, rewritten every layer
+            dst = L[f"vq{q_}"] + 2 * D
+            b_ = bytearray(n.act(L["ones"], dst, NTL, n.F_COPY, nch=128, wait=(n.SEM_DVE, d_rope) if q_ == 0 else None,
+                                 upd=n.SEM_ACT))
+            gs._pattern(b_, 48, dst, NTL, step=ALN)
+            b_[33] = BF16
+            P.act += b_
+            P.c["act"] += 1
+
+        def prep_dq(g):
+            ci, j = chunks[g // NKV], g % NKV
+            n_, ntc = ci["n"], ci["ntc"]
+            prep_skb(ci, j)
+            skb, a_skb, par = skb_ready[(ci["i"], j)]
+            gp = g % 3
+            kvpar[g] = gp
+            kd, vq = L[f"kdq{gp}"], L[f"vq{gp}"]
+            kop = self.ttx(ci["ks"] + ci["jst"] * j, flat(n_), skb, flat(n_), kd, flat(n_), n.ALU_MUL, in_dt=0xAE,
+                           out_dt=BF16)
+
+            def vop(wait=None, upd=None):
+                b_ = bytearray(tt3(0, flat(1), 0, flat(1), 0, flat(1), n.ALU_MUL, wait, upd))
+                gs_pat(b_, 16, ci["vs"] + 128 * j, (1, 512, 1), (128, ntc, 1))
+                gs_pat(b_, 32, ci["svs"] + 4 * j, (0, NKV, 1), (128, ntc, 1))
+                gs_pat(b_, 48, vq, (1, ALN, 1), (128, ntc, 1))
+                b_[12], b_[13], b_[15] = 0xAE, BF16, 128
+                return bytes(b_)
+            if ci["kind"] == "cur":
+                ve.op(kop, ext=(n.SEM_ACT, a_skb))
+                ve.op(vop)
+            else:
+                self.vdir(kop, (n.SEM_ACT, a_skb))
+                self.vdir(vop, (n.SEM_ACT, a_skb))
+            skb_use[par] = ve.n
+            d_prep[g] = ve.n
+            if ci["kind"] == "hbm" and j == NKV - 1:
+                nxt = ci["g"] + nsl
+                if nxt < len(hb):
+                    load(hb[nxt], (n.SEM_DVE, ve.n))
+
+        def S_Ad(i):
+            ci, h = units[i]
+            j = h // G
+            g = (i // NQ) * NKV + j
+            n_, p_ = ci["n"], i % 2
+            sb = BK_SCd[i % 3]
+            while len(d_prep) <= min((i + 5) // G, ngrp - 1):
+                prep_dq(len(d_prep))
+            bk.claim(sb)
+            if i == 0:
+                P.pe_wait(n.SEM_ACT, a_qb)
+            if h == j * G:
+                P.pe_wait(n.SEM_DVE, d_prep[g])
+            self.lwx(L["qb"] + 2 * M * h, M, 128, BF16, 2)
+            cS = self.mmx(L[f"kdq{kvpar[g]}"], n_, 128, M, 3, B[sb], BF16, sig=True)
+            nb, nbp = L["mst"] + 4 * (2 * h + ci["i"] % 2), L["mst"] + 4 * (2 * h + (ci["i"] - 1) % 2)
+            tm = L["lst"] + 4 * h
+            al = L["tmpv"] + 8 + 4 * (i % 2)
+            if ci["mask"]:
+                y = L[f"yb{i % 3}"]
+                self.vdir(self.ttx(B[sb], flat(n_), L["mask"], flat(n_), y, flat(n_), n.ALU_ADD), (n.SEM_PE, cS))
+                bk.read(sb, n.SEM_DVE, ve.n)
+                ve.op(n.reduce, y, nb, n_, n.ALU_MIN)
+                d_ = ve.n
+            else:
+                y = B[sb]
+                self.vdir(self.redx(y, tm, n_, n.ALU_MIN), (n.SEM_PE, cS))
+                bk.read(sb, n.SEM_DVE, ve.n)
+                ve.op(self.ttx(tm, flat(1), nbp, flat(1), nb, flat(1), n.ALU_MIN))
+                d_ = ve.n
+                self.actx(nbp, al, 1, n.F_EXP, wait=(n.SEM_DVE, d_), scale=-1.0, bias_ptr=nb)
+            unit_e[i] = self.actx(y, L[f"pb{p_}"], n_, n.F_EXP, out_dt=BF16,
+                                  wait=(n.SEM_DVE, d_) if ci["first"] else None, scale=-1.0, bias_ptr=nb)
+
+        def rest(i):
+            ci, h = units[i]
+            j = h // G
+            n_, ntc, p_ = ci["n"], ci["ntc"], i % 2
+            X_ = BK_X[p_]
+            pb, pm = L[f"pb{p_}"], L[f"pm{p_}"]
+            lr, o_ = L["lst"] + 4 * h, L["ost"] + 4 * D * h
+            al, lcp, rl = L["tmpv"] + 8 + 4 * p_, L["tmpv"] + 16 + 4 * p_, L["tmpv"] + 24
+            single = ci["first"] and ci["last"]
+            bk.claim(X_)
+            for kt in range(ntc):
+                self.lwx(pb + 2 * M * kt, M, 128, BF16, 2, wait=(n.SEM_ACT, unit_e[i]) if kt == 0 else None)
+                cT = self.mmx(L["ib"], M, 128, M, 3, B[X_] + 512 * kt, BF16, sig=kt == ntc - 1)
+            shp = ((0, NKV, 1), (M, ntc, 1))
+            self.vdir(self.ttx(B[X_], flat(M * ntc), ci["svs"] + 4 * j, shp, pm, flat(M * ntc), n.ALU_MUL, out_dt=BF16),
+                      (n.SEM_PE, cT))
+            bk.read(X_, n.SEM_DVE, ve.n)
+            d_pm = ve.n
+            # l and the o rescale run while the PE does PV
+            if ci["first"]:
+                self.vdir(self.redx(pb, lr, n_, n.ALU_ADD, in_dt=BF16), (n.SEM_ACT, unit_e[i]))
+            else:
+                self.vdir(self.redx(pb, lcp, n_, n.ALU_ADD, in_dt=BF16), (n.SEM_ACT, unit_e[i]))
+                ve.op(self.ttx(lr, flat(1), al, flat(1), lr, flat(1), n.ALU_MUL))
+                ve.op(self.ttx(lr, flat(1), lcp, flat(1), lr, flat(1), n.ALU_ADD))
+                ve.op(self.ttx(o_, flat(D), al, ((0, 1, 1), (D, 1, 1)), o_, flat(D), n.ALU_MUL))
+            pvb = BK_PV[p_]
+            bk.claim(pvb)
+            for kt in range(ntc):
+                self.lwx(pm + 2 * M * kt, M, 128, BF16, 2, wait=(n.SEM_DVE, d_pm) if kt == 0 else None)
+                cPV = self.mmx(ci["vs"] + 512 * kt + 128 * j, D, 128, M,
+                               (1 if kt == 0 else 0) | (2 if kt == ntc - 1 else 0), B[pvb], FP8, sig=kt == ntc - 1)
+            if ci["kind"] == "hbm" and h == NQ - 1:
+                nxt = ci["g"] + nsl
+                if nxt < len(hb):
+                    load(hb[nxt], (n.SEM_PE, cPV))
+            if not single:
+                if ci["first"]:
+                    self.vdir(lambda wait=None, upd=None: n.ts(B[pvb], o_, D, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0,
+                                                               wait=wait, upd=upd), (n.SEM_PE, cPV))
+                else:
+                    # chain op (not vdir): it reads o_, which the rescale op above writes
+                    ve.op(self.ttx(o_, flat(D), B[pvb], flat(D), o_, flat(D), n.ALU_ADD), ext=(n.SEM_PE, cPV))
+                bk.read(pvb, n.SEM_DVE, ve.n)
+            if ci["last"]:
+                ve.op(n.reciprocal, lr, rl, 1, ext=(n.SEM_PE, cPV) if single else None)
+                a_on = self.actx(B[pvb] if single else o_, L["on"], D, n.F_COPY, wait=(n.SEM_DVE, ve.n), scale_ptr=rl)
+                if single:
+                    bk.read(pvb, n.SEM_ACT, a_on)
+                bk.claim(X_)
+                cE = P.pe_group([(L["on"] + 4 * D - 4, ID)], (n.SEM_ACT, a_on), 128, M, 128, B[X_], 128, 2, True)
+                st["o_act"] = P.act_op(B[X_], tile(L["o"], h), M, n.F_COPY, wait=(n.SEM_PE, cE))
+                bk.read(X_, n.SEM_ACT, st["o_act"])
+
+        if not self.dq:
+            for i in range(len(units) + 1):
+                if i < len(units):
+                    S_A(i)
+                if i >= 1:
+                    rest(i - 1)
+            return
+
+        # ================= dequantised path (Cfg.dq): K^T / V dequantised to bf16 once per (chunk, kv head)
+        # PE  S = LW bf16 q^T x MM bf16 kdq  (= -scores: kdq = K codes x (-sk))      [128 q, n]  PSUM
+        # DVE min-reduce S (PSUM) / ACT alpha, p = exp(nb - S) bf16 / PE p^T / ACT p^T -> SB bf16
+        # PE  o_ps [128 q, 129] = sum_kt LW bf16 p^T x MM bf16 vq (V codes x sv | 1): column 128 = sum p
+        # ACT o *= alpha / DVE o += o_ps
+        # three software-pipeline stages per unit (q head, chunk): A (scores, max, alpha, p) at iteration u,
+        # T (p^T, copy) at u + 1, V (rescale, PV, o update) at u + 2
+        ALN = 136
+        BK_SCd = (3, 4, 7)
+        d_prep, kvpar = {}, {}
+        dadd = {}                                    # head -> DVE count of its last o update
+        ngrp = len(chunks) * NKV
+        for q_ in range(3):                # the ones column (128) of every vq tile, rewritten every layer
+            dst = L[f"vq{q_}"] + 2 * D
+            b_ = bytearray(n.act(L["ones"], dst, NTL, n.F_COPY, nch=128, wait=(n.SEM_DVE, d_rope) if q_ == 0 else None,
+                                 upd=n.SEM_ACT))
+            gs._pattern(b_, 48, dst, NTL, step=ALN)
+            b_[33] = BF16
+            P.act += b_
+            P.c["act"] += 1
+
+        def prep_dq(g):
+            ci, j = chunks[g // NKV], g % NKV
+            n_, ntc = ci["n"], ci["ntc"]
+            prep_skb(ci, j)
+            skb, a_skb, par = skb_ready[(ci["i"], j)]
+            gp = g % 3
+            kvpar[g] = gp
+            kd, vq = L[f"kdq{gp}"], L[f"vq{gp}"]
+            kop = self.ttx(ci["ks"] + ci["jst"] * j, flat(n_), skb, flat(n_), kd, flat(n_), n.ALU_MUL, in_dt=0xAE,
+                           out_dt=BF16)
+
+            def vop(wait=None, upd=None):
+                b_ = bytearray(tt3(0, flat(1), 0, flat(1), 0, flat(1), n.ALU_MUL, wait, upd))
+                gs_pat(b_, 16, ci["vs"] + 128 * j, (1, 512, 1), (128, ntc, 1))
+                gs_pat(b_, 32, ci["svs"] + 4 * j, (0, NKV, 1), (128, ntc, 1))
+                gs_pat(b_, 48, vq, (1, ALN, 1), (128, ntc, 1))
+                b_[12], b_[13], b_[15] = 0xAE, BF16, 128
+                return bytes(b_)
+            if ci["kind"] == "cur":
+                ve.op(kop, ext=(n.SEM_ACT, a_skb))
+                ve.op(vop)
+            else:
+                self.vdir(kop, (n.SEM_ACT, a_skb))
+                self.vdir(vop, (n.SEM_ACT, a_skb))
+            skb_use[par] = ve.n
+            d_prep[g] = ve.n
+            if ci["kind"] == "hbm" and j == NKV - 1:
+                nxt = ci["g"] + nsl
+                if nxt < len(hb):
+                    load(hb[nxt], (n.SEM_DVE, ve.n))
+
+        def S_Ad(i):
+            ci, h = units[i]
+            j = h // G
+            g = (i // NQ) * NKV + j
+            n_, p_ = ci["n"], i % 2
+            sb = BK_SCd[i % 3]
+            while len(d_prep) <= min((i + 5) // G, ngrp - 1):
+                prep_dq(len(d_prep))
+            bk.claim(sb)
+            if i == 0:
+                P.pe_wait(n.SEM_ACT, a_qb)
+            if h == j * G:
+                P.pe_wait(n.SEM_DVE, d_prep[g])
+            self.lwx(L["qb"] + 2 * M * h, M, 128, BF16, 2)
+            cS = self.mmx(L[f"kdq{kvpar[g]}"], n_, 128, M, 3, B[sb], BF16, sig=True)
+            nb, nbp = L["mst"] + 4 * (2 * h + ci["i"] % 2), L["mst"] + 4 * (2 * h + (ci["i"] - 1) % 2)
+            tm = L["lst"] + 4 * h
+            al = L["tmpv"] + 8 + 4 * (i % 2)
+            if ci["mask"]:
+                y = L[f"yb{i % 3}"]
+                self.vdir(self.ttx(B[sb], flat(n_), L["mask"], flat(n_), y, flat(n_), n.ALU_ADD), (n.SEM_PE, cS))
+                bk.read(sb, n.SEM_DVE, ve.n)
+                ve.op(n.reduce, y, nb, n_, n.ALU_MIN)
+                d_ = ve.n
+            else:
+                y = B[sb]
+                self.vdir(self.redx(y, tm, n_, n.ALU_MIN), (n.SEM_PE, cS))
+                bk.read(sb, n.SEM_DVE, ve.n)
+                ve.op(self.ttx(tm, flat(1), nbp, flat(1), nb, flat(1), n.ALU_MIN))
+                d_ = ve.n
+                self.actx(nbp, al, 1, n.F_EXP, wait=(n.SEM_DVE, d_), scale=-1.0, bias_ptr=nb)
+            unit_e[i] = self.actx(y, L[f"pb{p_}"], n_, n.F_EXP, out_dt=BF16,
+                                  wait=(n.SEM_DVE, d_) if ci["first"] else None, scale=-1.0, bias_ptr=nb)
+            if not ci["mask"]:
+                bk.read(sb, n.SEM_ACT, unit_e[i])
+                if not ci["first"]:
+                    # after p, not right behind alpha: the ACT has no interlock between alpha's write of `al` and a
+                    # scale_ptr read of it by the next instruction (wrong results when back to back)
+                    o_ = L["ost"] + 4 * (D + 1) * h
+                    a_rs[i] = self.actx(o_, o_, D + 1, n.F_COPY, wait=(n.SEM_DVE, dadd[h]) if h in dadd else None,
+                                        scale_ptr=al)
+
+        a_pt, a_rs = {}, {}
+
+        def T_d(i):
+            ci, h = units[i]
+            ntc, p_ = ci["ntc"], i % 2
+            X_ = BK_X[p_]
+            pb, pm = L[f"pb{p_}"], L[f"pm{p_}"]
+            bk.claim(X_)
+            for kt in range(ntc):
+                self.lwx(pb + 2 * M * kt, M, 128, BF16, 2, wait=(n.SEM_ACT, unit_e[i]) if kt == 0 else None)
+                cT = self.mmx(L["ib"], M, 128, M, 3, B[X_] + 512 * kt, BF16, sig=kt == ntc - 1)
+            a_pt[i] = self.actx(B[X_], pm, M * ntc, n.F_COPY, out_dt=BF16, wait=(n.SEM_PE, cT))
+            bk.read(X_, n.SEM_ACT, a_pt[i])
+
+        def V_d(i):
+            ci, h = units[i]
+            j = h // G
+            g = (i // NQ) * NKV + j
+            ntc, p_ = ci["ntc"], i % 2
+            pm = L[f"pm{p_}"]
+            o_ = L["ost"] + 4 * (D + 1) * h
+            rl = L["tmpv"] + 64 + 4 * h
+            vq = L[f"vq{kvpar[g]}"]
+            single = ci["first"] and ci["last"]
+            if not ci["first"]:
+                P.pe_wait(n.SEM_ACT, a_rs[i])
+            pvb = BK_PV[p_]
+            bk.claim(pvb)
+            for kt in range(ntc):
+                self.lwx(pm + 2 * M * kt, M, 128, BF16, 2, wait=(n.SEM_ACT, a_pt[i]) if kt == 0 else None)
+                cPV = self.mmx(vq + 2 * ALN * kt, D + 1, 128, M,
+                               (1 if kt == 0 else 0) | (2 if kt == ntc - 1 else 0), B[pvb], BF16, sig=kt == ntc - 1)
+            if not single:
+                if ci["first"]:
+                    self.vdir(lambda wait=None, upd=None: n.ts(B[pvb], o_, D + 1, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0,
+                                                               wait=wait, upd=upd), (n.SEM_PE, cPV))
+                else:
+                    # vdir: the rescale (ACT) is covered by the PE wait above, the previous o update by dadd
+                    self.vdir(self.ttx(o_, flat(D + 1), B[pvb], flat(D + 1), o_, flat(D + 1), n.ALU_ADD),
+                              (n.SEM_PE, cPV))
+                dadd[h] = ve.n
+                bk.read(pvb, n.SEM_DVE, ve.n)
+            if ci["last"]:
+                if single:
+                    ve.op(n.reciprocal, B[pvb] + 4 * D, rl, 1, ext=(n.SEM_PE, cPV))
+                else:
+                    ve.op(n.reciprocal, o_ + 4 * D, rl, 1)
+                a_on = self.actx(B[pvb] if single else o_, L["on"], D, n.F_COPY, wait=(n.SEM_DVE, ve.n), scale_ptr=rl)
+                if single:
+                    bk.read(pvb, n.SEM_ACT, a_on)
+                X_ = BK_X[p_]
+                bk.claim(X_)
+                cE = P.pe_group([(L["on"] + 4 * D - 4, ID)], (n.SEM_ACT, a_on), 128, M, 128, B[X_], 128, 2, True)
+                st["o_act"] = P.act_op(B[X_], tile(L["o"], h), M, n.F_COPY, wait=(n.SEM_PE, cE))
+                bk.read(X_, n.SEM_ACT, st["o_act"])
+
+        NU = len(units)
+        import os
+        L1, L2 = int(os.environ.get('PF_L1', 2)), int(os.environ.get('PF_L2', 4))                       # T runs L1 units behind A, V L2 units behind (stage order per iteration V, T, A)
+        for it in range(NU + L2):
+            if it >= L2:
+                V_d(it - L2)
+            if L1 <= it < NU + L1:
+                T_d(it - L1)
+            if it < NU:
+                S_Ad(it)
