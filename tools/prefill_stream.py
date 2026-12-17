@@ -329,15 +329,15 @@ def build_attn(c: Cfg, dbg=()):
             kv_n[0] += 2
             P.pe_wait(SD["kv"], 16 * kv_n[0])
         for h in range(j * G, (j + 1) * G):
-            hb = h % 2
-            sb_, ob_ = (3 + hb, 5 + hb)                      # scores bank, sums+PV bank
+            ob_ = 5 + h % 2                                  # sums + PV bank
             keys = [(KTB + 4 * 128 * t, VB + 512 * t, False) for t in range(CT)] + \
                 [(tile(L["PT"], NQ + j), L["vnew"] + 512 * j, True)]
             a_e = None
             for t, (kT, _, diag) in enumerate(keys):
-                slot = t % 4
-                if slot == 0:
-                    bk.claim(sb_)
+                # one bank per score tile (rotating): the PE must not write a bank the
+                # ACT is still exponentiating another tile from (1004 at 17 key tiles)
+                sb_, slot = (3, 4, 7)[(h * len(keys) + t) % 3], 0
+                bk.claim(sb_)
                 c_sc = P.pe_group([(kT + 0x1FC, tile(L["PT"], h))],
                                   (n.SEM_DVE, d_rope) if (h == 0 and t == 0) else None, 128, 128, M,
                                   B[sb_] + 512 * slot, M, 3, False)
