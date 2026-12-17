@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Box-side inputs / checks for batched Devstral TP decode (tools/batch_tp.py).
+
+  ref  CACHE NP L        f64 forward of NP prompts (128 real tokens each; prompt 0
+                         = the real_tp.py prompt) through L layers; caches per
+                         prompt: x0, per layer K/V (all heads, POS rows) and the
+                         row after the layer. Skips what is cached.
+  prep PLAN CACHE B L NP batch_stream inputs for B rows (row b = prompt b % NP),
+                         every layer, both TP ranks -> PLAN/L{l}_r{r}_{i}.bin
+  post PLAN OUT CACHE B L NP TAG
+                         per-row y and logits vs its prompt's f64 reference;
+                         rows with the same prompt compared bitwise; rows saved
+                         to CACHE/runs/TAG.npy and compared with every earlier
+                         run of the same L (batch invariance across B).
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import real_prep as rp  # noqa: E402
+
+POS = rp.POS
+
+
+def tokens(p):
+    rng = np.random.default_rng(2026 + p)
+    return rng.integers(1000, 131072, POS + 1)
+
+
+def ref(cache: Path, NP: int, L: int):
+    import time
+    cache.mkdir(parents=True, exist_ok=True)
+    emb = rp.safetensor("model.embed_tokens.weight")
+    Hs = {}
+    for p in range(NP):
+        d = cache / f"p{p}"
+        d.mkdir(exist_ok=True)
+        Hs[p] = rp.bf16_rows(emb[tokens(p)]).astype(np.float64)
+        np.save(d / "x0.npy", Hs[p][POS].astype(np.float32))
+    for l in range(L):
+        need = [p for p in range(NP) if not (cache / f"p{p}" / f"y{l}.npy").exists()]
+        if not need:
+            for p in range(NP):
+                Hs[p] = np.load(cache / f"p{p}" / f"H{l}.npy") if (cache / f"p{p}" / f"H{l}.npy").exists() else None
+            continue
+        t0 = time.time()
+        Wfull, g1, g2 = rp.layer_codes(l)
+        Wf = {k: rp.deq(cd, sc) for k, (cd, sc) in Wfull.items()}
+        for p in range(NP):
+            if Hs[p] is None:
+                raise RuntimeError(f"prompt {p}: layer {l} input not cached")
+            out, K, V = rp.forward_seq(Hs[p], Wf, g1, g2)
+            d = cache / f"p{p}"
+            np.save(d / f"K{l}.npy", K[:, :POS].astype(np.float32))
+            np.save(d / f"V{l}.npy", V[:, :POS].astype(np.float32))
+            np.save(d / f"y{l}.npy", out[POS])
+            np.save(d / f"H{l}.npy", out)            # next layer's input (all tokens, f64)
+            if l > 0 and (d / f"H{l - 1}.npy").exists():
+                (d / f"H{l - 1}.npy").unlink()
+            Hs[p] = out
+        print(f"ref layer {l}: {time.time() - t0:.1f} s", flush=True)
+
+
+def prep(plan: Path, cache: Path, B: int, L: int, NP: int):
+    import json
+    import time
+    import batch_stream as bt
+    TPn = rp.TP
+    c = bt.Cfg(B, H=rp.H, NQ=rp.NQ // TPn, NKV=rp.NKV // TPn, S=rp.S, I=rp.I // TPn, POS=POS, eps=rp.EPS,
+               theta=rp.THETA)
+    sizes = json.loads((plan / "sizes.json").read_text())
+    FFl = rp.I // TPn
+    x0 = np.stack([np.load(cache / f"p{b % NP}" / "x0.npy") for b in range(B)])
+    for l in range(L):
+        t0 = time.time()
+        w = rp.load_prepared(l)
+        _, g1, g2 = rp.layer_codes(l)
+        f32v = lambda bb: bb.view(np.float32)
+        Ks = [np.load(cache / f"p{p}" / f"K{l}.npy") for p in range(NP)]
+        Vs = [np.load(cache / f"p{p}" / f"V{l}.npy") for p in range(NP)]
+        for r in range(TPn):
+            Wr = {"q": (w[(r, 0)].reshape(rp.H, -1), f32v(w[(r, 1)])),
+                  "k": (w[(r, 4)].reshape(rp.H, -1), f32v(w[(r, 5)])),
+                  "v": (w[(r, 6)].reshape(rp.H, -1), f32v(w[(r, 7)])),
+                  "o": (w[(r, 2)].reshape(-1, rp.H), f32v(w[(r, 3)])),
+                  "g": (rp.untile(w[(r, 8)], rp.H, FFl), f32v(w[(r, 9)])),
+                  "u": (rp.untile(w[(r, 10)], rp.H, FFl), f32v(w[(r, 11)])),
+                  "d": (rp.untile(w[(r, 12)], FFl, rp.H), f32v(w[(r, 13)]))}
+            hk = slice(r * rp.NKV // TPn, (r + 1) * rp.NKV // TPn)
+            ins = bt.assemble(c, x0, [Ks[b % NP][hk] for b in range(B)], [Vs[b % NP][hk] for b in range(B)],
+                              Wr, g1, g2)
+            for i, a_ in enumerate(ins):
+                if i == 0 and l > 0:
+                    continue
+                name = f"L{l}_r{r}_{i}"
+                a_ = np.ascontiguousarray(a_)
+                assert a_.nbytes == sizes[name], (name, a_.nbytes, sizes[name])
+                a_.tofile(plan / f"{name}.bin")
+        print(f"prep layer {l}: {time.time() - t0:.1f} s", flush=True)
+
+
+def post(plan: Path, out: Path, cache: Path, B: int, L: int, NP: int, tag: str):
+    normf = rp.bf16_rows(rp.safetensor("model.norm.weight"))
+    head = rp.safetensor("lm_head.weight")
+
+    def logits(y):
+        h = rp.rms(np.asarray(y, np.float64)[None], normf)[0].astype(np.float32)
+        o = np.empty(head.shape[0], np.float32)
+        for i in range(0, head.shape[0], 8192):
+            o[i:i + 8192] = rp.bf16_rows(head[i:i + 8192]) @ h
+        return o
+    Y = [np.fromfile(out / f"Y{r}", np.float32).reshape(B, rp.H) for r in range(2)]
+    print(f"ranks bit-identical: {np.array_equal(Y[0], Y[1])}")
+    Y = Y[0]
+    refs = {p: np.load(cache / f"p{p}" / f"y{L - 1}.npy") for p in range(NP)}
+    Lr = {p: logits(refs[p]) for p in range(NP)}
+    for b in range(B):
+        p = b % NP
+        y, yr = Y[b], refs[p]
+        if not np.isfinite(y).all():
+            print(f"row {b:2d} (prompt {p}): non-finite")
+            continue
+        if b < NP or b == B - 1:
+            Lg = logits(y)
+            top, tr = np.argsort(-Lg)[:10], np.argsort(-Lr[p])[:10]
+            print(f"row {b:2d} (prompt {p}): y rel-L2 {np.linalg.norm(y - yr) / np.linalg.norm(yr):.3e} | logits "
+                  f"rel-L2 {np.linalg.norm(Lg - Lr[p]) / np.linalg.norm(Lr[p]):.3e} | top1 "
+                  f"{'==' if top[0] == tr[0] else '!='} top5 {len(set(top[:5]) & set(tr[:5]))}/5 "
+                  f"top10 {len(set(top) & set(tr))}/10")
+    same = [(b, b % NP) for b in range(NP, B)]
+    if same:
+        bad = [b for b, p in same if not np.array_equal(Y[b], Y[p])]
+        print(f"within the batch: {len(same) - len(bad)}/{len(same)} rows bitwise equal to the row with the same "
+              f"prompt" + (f"; differ: {bad[:8]}" if bad else ""))
+    runs = cache / "runs"
+    runs.mkdir(exist_ok=True)
+    np.save(runs / f"{tag}.npy", Y)
+    for f in sorted(runs.glob(f"*_L{L}_*.npy")):
+        if f.stem == tag:
+            continue
+        Z = np.load(f)
+        k = min(NP, Z.shape[0], B)
+        eq = [bool(np.array_equal(Z[b], Y[b])) for b in range(k)]
+        md = max(float(np.abs(Z[b] - Y[b]).max()) for b in range(k))
+        print(f"vs run {f.stem}: rows 0..{k - 1} bitwise equal {eq}, max|d| {md:.3e}")
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[0] == "ref":
+        ref(Path(a[1]), int(a[2]), int(a[3]))
+    elif a[0] == "prep":
+        prep(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]), int(a[5]))
+    elif a[0] == "post":
+        post(Path(a[1]), Path(a[2]), Path(a[3]), int(a[4]), int(a[5]), int(a[6]), a[7])
+
+
+def dbg(plan: Path, out: Path, B: int):
+    """Stage-local check of a 1-layer debug run: every dumped stage vs numpy
+    computed from the device's own previous stage (so a bug shows up at the
+    first stage that is wrong). Prints per-stage max rel error over rows."""
+    import batch_stream as bt
+    from hip_frontend import decode_e4m3, encode_e4m3
+    c = bt.Cfg(B, H=rp.H, NQ=rp.NQ // rp.TP, NKV=rp.NKV // rp.TP, S=rp.S, I=rp.I // rp.TP, POS=POS, eps=rp.EPS,
+               theta=rp.THETA)
+    M, KT, FT, NQ, NKV, RT, G, D_ = B, c.KT, c.FT, c.NQ, c.NKV, c.RT, c.G, 128
+    NTq = RT + c.VT
+    sh = bt.in_shapes(c)
+    regs = bt.dbg_regions(c)
+    rows = lambda T_, NT: T_.reshape(128, NT, M).transpose(2, 1, 0).reshape(M, NT * 128)     # tiles -> [M, N]
+    vec = lambda t_: np.asarray(t_).T.reshape(-1)                                         # [128, NT] -> [NT*128]
+    st = {}
+    ins = {}
+    for r in range(2):
+        d = np.fromfile(out / f"DBG{r}", np.float32).reshape(128, -1)
+        o_ = 0
+        st[r] = {}
+        for name, nf in regs:
+            st[r][name] = d[:, o_:o_ + nf].astype(np.float64)
+            o_ += nf
+        ins[r] = [np.fromfile(plan / f"L0_r{r}_{i}.bin", np.float32).reshape(s_) for i, s_ in enumerate(sh)]
+    f64 = np.float64
+
+    def qmm(A_rows, codes):
+        s = np.maximum(np.abs(A_rows.astype(np.float32)).max(1) / np.float32(232.0), np.float32(2.0 ** -126))
+        q = decode_e4m3(encode_e4m3((A_rows / s[:, None]).astype(np.float32))).astype(f64)
+        return (q @ decode_e4m3(codes).astype(f64)) * s[:, None].astype(f64)
+
+    def rmsr(A_rows, g):
+        return A_rows / np.sqrt((A_rows ** 2).mean(1, keepdims=True) + rp.EPS) * g
+
+    def cmp(name, dev_rows, exp_rows, r):
+        bad = ~np.isfinite(dev_rows).all(1)
+        e = [np.linalg.norm(dev_rows[m] - exp_rows[m]) / max(np.linalg.norm(exp_rows[m]), 1e-30) for m in range(M)]
+        print(f"rank {r} {name:3s}: rel err per row " + " ".join(f"{v:.1e}" for v in e)
+              + (f"  NON-FINITE rows {list(np.nonzero(bad)[0])}" if bad.any() else ""))
+
+    for r in range(2):
+        I_, S_ = ins[r], st[r]
+        x = I_[0].astype(f64)
+        cmp("xT", rows(S_["xT"], KT), x, r)
+        xn = rmsr(rows(S_["xT"], KT), vec(I_[18]))
+        cmp("xn", rows(S_["xn"], KT), xn, r)
+        W = lambda i, K_: np.ascontiguousarray(I_[i]).view(np.uint8).reshape(K_, -1)
+        P_ = qmm(rows(S_["xn"], KT), W(1, c.H)) * vec(I_[13])
+        cmp("PT", rows(S_["PT"], NTq), P_, r)
+        PT = S_["PT"]
+        CS = I_[2]
+        rq = np.zeros((128, RT * M))
+        for t in range(RT):
+            blk_ = PT[:, t * M:(t + 1) * M]
+            rq[:, t * M:(t + 1) * M] = blk_ * CS[:, t * M:(t + 1) * M] + \
+                (I_[11].astype(f64).T @ blk_) * CS[:, c.TP + t * M:c.TP + (t + 1) * M]
+        cmp("rq", rows(S_["rq"], RT), rows(rq, RT), r)
+        RQ = S_["rq"]
+        KC = I_[3].reshape(M, NKV, c.S, D_).astype(f64)
+        VC = I_[4].reshape(M, NKV, c.S, D_).astype(f64)
+        o = np.zeros((128, NQ * M))
+        for b in range(M):
+            for h in range(NQ):
+                j = h // G
+                q = RQ[:, h * M + b]
+                K = KC[b, j].copy(); K[POS] = RQ[:, (NQ + j) * M + b]
+                V = VC[b, j].copy(); V[POS] = PT[:, (RT + j) * M + b]
+                sc = K[:POS + 1] @ q
+                p = np.exp(sc - sc.max()); p /= p.sum()
+                o[:, h * M + b] = p @ V[:POS + 1]
+        cmp("o", rows(S_["o"], NQ), rows(o, NQ), r)
+        Po = qmm(rows(S_["o"], NQ), W(5, NQ * D_)) * vec(I_[14])
+        cmp("Po", rows(S_["Po"], KT), Po, r)
+    h1 = rows(st[0]["xT"], KT) + rows(st[0]["Po"], KT) + rows(st[1]["Po"], KT)
+    for r in range(2):
+        I_, S_ = ins[r], st[r]
+        W = lambda i, K_: np.ascontiguousarray(I_[i]).view(np.uint8).reshape(K_, -1)
+        cmp("h1", rows(S_["h1"], KT), h1, r)
+        hn = rmsr(rows(S_["h1"], KT), vec(I_[19]))
+        cmp("hn", rows(S_["hn"], KT), hn, r)
+        print(f"rank {r} qs0..3 rows: " + " | ".join(" ".join(f"{v:.3e}" for v in S_[f"qs{i}"][:M, 0]) for i in range(4)))
+        print(f"rank {r} bcs row0: {S_['bcs'][0, :M]}  max|hn| per row: {np.abs(rows(S_['hn'], KT)).max(1)}")
+        hn = rows(S_["hn"], KT)
+        g = qmm(hn, W(6, c.H)) * vec(I_[15])
+        u = qmm(hn, W(7, c.H)) * vec(I_[16])
+        cmp("g", rows(S_["g"], FT), g, r)
+        cmp("u", rows(S_["u"], FT), u, r)
+        gd, ud = rows(S_["g"], FT), rows(S_["u"], FT)
+        a = (np.tanh(gd * 0.5) + 1) * 0.5 * gd * ud
+        cmp("a", rows(S_["th"], FT), a, r)
+        dn = qmm(rows(S_["th"], FT), W(8, c.I)) * vec(I_[17])
+        st[r]["dn_exp"] = dn
+        cmp("dn", rows(S_["dn"], KT), dn, r)
+    y = rows(st[0]["h1"], KT) + rows(st[0]["dn"], KT) + rows(st[1]["dn"], KT)
+    for r in range(2):
+        cmp("y", rows(st[r]["y"], KT), y, r)
+
+
+if __name__ == "__main__" and sys.argv[1] == "dbg":
+    dbg(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]))
