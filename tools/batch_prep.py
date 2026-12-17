@@ -63,12 +63,12 @@ def ref(cache: Path, NP: int, L: int):
         print(f"ref layer {l}: {time.time() - t0:.1f} s", flush=True)
 
 
-def prep(plan: Path, cache: Path, B: int, L: int, NP: int):
+def prep(plan: Path, cache: Path, B: int, L: int, NP: int, kv8=False):
     import json
     import time
     import batch_stream as bt
     TPn = rp.TP
-    c = bt.Cfg(B, H=rp.H, NQ=rp.NQ // TPn, NKV=rp.NKV // TPn, S=rp.S, I=rp.I // TPn, POS=POS, eps=rp.EPS,
+    c = bt.Cfg(B, kv8=kv8, H=rp.H, NQ=rp.NQ // TPn, NKV=rp.NKV // TPn, S=rp.S, I=rp.I // TPn, POS=POS, eps=rp.EPS,
                theta=rp.THETA)
     sizes = json.loads((plan / "sizes.json").read_text())
     FFl = rp.I // TPn
@@ -152,19 +152,21 @@ if __name__ == "__main__":
     if a[0] == "ref":
         ref(Path(a[1]), int(a[2]), int(a[3]))
     elif a[0] == "prep":
-        prep(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]), int(a[5]))
+        prep(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]), int(a[5]), len(a) > 6 and a[6] == "1")
     elif a[0] == "post":
         post(Path(a[1]), Path(a[2]), Path(a[3]), int(a[4]), int(a[5]), int(a[6]), a[7])
 
 
-def dbg(plan: Path, out: Path, B: int):
+def dbg(plan: Path, out: Path, B: int, kv8=False, S=None, POS_=None):
     """Stage-local check of a 1-layer debug run: every dumped stage vs numpy
     computed from the device's own previous stage (so a bug shows up at the
     first stage that is wrong). Prints per-stage max rel error over rows."""
     import batch_stream as bt
     from hip_frontend import decode_e4m3, encode_e4m3
-    c = bt.Cfg(B, H=rp.H, NQ=rp.NQ // rp.TP, NKV=rp.NKV // rp.TP, S=rp.S, I=rp.I // rp.TP, POS=POS, eps=rp.EPS,
-               theta=rp.THETA)
+    S = S or rp.S
+    POS = POS_ if POS_ is not None else globals()["POS"]
+    c = bt.Cfg(B, kv8=kv8, H=rp.H, NQ=rp.NQ // rp.TP, NKV=rp.NKV // rp.TP, S=S, I=rp.I // rp.TP, POS=POS,
+               eps=rp.EPS, theta=rp.THETA)
     M, KT, FT, NQ, NKV, RT, G, D_ = B, c.KT, c.FT, c.NQ, c.NKV, c.RT, c.G, 128
     NTq = RT + c.VT
     sh = bt.in_shapes(c)
@@ -215,8 +217,18 @@ def dbg(plan: Path, out: Path, B: int):
                 (I_[11].astype(f64).T @ blk_) * CS[:, c.TP + t * M:c.TP + (t + 1) * M]
         cmp("rq", rows(S_["rq"], RT), rows(rq, RT), r)
         RQ = S_["rq"]
-        KC = I_[3].reshape(M, NKV, c.S, D_).astype(f64)
-        VC = I_[4].reshape(M, NKV, c.S, D_).astype(f64)
+        if kv8:
+            u8 = lambda a_: np.ascontiguousarray(a_).view(np.uint8)
+            SK = I_[12].reshape(M, NKV, c.S).astype(f64)
+            SV = I_[20].reshape(M, c.S, NKV).astype(f64)
+            KC = decode_e4m3(u8(I_[3]).reshape(M, NKV, D_, c.S)).astype(f64).transpose(0, 1, 3, 2) * SK[..., None]
+            VC = decode_e4m3(u8(I_[4]).reshape(M, c.S, NKV, D_)).astype(f64) * SV[..., None]
+            VC = VC.transpose(0, 2, 1, 3)
+            dq8 = lambda v_: (lambda cs: decode_e4m3(cs[0]).astype(f64) * cs[1].astype(f64)[..., None])(
+                bt.kv8_quant(v_.astype(np.float32)))
+        else:
+            KC = I_[3].reshape(M, NKV, c.S, D_).astype(f64)
+            VC = I_[4].reshape(M, NKV, c.S, D_).astype(f64)
         o = np.zeros((128, NQ * M))
         for b in range(M):
             for h in range(NQ):
@@ -224,6 +236,8 @@ def dbg(plan: Path, out: Path, B: int):
                 q = RQ[:, h * M + b]
                 K = KC[b, j].copy(); K[POS] = RQ[:, (NQ + j) * M + b]
                 V = VC[b, j].copy(); V[POS] = PT[:, (RT + j) * M + b]
+                if kv8:
+                    K[POS], V[POS] = dq8(K[POS]), dq8(V[POS])
                 sc = K[:POS + 1] @ q
                 p = np.exp(sc - sc.max()); p /= p.sum()
                 o[:, h * M + b] = p @ V[:POS + 1]
@@ -256,4 +270,6 @@ def dbg(plan: Path, out: Path, B: int):
 
 
 if __name__ == "__main__" and sys.argv[1] == "dbg":
-    dbg(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]))
+    a_ = sys.argv
+    dbg(Path(a_[2]), Path(a_[3]), int(a_[4]), len(a_) > 5 and a_[5] == "1", int(a_[6]) if len(a_) > 6 else None,
+        int(a_[7]) if len(a_) > 7 else None)
