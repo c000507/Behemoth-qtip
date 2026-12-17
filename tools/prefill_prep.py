@@ -369,6 +369,59 @@ def post8attn(plan: Path, out: Path, T0: int, S: int):
               f" | new K vs f32 {max(e_k):.3e} V {max(e_v):.3e} | o finite {np.isfinite(o).all()}")
 
 
+def prepchain8(plan: Path, cache: Path, L: int, NB: int, S: int):
+    """chained blocks with the fp8 cache: weight / const / empty-cache files as prep8 at T0 = 0, plus X{b}, CS{b}."""
+    import prefill_stream as ps
+    prep8(plan, cache, L, 0, S, 1, False, True)
+    emb = rp.bf16_rows(rp.safetensor("model.embed_tokens.weight")[tokens()[:128 * NB]]).astype(np.float32)
+    for b in range(NB):
+        np.ascontiguousarray(emb[128 * b:128 * b + 128]).tofile(plan / f"X{b}.bin")
+        ps.rope_cs(cfg(128 * b)).tofile(plan / f"CS{b}.bin")
+
+
+def postchain8(plan: Path, out: Path, cache: Path, L: int, NB: int, S: int, save: str = ""):
+    Hf = np.load(cache / f"H{L - 1}.npy", mmap_mode="r")
+    normf = rp.bf16_rows(rp.safetensor("model.norm.weight"))
+    head = rp.safetensor("lm_head.weight")
+
+    def logits(v):
+        h = rp.rms(np.asarray(v, np.float64)[None], normf)[0].astype(np.float32)
+        o = np.empty(head.shape[0], np.float32)
+        for i in range(0, head.shape[0], 8192):
+            o[i:i + 8192] = rp.bf16_rows(head[i:i + 8192]) @ h
+        return o
+    for b in range(NB):
+        Y = [np.fromfile(out / f"YB{b}_{r}", np.float32).reshape(128, rp.H) for r in range(2)]
+        yr = np.asarray(Hf[128 * b:128 * b + 128])
+        e = np.linalg.norm(Y[0] - yr, axis=1) / np.linalg.norm(yr, axis=1)
+        line = f"block {b} (T0={128 * b}): ranks identical {np.array_equal(Y[0], Y[1])}, y rel-L2 mean {e.mean():.3e} max {e.max():.3e}"
+        if b in (0, NB - 1):
+            for row in (127, 64):
+                Lg, Lr = logits(Y[0][row]), logits(yr[row])
+                t_, tr = np.argsort(-Lg)[:10], np.argsort(-Lr)[:10]
+                line += (f"\n    row {row} (pos {128 * b + row}): logits rel-L2 {np.linalg.norm(Lg - Lr) / np.linalg.norm(Lr):.3e} "
+                         f"top1 {'==' if t_[0] == tr[0] else '!='} top5 {len(set(t_[:5]) & set(tr[:5]))}/5 top10 {len(set(t_) & set(tr))}/10")
+        print(line, flush=True)
+    for l in sorted({0, L - 1}):
+        K = np.load(cache / f"K{l}.npy", mmap_mode="r")
+        V = np.load(cache / f"V{l}.npy", mmap_mode="r")
+        for r in range(2):
+            Kd, Vd, _, _ = kv8_read(np.fromfile(out / f"KC{l}_{r}", np.uint8), np.fromfile(out / f"VC{l}_{r}", np.uint8),
+                                    np.fromfile(out / f"SK{l}_{r}", np.float32), np.fromfile(out / f"SV{l}_{r}", np.float32),
+                                    S, 128 * NB)
+            kr = np.asarray(K[4 * r:4 * r + 4, :128 * NB])
+            vr = np.asarray(V[4 * r:4 * r + 4, :128 * NB])
+            print(f"layer {l} rank {r}: cache K rel-L2 {np.linalg.norm(Kd - kr) / np.linalg.norm(kr):.3e} "
+                  f"V {np.linalg.norm(Vd - vr) / np.linalg.norm(vr):.3e}")
+    if save:
+        import os
+        os.makedirs(save, exist_ok=True)
+        for l in range(L):
+            for r in range(2):
+                for nm in ("KC", "VC", "SK", "SV"):
+                    os.replace(out / f"{nm}{l}_{r}", Path(save) / f"{nm}{l}_{r}")
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a[0] == "ref":
@@ -385,5 +438,9 @@ if __name__ == "__main__":
         dbg(Path(a[1]), Path(a[2]), int(a[3]))
     elif a[0] == "prep8":
         prep8(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]), int(a[5]), int(a[6]), a[7] == "1", a[8] == "1")
+    elif a[0] == "prepchain8":
+        prepchain8(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]), int(a[5]))
+    elif a[0] == "postchain8":
+        postchain8(Path(a[1]), Path(a[2]), Path(a[3]), int(a[4]), int(a[5]), int(a[6]), a[7] if len(a) > 7 else "")
     elif a[0] == "post8attn":
         post8attn(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]))
