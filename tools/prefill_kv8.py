@@ -111,6 +111,9 @@ class K8:
         self.X, self.c, self.L, self.idx, self.nslk, self.sems = X, c, L, idx, nslk, sems
         self.P, self.ve, self.bk, self.B = X.P, X.ve, X.bk, X.B
         self.dq = getattr(c, "dq", False)
+        import os
+        self.skb16 = os.environ.get("PF_SKB16", "0") == "1"
+        self.vqact = os.environ.get("PF_VQACT", "1") == "1"
 
     # ---- instruction helpers (same encodings as batch_stream.build's closures)
     def lwx(self, start, ncols, rows, dt, elem, wait=None):
@@ -289,7 +292,10 @@ class K8:
                 P.pe_wait(n.SEM_ACT, a_sk)
             cb = P.pe_group([(L["sel8"] + 512 * j + 0x1FC, ci["skr"])], None, NKV, M, ci["n"], B[BK_SKB], ci["n"], 3,
                             False)
-            a = P.act_op(B[BK_SKB], L[f"skb{par}"], ci["n"], n.F_COPY, wait=(n.SEM_PE, cb))
+            if self.dq and self.skb16:
+                a = self.actx(B[BK_SKB], L[f"skb{par}"], ci["n"], n.F_COPY, out_dt=BF16, wait=(n.SEM_PE, cb))
+            else:
+                a = P.act_op(B[BK_SKB], L[f"skb{par}"], ci["n"], n.F_COPY, wait=(n.SEM_PE, cb))
             bk.read(BK_SKB, n.SEM_ACT, a)
             skb_ready[(ci["i"], j)] = (L[f"skb{par}"], a, par)
 
@@ -397,7 +403,7 @@ class K8:
         # T (p^T, copy) at u + 1, V (rescale, PV, o update) at u + 2
         ALN = 136
         BK_SCd = (3, 4, 7)
-        d_prep, kvpar = {}, {}
+        d_prep, kvpar, a_vq = {}, {}, {}
         dadd = {}                                    # head -> DVE count of its last o update
         ngrp = len(chunks) * NKV
         for q_ in range(3):                # the ones column (128) of every vq tile, rewritten every layer
@@ -417,7 +423,8 @@ class K8:
             gp = g % 3
             kvpar[g] = gp
             kd, vq = L[f"kdq{gp}"], L[f"vq{gp}"]
-            kop = self.ttx(ci["ks"] + ci["jst"] * j, flat(n_), skb, flat(n_), kd, flat(n_), n.ALU_MUL, in_dt=0xAE,
+            kop = self.ttx(ci["ks"] + ci["jst"] * j, flat(n_), skb, flat(n_), kd, flat(n_), n.ALU_MUL,
+                           in_dt=0x6E if self.skb16 else 0xAE,
                            out_dt=BF16)
 
             def vop(wait=None, upd=None):
@@ -429,10 +436,18 @@ class K8:
                 return bytes(b_)
             if ci["kind"] == "cur":
                 ve.op(kop, ext=(n.SEM_ACT, a_skb))
-                ve.op(vop)
+                if not self.vqact:
+                    ve.op(vop)
             else:
                 self.vdir(kop, (n.SEM_ACT, a_skb))
-                self.vdir(vop, (n.SEM_ACT, a_skb))
+                if not self.vqact:
+                    self.vdir(vop, (n.SEM_ACT, a_skb))
+            if self.vqact:
+                # V codes x sv on the ACT (sv is a per-partition scalar there), behind the skb copy in the ACT queue
+                for kt in range(ntc):
+                    a_vq[g] = self.actx(ci["vs"] + 512 * kt + 128 * j, vq + 2 * ALN * kt, D, n.F_COPY, in_b=0xAE,
+                                        out_dt=BF16, scale_ptr=ci["svs"] + 4 * (kt * NKV + j),
+                                        wait=(n.SEM_DVE, d_v8) if ci["kind"] == "cur" and kt == 0 else None)
             skb_use[par] = ve.n
             d_prep[g] = ve.n
             if ci["kind"] == "hbm" and j == NKV - 1:
@@ -545,7 +560,7 @@ class K8:
         # T (p^T, copy) at u + 1, V (rescale, PV, o update) at u + 2
         ALN = 136
         BK_SCd = (3, 4, 7)
-        d_prep, kvpar = {}, {}
+        d_prep, kvpar, a_vq = {}, {}, {}
         dadd = {}                                    # head -> DVE count of its last o update
         ngrp = len(chunks) * NKV
         for q_ in range(3):                # the ones column (128) of every vq tile, rewritten every layer
@@ -565,7 +580,8 @@ class K8:
             gp = g % 3
             kvpar[g] = gp
             kd, vq = L[f"kdq{gp}"], L[f"vq{gp}"]
-            kop = self.ttx(ci["ks"] + ci["jst"] * j, flat(n_), skb, flat(n_), kd, flat(n_), n.ALU_MUL, in_dt=0xAE,
+            kop = self.ttx(ci["ks"] + ci["jst"] * j, flat(n_), skb, flat(n_), kd, flat(n_), n.ALU_MUL,
+                           in_dt=0x6E if self.skb16 else 0xAE,
                            out_dt=BF16)
 
             def vop(wait=None, upd=None):
@@ -577,10 +593,18 @@ class K8:
                 return bytes(b_)
             if ci["kind"] == "cur":
                 ve.op(kop, ext=(n.SEM_ACT, a_skb))
-                ve.op(vop)
+                if not self.vqact:
+                    ve.op(vop)
             else:
                 self.vdir(kop, (n.SEM_ACT, a_skb))
-                self.vdir(vop, (n.SEM_ACT, a_skb))
+                if not self.vqact:
+                    self.vdir(vop, (n.SEM_ACT, a_skb))
+            if self.vqact:
+                # V codes x sv on the ACT (sv is a per-partition scalar there), behind the skb copy in the ACT queue
+                for kt in range(ntc):
+                    a_vq[g] = self.actx(ci["vs"] + 512 * kt + 128 * j, vq + 2 * ALN * kt, D, n.F_COPY, in_b=0xAE,
+                                        out_dt=BF16, scale_ptr=ci["svs"] + 4 * (kt * NKV + j),
+                                        wait=(n.SEM_DVE, d_v8) if ci["kind"] == "cur" and kt == 0 else None)
             skb_use[par] = ve.n
             d_prep[g] = ve.n
             if ci["kind"] == "hbm" and j == NKV - 1:
@@ -656,6 +680,8 @@ class K8:
             single = ci["first"] and ci["last"]
             if not ci["first"]:
                 P.pe_wait(n.SEM_ACT, a_rs[i])
+            if self.vqact and h == j * G:
+                P.pe_wait(n.SEM_ACT, a_vq[g])
             pvb = BK_PV[p_]
             bk.claim(pvb)
             for kt in range(ntc):
