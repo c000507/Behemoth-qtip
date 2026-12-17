@@ -1,0 +1,146 @@
+# Prefill on the direct path (Devstral, TP=2, trn1.2xlarge)
+
+Builder `tools/prefill_stream.py`, runner `tools/prefill_tp.py WORKDIR L T0
+[--dbg]`, box-side f64 reference / inputs / checks `tools/prefill_prep.py`
+(one 2176-token prompt; reference cached in /home/ubuntu/work/prefref).
+
+## 1. What limits M (rows per graph) and what was built
+
+| limit | value | consequence |
+|---|---|---|
+| row layout (weights-moving projections: PSUM result [M rows, 512] per bank, ACT copy partition = row) | M <= 128 | one graph = one 128-row block |
+| SB with f32 activations in tile layout ([128, KT*M] = 20 KB per tensor at M = 128) | ~184 KB used at M = 128 (attention graph) | two row blocks per weight pass need bf16 activations or recomputation |
+| decode builder (batch_stream) | rope PSUM M <= 25; per-row attention loop (each row against its own cache); gate/up for all of I resident | not a prefill: a new builder |
+| PE stream (65,536) | 1.6k (attention, T0 = 0), 4.8k (T0 = 2048), 6.8k (MLP) per layer | not a limit: K layers per graph would fit |
+| attention KV in SB (per kv head, f32) | T0 <= 2560 (CT <= 20 key tiles) | longer context: stream key tiles (not built) |
+
+Per layer two graphs (both collective NEFFs, loaded in lockstep):
+
+- **Attention half:** x rows -> x^T, rms1, per-row fp8 quant, qkv
+  (weights-moving, one 3072-column group). Then rope: rot matmul plus C/S
+  tables [128 d, 128 rows] broadcast over the tiles with a zero-stride
+  pattern.
+- **Causal attention per q head:** for each key tile of [KV cache T0 keys |
+  this block], scores^T [128 keys, 128 queries] = LW(K^T tile) x q^T tile.
+  The diagonal tile gets the additive causal mask. e = exp (no max
+  subtraction, as in decode). The ones-matmul sums and PV accumulate over
+  the key tiles in PSUM. o^T = PV / sums, which is already the o-proj input
+  layout.
+- **Rest of the attention half:** o-proj, all-reduce, h1 = x + o. Outputs:
+  h1 rows and the block's new K^T / V rows (the cache append).
+- **MLP half:** h1 rows -> rms2, quant. Then per 3072-column group of
+  I: gate, up, silu*up, per-(row, group) fp8 quant, and the down partial
+  (two 2560-column halves) accumulated in SB. Then all-reduce, y = h1 +
+  down.
+
+Approximations / differences from a full prefill:
+
+1. **KV cache at T0 = 2048 comes from the f64 reference** (the same values a
+   correct earlier prefill would hold), not from chaining our own 16 earlier
+   blocks.
+2. **MLP activation quant scale is per (row, 3072-column group)**, not per row:
+   gate/up for all of I do not fit SB at 128 rows.
+3. **Chunks larger than 128 rows are sequences of 128-row graphs** (one
+   graph per block, T0 advancing by 128). Not built as single graphs (SB).
+   Because a block's arithmetic depends only on its rows and the cache (key
+   tiles in a fixed order), chunk 256 / 512 would be bit-identical to
+   chunk 128 by construction. Not run: the chained-block KV append was not
+   built.
+
+## 2. Results (40 real layers, TP=2, 128-row block, 10 in-chain iterations)
+
+| context offset T0 | 128-row block | tok/s (layers only) | per layer | attention graph | MLP graph |
+|---|---|---|---|---|---|
+| 0 | 98.5 / 100.4 ms (two runs) | **1,275-1,299** | 2.46-2.51 ms | 636-662 us | 1,826-1,848 us |
+| 2048 | 107.1 ms | **1,195** | 2.68 ms | 844 us | 1,832 us |
+
+Accuracy vs the f64 forward of the same 2176-token prompt:
+
+| T0 | block rows y rel-L2 (mean / max) | last-row logits rel-L2 | top-1 / top-5 / top-10 (rows 127, 64, 0) | new K, V rel-L2 (layer 0 / layer 39) |
+|---|---|---|---|---|
+| 0 | 7.4e-2 / 0.40 (row 0 = position 0) | 3.5e-2 | ==,==,== / 5,4,3 / 9,10,9 | 0.9e-2, 1.7e-2 / 3.9e-2, 7.2e-2 |
+| 2048 | 5.5e-2 / 9.7e-2 | 9.7e-2 | ==,==,== / 5,5,4 / 9,9,10 | 0.8e-2, 1.8e-2 / 2.9e-2, 5.6e-2 |
+
+- **One layer:** y rel-L2 2.0e-2 (T0 = 0) and 1.75e-2 (T0 = 2048), logits
+  top-10 10/10 at all three rows.
+- **Stage-local check (`--dbg`):** the attention output equals numpy computed
+  from the device's own q/k/v to <= 2.5e-6. The MLP down partial matches
+  numpy from the device's h1 to 2e-2 (fp8 rounding ties).
+- **Determinism:** ranks bit-identical; a re-run reproduces the 40-layer
+  output bit for bit.
+- **Row 0** (the first token, whose activations have the largest outliers)
+  carries most of the T0 = 0 error. Its top-1 still matches.
+
+## 3. Where the time goes (neuron-profile, 2-rank capture, rank 0)
+
+| | attention graph (T0 = 0) | MLP graph |
+|---|---|---|
+| device exec time | 0.44 ms | 1.62 ms |
+| measured in-chain | 0.66 ms | 1.85 ms |
+| launch + host (difference) | ~0.22 ms | ~0.23 ms |
+| PE (tensor engine) active | 0.148 ms | 0.920 ms (67.8 GFLOP -> 74 TFLOPS while active, 42 TFLOPS over the exec) |
+| DMA active | 0.20 ms | 1.10 ms (257 MB HBM read -> 234 GB/s while active) |
+| DVE / ACT active | 0.142 / 0.041 ms | 0.403 / 0.135 ms |
+| all-reduce (2.6 MB f32) | 0.148 ms | 0.131 ms |
+| power throttle | some | 12-19 % of the time at an 87.5 % utilisation limit |
+
+Roofline per core per layer, 128 rows:
+- **Weights:** 278 MB fp8 (Devstral 556 MB per layer over 2 cores).
+- **Weight stream:** 278 MB at ~255 GB/s (the read ceiling) = 1.09 ms.
+- **PE floor:** 71.2 GFLOP (2 x 128 x 278 M) at the profiler's peak of 91.75
+  TFLOPS = 0.78 ms. The profiler's `peak_flops_bandwidth_ratio` of 223.8
+  implies 91.75 TFLOPS against 410 GB/s.
+- **Arithmetic intensity:** 2M FLOP per weight byte. The PE becomes the bound
+  at M ~ 184 rows at the measured 255 GB/s (M ~ 112 at the nominal 410).
+  At 128 rows per weight pass the layer is still weight-stream bound.
+
+Measured device time is 2.06 ms (0.44 + 1.62) against a floor of
+~1.1 ms. The losses:
+- **PE idle between phases:** inside the MLP graph the PE is active only 57 %
+  of the exec. It waits on the per-group silu / quant / down-accumulate
+  chain (DVE 0.40 ms) and on weight chunks. Groups are not pipelined: gate
+  and up of group g+1 could run while DVE finishes group g.
+- **Two all-reduces of 2.6 MB:** 0.28 ms per layer, not overlapped.
+- **Launch + host:** ~0.45 ms per layer for two graphs, i.e. 18 % of the
+  in-chain 2.5 ms.
+- **Attention graph:** small-op bound at 128 rows (rope, transposes,
+  quant); the attention itself adds ~12 us per extra key tile (196 us for
+  2048 keys).
+
+## 4. Comparison with the serving engine (neuronx-cc + NKI, same model and cores)
+
+From docs/neuron-nki-fusion.md 1b-1d:
+- **Per layer:** 2.97 ms per 256-token chunk at short context (= 1.49 ms per
+  128 rows; 48 TFLOPS per core). The MLP is 2.03-2.10 ms of it (61-64
+  TFLOPS).
+- **40 layers:** 112-172 ms per 256-token chunk, i.e. ~1.5-2.3k tok/s layers
+  only. End to end: 1045-1538 tok/s prefill (TTFT 1.3-8.4 s for 1.4k-12k
+  tokens), with 5-150 ms of host per chunk.
+- **No other neuronx-cc prefill build** is in the repo; the engine's pre256
+  buckets are the neuronx-cc prefill.
+
+| | per layer per 128 rows | 40 layers, tok/s (layers only) |
+|---|---|---|
+| engine, short context | 1.49 ms | ~2,150-2,290 (112-119 ms per 256) |
+| direct path, T0 = 0 | 2.46-2.51 ms | 1,275-1,299 |
+| direct path, T0 = 2048 | 2.68 ms | 1,195 |
+
+The engine is ~1.7x faster per token in prefill. It amortizes each weight
+pass over 256 rows (compute-bound regime, MLP at 61-64 TFLOPS) and runs one
+launch per layer. The direct path's decode advantage (one graph per K
+layers, the in-graph collectives) is not yet applied here.
+
+## 5. Next steps (estimated effect per 128 rows, 40 layers)
+
+1. **One graph per layer, K layers per graph.** The instruction counts allow
+   K ~ 7. This removes most of the ~0.45 ms/layer launch + host: ~ -18 ms per
+   128-row block, toward ~1,550 tok/s.
+2. **Pipeline the MLP groups** (gate/up of g+1 under the silu / quant /
+   down-accumulate of g) and overlap the all-reduces with the next block's
+   work. The PE is 57 % active.
+3. **Two 128-row blocks per weight pass** (256 rows): the compute-bound
+   regime, where the engine sits. Needs bf16 activations (SB) or
+   block-interleaved projections.
+4. **bf16 all-reduce** (exact on device): 2.6 -> 1.3 MB per all-reduce.
+5. **Stream key tiles** for T0 > 2560; build the chained KV append (our
+   own cache) and the chunk-size bit-consistency check.

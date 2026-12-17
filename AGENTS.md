@@ -427,3 +427,8 @@ BOX: presigned PUT trick for big transfers (venv boto3 generate_presigned_url pu
 - BITWISE batch invariant: row output identical for B=2..16, within the batch, and to the old B=1 graph (40 layers).
 - DEVICE RULES: strided TENSOR_REDUCE ignores its step (use a max tree); a DMA completes as 16 separate +1s -> never wait for a partial count on a sem with two DMAs in flight (one sem per KV slot); DVE zero-stride operands broadcast fine.
 - LIMITS: B=32 does not fit SB (f32 activations, ring already 8Kx4 at B=16); rope PSUM M<=25; PE 9.1k instr/layer at B=16 -> K<=7.
+67. PREFILL ON THE DIRECT PATH (2026-12-17, branch neff-prefill, docs/neuron-prefill.md):
+- tools/prefill_stream.py: 128-row block per graph (row layout + f32 SB cap M at 128), 2 graphs/layer (attention half with causal attention over [cache | block] key tiles, o-proj, AR; MLP half fused over 3072-col groups of I, AR). Devstral 40L TP=2: T0=0 98.5-100.4 ms per 128 rows = 1275-1299 tok/s; T0=2048 107.1 ms = 1195 tok/s (KV cache from the f64 ref). Engine ~2150-2290 tok/s layers-only (1.7x faster: 256 rows per weight pass, 1 launch/layer).
+- Accuracy: 1 layer y rel-L2 2e-2, top-10 10/10; 40 layers top-1 == at rows 0/64/127, mean rel-L2 5-7e-2; attention exact vs numpy (2.5e-6).
+- Profile (MLP graph): exec 1.62 ms, PE active 0.92 ms (74 TFLOPS active), DMA 1.10 ms (234 GB/s), DVE 0.40, AR 2.6 MB 0.13 ms; launch+host ~0.23 ms per graph; power throttle 12-19 %.
+- Bugs: per-row scale register reused while still live (qs reg per quantization); PSUM: one bank per attention score tile (1004 at 17 key tiles).
