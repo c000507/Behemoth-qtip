@@ -311,7 +311,7 @@ def rows_select(c: Cfg, rows, min_blocks=None):
 
 
 def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gdev=False,
-          attn=True, mlp=True, rows="auto", rows_min_blocks=None, combine=False, tp_cc=False):
+          attn=True, mlp=True, rows="auto", rows_min_blocks=None, combine=False, tp_cc=False, layers=1):
     """gdev: the rms weights g1/g2 are applied on device (inputs gw1/gw2 =
     [128, KT*M] tiles) instead of being folded into the weights - keeps real
     checkpoint fp8 codes untouched.
@@ -336,6 +336,13 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     # (sum over ranks {0, 1}, PSEUDO_TRIGGER_COLLECTIVE2), DMAd back, and the
     # residual adds use the sums: one graph = one whole TP layer per core.
     assert not tp_cc or (attn and mlp and fp8 and not combine), "tp_cc: fp8 full layer only"
+    # layers = K > 1: K consecutive layers in one program (tp_cc only). Inputs:
+    # x, then each layer's inputs 1..NIN-1 in order; outputs: y of the last
+    # layer, then each layer's kv row. Layer l+1's x^T is layer l's y^T (SB,
+    # no HBM round trip); its small inputs (KV cache, scales, tables) reuse
+    # the same SB regions and are DMAd once layer l's y is final; the weight
+    # ring runs straight through the layer boundary.
+    assert layers == 1 or (tp_cc and not dbg), "layers > 1: tp_cc only"
     rows = bool(ROWS)
     """slot_bytes/nslots default: the first of RING_CHOICES that fits SB
     (h2048 sweep, trn1: 32K x 4 = 913 us vs 40K x 3 = 953 us vs cc 898 us)."""
@@ -370,7 +377,10 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     CC_OUT, CC_IN = 22, 23
     assert not tp_cc or ring_sems[-1] < CC_OUT
     NIN_ = (20 if fp8 else 13) + (2 if gdev else 0) + (3 if combine else 0)
-    VV0 = NIN_ + 2 + 1                     # first virtual var id (after inputs and the 2 outputs)
+    NINT = NIN_ if layers == 1 else 1 + layers * (NIN_ - 1)      # graph inputs
+    VV0 = NINT + 1 + layers + 1            # first virtual var id (after inputs and the 1 + layers outputs)
+    hx = lambda l_, i: i if (layers == 1 or i == 0) else 1 + l_ * (NIN_ - 1) + (i - 1)   # input table index
+    wn = lambda w_, l_: w_ if l_ == 0 else f"{w_}#{l_}"                                  # ring weight key
 
     def tp_allreduce(src, dst, k, wait):
         """Pool items: SB [128, KT*M] f32 at src -> all-reduce -> SB dst; the
@@ -384,13 +394,14 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
                    wait=(cc.CC_SEM + k, 1))
         return b
     ring = Ring(L["ring"], slot_bytes, nslots, ring_sems, cmax, es=1 if fp8 else 4)
-    for w, idx, K, N in (("wcat", 1, H, NC), ("wo", 5, NQ * D, H), ("wg", 6, H, I), ("wu", 7, H, I),
-                         ("wd", 8, I, H)):
-        if (w in ("wcat", "wo") and attn) or (w in ("wg", "wu", "wd") and mlp):
-            if w in ROWS:
-                ring.plan_rows(w, idx, K, N, GCOLS)
-            else:
-                ring.plan(w, idx, K, N)
+    for l in range(layers):
+        for w, idx, K, N in (("wcat", 1, H, NC), ("wo", 5, NQ * D, H), ("wg", 6, H, I), ("wu", 7, H, I),
+                             ("wd", 8, I, H)):
+            if (w in ("wcat", "wo") and attn) or (w in ("wg", "wu", "wd") and mlp):
+                if w in ROWS:
+                    ring.plan_rows(wn(w, l), hx(l, idx), K, N, GCOLS)
+                else:
+                    ring.plan(wn(w, l), hx(l, idx), K, N)
     P = Prog(L["sc"], ring)
     ve = P.ve
     ID = n.IDENT
@@ -406,7 +417,7 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         per-partition maxima, DVE max again. s and 1/s are broadcast to all
         partitions by a ones-matrix matmul. Returns (ACT count of the cast,
         SB address of s broadcast on every partition)."""
-        qn = str(qcount[0])
+        qn = str(qcount[0] % 4)           # 4 quantizations per layer; regions reused per layer
         qcount[0] += 1
         # pad columns carry finite junk (e.g. the uniform attention of a zero
         # query): zero them first (column mask), so the scale is the token's and
@@ -440,240 +451,257 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         P.c["act"] += 1
         return P.c["act"], L["bcs" + qn] + 4 * M
 
-    # ---------------- rms1 on x^T; K^T blocks
-    P.pe_wait(n.SEM_IDENT, 16)
-    if combine:
-        P.pe_wait(SD["const"], CW)
+    segs, dys, aends = [0], [], []
+    a_end = None
+    for l in range(layers):
+        # ---------------- rms1 on x^T; K^T blocks
+        if l == 0:
+            P.pe_wait(n.SEM_IDENT, 16)
+        else:                               # previous layer's output copies read PSUM banks; its x^T = y^T
+            P.pe_wait(n.SEM_ACT, a_end)
+        if combine:
+            P.pe_wait(SD["const"], CW)
+            for kt in range(KT):
+                c_xT = P.pe_group([(L["x"] + 512 * kt + 0x1FC, L["cmb"])], (SD["x"], 48) if kt == 0 else None,
+                                  3 * M, 128, M, tile(L["p_xT"], kt), M, 2, True, signal=kt == KT - 1)
+        elif l == 0:
+            for kt in range(KT):
+                c_xT = P.pe_group([(L["x"] + 512 * kt + 0x1FC, ID)], (SD["x"], 16) if kt == 0 else None,
+                                  M, 128, M, tile(L["p_xT"], kt), M, 2, True, signal=kt == KT - 1)
+        if l == 0:
+            a_xT = P.act_op(L["p_xT"], L["xT"], KT * M, n.F_COPY, wait=(n.SEM_PE, c_xT))
+        else:
+            ve.op(n.ts, L["y"], L["xT"], KT * M, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0)
+            a_xT = None
+        if attn:
+            P.pe_wait(SD["kc"], 16 * (l + 1))
+            for b in range(NKV * ST):
+                c_KT = P.pe_group([(L["kc"] + 512 * b + 0x1FC, ID)], None, 128, 128, 128,
+                                  L["p_KT"] + 512 * b, 128, 2, True, signal=b == NKV * ST - 1)
+            a_KT = P.act_op(L["p_KT"], L["KT"], NKV * S, n.F_COPY, wait=(n.SEM_PE, c_KT))
+            ve.op(n.tensor_tensor, L["xT"], L["xT"], L["sq"], KT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_xT) if a_xT else None)
+            d_sq = ve.n
+            P.pe_wait(SD["ones"], CW * (l + 1))
+            c_xs = P.pe_group([(L["ones"] + 0x1FC, tile(L["sq"], kt)) for kt in range(KT)],
+                              (n.SEM_DVE, d_sq), 128, 128, M, L["p_xs"], M, 3, False)
+            a_ms = P.act_op(L["p_xs"], L["ms"], M, n.F_COPY, wait=(n.SEM_PE, c_xs), scale=1.0 / H, bias=c.eps)
+            p_r1 = P.pool_rsqrt(L["ms"], L["r1"], M, wait=(n.SEM_ACT, a_ms))
+            for kt in range(KT):
+                ve.op(n.tensor_tensor, tile(L["xT"], kt), L["r1"], tile(L["xn"], kt), M, n.ALU_MUL,
+                      ext=(n.SEM_POOL, p_r1) if kt == 0 else None)
+            if gdev:
+                ve.op(n.tensor_tensor, L["xn"], L["gw1"], L["xn"], KT * M, n.ALU_MUL)
+            d_xn = ve.n
+
+            # ---------------- qkv projection (streamed) + rope
+            P.pe_wait(SD["cs"], CW * (l + 1))
+            NTq = RT + VT
+            if fp8:
+                a_q, s_q = quantize(L["xn"], KT * M, L["xq8"], (n.SEM_DVE, d_xn))
+                if "wcat" in ROWS:       # group banks B2..B7 (K^T already copied out by ACT)
+                    c_qkv = P.proj_rows(wn("wcat", l), KT, NC, GCOLS, lambda k: L["xq8"] + M * k, L["banks"][2:8],
+                                        lambda t: tile(L["p_qkv"], t), L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
+                else:
+                    c_qkv = P.proj(wn("wcat", l), KT, NTq, lambda k: L["xq8"] + M * k, lambda t: tile(L["p_qkv"], t),
+                                   first_wait=(n.SEM_ACT, a_q), fp8=True)
+                a_PTs = P.act_op(L["p_qkv"], L["PTs"], NTq * M, n.F_COPY, wait=(n.SEM_PE, c_qkv), scale_ptr=s_q)
+                ve.op(n.tensor_tensor, L["PTs"], L["wsq"], L["PT"], NTq * M, n.ALU_MUL, ext=(n.SEM_ACT, a_PTs))
+                pt_ready = (n.SEM_DVE, ve.n)
+            else:
+                c_qkv = P.proj(wn("wcat", l), KT, NTq, lambda k: tile(L["xn"], k), lambda t: tile(L["p_qkv"], t),
+                               first_wait=(n.SEM_DVE, d_xn))
+                a_PT = P.act_op(L["p_qkv"], L["PT"], NTq * M, n.F_COPY, wait=(n.SEM_PE, c_qkv))
+                pt_ready = (n.SEM_ACT, a_PT)
+            P.pe_wait(SD["rot"], CW * (l + 1))
+            for t in range(RT):
+                c_rot = P.pe_group([(L["rot"] + 0x1FC, tile(L["PT"], t))], pt_ready if t == 0 else None,
+                                   128, 128, M, tile(L["p_rot"], t), M, 3, False, signal=t == RT - 1)
+            a_rot = P.act_op(L["p_rot"], L["PTr"], RT * M, n.F_COPY, wait=(n.SEM_PE, c_rot))
+            CT, STb = L["cs"], L["cs"] + 4 * TP
+            ve.op(n.tensor_tensor, L["PT"], CT, L["t1"], RT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_rot))
+            ve.op(n.tensor_tensor, L["PTr"], STb, L["t2"], RT * M, n.ALU_MUL)
+            ve.op(n.tensor_tensor, L["t1"], L["t2"], L["rq"], RT * M, n.ALU_ADD)
+            d_rope = ve.n
+            for j in range(NKV):
+                a_kins = P.act_op(tile(L["rq"], NQ + j), L["KT"] + 4 * (j * S + POS), 1, n.F_COPY,
+                                  wait=(n.SEM_DVE, d_rope) if j == 0 else None)
+            assert a_kins > a_KT
+
+            # ---------------- attention
+            GC = G * M
+            sc = lambda j, st: 4 * GC * (st * NKV + j)
+            P.pe_wait(SD["mask"], CW * (l + 1))
+            for j in range(NKV):
+                for st in range(ST):
+                    c_sc = P.pe_group([(L["KT"] + 4 * (j * S + st * 128) + 0x1FC, tile(L["rq"], j * G))],
+                                      (n.SEM_ACT, a_kins) if (j == 0 and st == 0) else None, 128, 128, GC,
+                                      L["p_sc"] + sc(j, st), GC, 3, False, signal=(j == NKV - 1 and st == ST - 1))
+            for st in range(ST):
+                a_e = P.act_op(L["p_sc"] + sc(0, st), L["e"] + sc(0, st), QC, n.F_EXP,
+                               wait=(n.SEM_PE, c_sc) if st == 0 else None, bias_ptr=L["mask"] + 4 * st)
+            for j in range(NKV):
+                c_es = P.pe_group([(L["ones"] + 0x1FC, L["e"] + sc(j, st)) for st in range(ST)],
+                                  (n.SEM_ACT, a_e) if j == 0 else None, 128, 128, GC,
+                                  L["p_es"] + 4 * GC * j, GC, 3, False, signal=j == NKV - 1)
+            ve.op(n.reciprocal, L["p_es"], L["rs"], QC, ext=(n.SEM_PE, c_es))
+            for j in range(NKV):
+                for st in range(ST):
+                    ve.op(n.tensor_tensor, L["e"] + sc(j, st), L["rs"] + 4 * GC * j, L["p"] + sc(j, st), GC,
+                          n.ALU_MUL)
+            d_p = ve.n
+            P.pe_wait(SD["vc"], 16 * (l + 1))
+            P.pe_wait(SD["sel"], CW * (l + 1))
+            for j in range(NKV):
+                c_pv = P.pe_group([(blk(L["vc"], j, st) + 0x1FC, L["p"] + sc(j, st)) for st in range(ST)],
+                                  (n.SEM_DVE, d_p) if j == 0 else None, 128, 128, GC,
+                                  L["p_pv"] + 4 * GC * j, GC, 3, False, signal=j == NKV - 1)
+            for j in range(NKV):
+                c_pp = P.pe_group([(L["sel"] + 0x1FC, L["p"] + sc(j, POS // 128))], None, 128, 128, GC,
+                                  L["p_pp"] + 4 * GC * j, GC, 3, False, signal=j == NKV - 1)
+            P.act_op(L["p_pv"], L["oc"], QC, n.F_COPY, wait=(n.SEM_PE, c_pv))
+            for j in range(NKV):
+                a_tmp = P.act_op(L["p_pp"] + 4 * GC * j, L["tmp"] + 4 * GC * j, GC, n.F_COPY,
+                                 wait=(n.SEM_PE, c_pp) if j == 0 else None, scale_ptr=tile(L["PT"], RT + j))
+            ve.op(n.tensor_tensor, L["oc"], L["tmp"], L["o"], QC, n.ALU_ADD, ext=(n.SEM_ACT, a_tmp))
+            d_o = ve.n
+
+            # ---------------- o-proj (streamed) + residual, rms2
+            if fp8:
+                a_q, s_o = quantize(L["o"], QC, L["o8"], (n.SEM_DVE, d_o))
+                if "wo" in ROWS:         # group banks B2..B7 (scores/PV/p_pp read out by now)
+                    c_op = P.proj_rows(wn("wo", l), NQ, H, GCOLS, lambda h: L["o8"] + M * h, L["banks"][2:8],
+                                       lambda t: tile(L["p_op"], t), L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
+                else:
+                    c_op = P.proj(wn("wo", l), NQ, KT, lambda h: L["o8"] + M * h, lambda t: tile(L["p_op"], t),
+                                  first_wait=(n.SEM_ACT, a_q), fp8=True)
+                a_Pos = P.act_op(L["p_op"], L["Pos"], KT * M, n.F_COPY, wait=(n.SEM_PE, c_op), scale_ptr=s_o)
+                ve.op(n.tensor_tensor, L["Pos"], L["wso"], L["Po"], KT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_Pos))
+                if tp_cc:
+                    P.pool_items += tp_allreduce(L["Po"], L["arA"], 2 * l, (n.SEM_DVE, ve.n))
+                    ve.op(n.tensor_tensor, L["arA"], L["xT"], L["h1"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 1)))
+                else:
+                    ve.op(n.tensor_tensor, L["Po"], L["xT"], L["h1"], KT * M, n.ALU_ADD)
+            else:
+                c_op = P.proj(wn("wo", l), NQ, KT, lambda h: tile(L["o"], h), lambda t: tile(L["p_op"], t),
+                              first_wait=(n.SEM_DVE, d_o))
+                a_Po = P.act_op(L["p_op"], L["Po"], KT * M, n.F_COPY, wait=(n.SEM_PE, c_op))
+                ve.op(n.tensor_tensor, L["Po"], L["xT"], L["h1"], KT * M, n.ALU_ADD, ext=(n.SEM_ACT, a_Po))
+        else:                           # MLP-only graph: the input is h1
+            ve.op(n.ts, L["xT"], L["h1"], KT * M, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, ext=(n.SEM_ACT, a_xT) if a_xT else None)
+        ve.op(n.tensor_tensor, L["h1"], L["h1"], L["sq2"], KT * M, n.ALU_MUL)
+        d_sq2 = ve.n
+        c_hs = P.pe_group([(L["ones"] + 0x1FC, tile(L["sq2"], kt)) for kt in range(KT)],
+                          (n.SEM_DVE, d_sq2), 128, 128, M, L["p_hs"], M, 3, False)
+        a_ms2 = P.act_op(L["p_hs"], L["ms2"], M, n.F_COPY, wait=(n.SEM_PE, c_hs), scale=1.0 / H, bias=c.eps)
+        p_r2 = P.pool_rsqrt(L["ms2"], L["r2"], M, wait=(n.SEM_ACT, a_ms2))
         for kt in range(KT):
-            c_xT = P.pe_group([(L["x"] + 512 * kt + 0x1FC, L["cmb"])], (SD["x"], 48) if kt == 0 else None,
-                              3 * M, 128, M, tile(L["p_xT"], kt), M, 2, True, signal=kt == KT - 1)
-    else:
-        for kt in range(KT):
-            c_xT = P.pe_group([(L["x"] + 512 * kt + 0x1FC, ID)], (SD["x"], 16) if kt == 0 else None,
-                              M, 128, M, tile(L["p_xT"], kt), M, 2, True, signal=kt == KT - 1)
-    a_xT = P.act_op(L["p_xT"], L["xT"], KT * M, n.F_COPY, wait=(n.SEM_PE, c_xT))
-    if attn:
-        P.pe_wait(SD["kc"], 16)
-        for b in range(NKV * ST):
-            c_KT = P.pe_group([(L["kc"] + 512 * b + 0x1FC, ID)], None, 128, 128, 128,
-                              L["p_KT"] + 512 * b, 128, 2, True, signal=b == NKV * ST - 1)
-        a_KT = P.act_op(L["p_KT"], L["KT"], NKV * S, n.F_COPY, wait=(n.SEM_PE, c_KT))
-        ve.op(n.tensor_tensor, L["xT"], L["xT"], L["sq"], KT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_xT))
-        d_sq = ve.n
-        P.pe_wait(SD["ones"], CW)
-        c_xs = P.pe_group([(L["ones"] + 0x1FC, tile(L["sq"], kt)) for kt in range(KT)],
-                          (n.SEM_DVE, d_sq), 128, 128, M, L["p_xs"], M, 3, False)
-        a_ms = P.act_op(L["p_xs"], L["ms"], M, n.F_COPY, wait=(n.SEM_PE, c_xs), scale=1.0 / H, bias=c.eps)
-        p_r1 = P.pool_rsqrt(L["ms"], L["r1"], M, wait=(n.SEM_ACT, a_ms))
-        for kt in range(KT):
-            ve.op(n.tensor_tensor, tile(L["xT"], kt), L["r1"], tile(L["xn"], kt), M, n.ALU_MUL,
-                  ext=(n.SEM_POOL, p_r1) if kt == 0 else None)
+            ve.op(n.tensor_tensor, tile(L["h1"], kt), L["r2"], tile(L["hn"], kt), M, n.ALU_MUL,
+                  ext=(n.SEM_POOL, p_r2) if kt == 0 else None)
         if gdev:
-            ve.op(n.tensor_tensor, L["xn"], L["gw1"], L["xn"], KT * M, n.ALU_MUL)
-        d_xn = ve.n
+            ve.op(n.tensor_tensor, L["hn"], L["gw2"], L["hn"], KT * M, n.ALU_MUL)
+        d_hn = ve.n
 
-        # ---------------- qkv projection (streamed) + rope
-        P.pe_wait(SD["cs"], CW)
-        NTq = RT + VT
-        if fp8:
-            a_q, s_q = quantize(L["xn"], KT * M, L["xq8"], (n.SEM_DVE, d_xn))
-            if "wcat" in ROWS:       # group banks B2..B7 (K^T already copied out by ACT)
-                c_qkv = P.proj_rows("wcat", KT, NC, GCOLS, lambda k: L["xq8"] + M * k, L["banks"][2:8],
-                                    lambda t: tile(L["p_qkv"], t), L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
+        if mlp:
+            # ---------------- MLP (streamed)
+            if fp8:
+                a_q, s_h = quantize(L["hn"], KT * M, L["hn8"], (n.SEM_DVE, d_hn))
+                if "wg" in ROWS:
+                    RB = L["banks"][:6]
+                    P.proj_rows(wn("wg", l), KT, I, GCOLS, lambda k: L["hn8"] + M * k, RB, lambda f: tile(L["p_g"], f),
+                                L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
+                    c_gu = P.proj_rows(wn("wu", l), KT, I, GCOLS, lambda k: L["hn8"] + M * k, RB,
+                                       lambda f: tile(L["p_u"], f), L["rowbuf"])
+                else:
+                    P.proj(wn("wg", l), KT, FT, lambda k: L["hn8"] + M * k, lambda f: tile(L["p_g"], f),
+                           first_wait=(n.SEM_ACT, a_q), fp8=True)
+                    c_gu = P.proj(wn("wu", l), KT, FT, lambda k: L["hn8"] + M * k, lambda f: tile(L["p_u"], f), fp8=True)
+                P.act_op(L["p_g"], L["gs"], FT * M, n.F_COPY, wait=(n.SEM_PE, c_gu), scale_ptr=s_h)
+                a_us = P.act_op(L["p_u"], L["us"], FT * M, n.F_COPY, scale_ptr=s_h)
+                ve.op(n.tensor_tensor, L["gs"], L["wsg"], L["g"], FT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_us))
+                ve.op(n.tensor_tensor, L["us"], L["wsu"], L["u"], FT * M, n.ALU_MUL)
+                a_u = P.act_op(L["g"], L["th"], FT * M, n.F_TANH, wait=(n.SEM_DVE, ve.n), scale=0.5)
             else:
-                c_qkv = P.proj("wcat", KT, NTq, lambda k: L["xq8"] + M * k, lambda t: tile(L["p_qkv"], t),
-                               first_wait=(n.SEM_ACT, a_q), fp8=True)
-            a_PTs = P.act_op(L["p_qkv"], L["PTs"], NTq * M, n.F_COPY, wait=(n.SEM_PE, c_qkv), scale_ptr=s_q)
-            ve.op(n.tensor_tensor, L["PTs"], L["wsq"], L["PT"], NTq * M, n.ALU_MUL, ext=(n.SEM_ACT, a_PTs))
-            pt_ready = (n.SEM_DVE, ve.n)
-        else:
-            c_qkv = P.proj("wcat", KT, NTq, lambda k: tile(L["xn"], k), lambda t: tile(L["p_qkv"], t),
-                           first_wait=(n.SEM_DVE, d_xn))
-            a_PT = P.act_op(L["p_qkv"], L["PT"], NTq * M, n.F_COPY, wait=(n.SEM_PE, c_qkv))
-            pt_ready = (n.SEM_ACT, a_PT)
-        P.pe_wait(SD["rot"], CW)
-        for t in range(RT):
-            c_rot = P.pe_group([(L["rot"] + 0x1FC, tile(L["PT"], t))], pt_ready if t == 0 else None,
-                               128, 128, M, tile(L["p_rot"], t), M, 3, False, signal=t == RT - 1)
-        a_rot = P.act_op(L["p_rot"], L["PTr"], RT * M, n.F_COPY, wait=(n.SEM_PE, c_rot))
-        CT, STb = L["cs"], L["cs"] + 4 * TP
-        ve.op(n.tensor_tensor, L["PT"], CT, L["t1"], RT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_rot))
-        ve.op(n.tensor_tensor, L["PTr"], STb, L["t2"], RT * M, n.ALU_MUL)
-        ve.op(n.tensor_tensor, L["t1"], L["t2"], L["rq"], RT * M, n.ALU_ADD)
-        d_rope = ve.n
-        for j in range(NKV):
-            a_kins = P.act_op(tile(L["rq"], NQ + j), L["KT"] + 4 * (j * S + POS), 1, n.F_COPY,
-                              wait=(n.SEM_DVE, d_rope) if j == 0 else None)
-        assert a_kins > a_KT
+                P.proj(wn("wg", l), KT, FT, lambda k: tile(L["hn"], k), lambda f: tile(L["p_g"], f), first_wait=(n.SEM_DVE, d_hn))
+                c_gu = P.proj(wn("wu", l), KT, FT, lambda k: tile(L["hn"], k), lambda f: tile(L["p_u"], f))
+                P.act_op(L["p_g"], L["th"], FT * M, n.F_TANH, wait=(n.SEM_PE, c_gu), scale=0.5)
+                P.act_op(L["p_g"], L["g"], FT * M, n.F_COPY)
+                a_u = P.act_op(L["p_u"], L["u"], FT * M, n.F_COPY)
+            ve.op(n.ts, L["th"], L["s"], FT * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5, ext=(n.SEM_ACT, a_u))
+            ve.op(n.tensor_tensor, L["s"], L["g"], L["sg"], FT * M, n.ALU_MUL)
+            ve.op(n.tensor_tensor, L["sg"], L["u"], L["a"], FT * M, n.ALU_MUL)
+            d_a = ve.n
+            if fp8:
+                a_q, s_a = quantize(L["a"], FT * M, L["a8"], (n.SEM_DVE, d_a))
+                if "wd" in ROWS:
+                    c_dn = P.proj_rows(wn("wd", l), FT, H, GCOLS, lambda f: L["a8"] + M * f, L["banks"][:6],
+                                       lambda t: tile(L["p_dseg"], t), L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
+                else:
+                    c_dn = P.proj(wn("wd", l), FT, KT, lambda f: L["a8"] + M * f, lambda t: tile(L["p_dseg"], t),
+                                  first_wait=(n.SEM_ACT, a_q), fp8=True, kseg=KSEG, segstride=4 * M * KT)
+                a_dns = P.act_op(L["p_dseg"], L["dseg"], NSEG * KT * M, n.F_COPY, wait=(n.SEM_PE, c_dn),
+                                 scale_ptr=s_a)
+                for sg_ in range(1, NSEG):
+                    ve.op(n.tensor_tensor, L["dseg"], L["dseg"] + sg_ * 4 * M * KT, L["dseg"], KT * M,
+                          n.ALU_ADD, ext=(n.SEM_ACT, a_dns) if sg_ == 1 else None)
+                ve.op(n.tensor_tensor, L["dseg"], L["wsd"], L["dn"], KT * M, n.ALU_MUL,
+                      ext=(n.SEM_ACT, a_dns) if NSEG == 1 else None)
+                if tp_cc:
+                    P.pool_items += tp_allreduce(L["dn"], L["arB"], 2 * l + 1, (n.SEM_DVE, ve.n))
+                    ve.op(n.tensor_tensor, L["arB"], L["h1"], L["y"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 2)))
+                else:
+                    ve.op(n.tensor_tensor, L["dn"], L["h1"], L["y"], KT * M, n.ALU_ADD)
+            else:
+                c_dn = P.proj(wn("wd", l), FT, KT, lambda f: tile(L["a"], f), lambda t: tile(L["p_dseg"], t),
+                              first_wait=(n.SEM_DVE, d_a), kseg=KSEG, segstride=4 * M * KT)
+                a_dn = P.act_op(L["p_dseg"], L["dseg"], NSEG * KT * M, n.F_COPY, wait=(n.SEM_PE, c_dn))
+                for sg_ in range(1, NSEG):
+                    ve.op(n.tensor_tensor, L["dseg"], L["dseg"] + sg_ * 4 * M * KT, L["dseg"], KT * M,
+                          n.ALU_ADD, ext=(n.SEM_ACT, a_dn) if sg_ == 1 else None)
+                ve.op(n.tensor_tensor, L["dseg"], L["h1"], L["y"], KT * M, n.ALU_ADD,
+                      ext=(n.SEM_ACT, a_dn) if NSEG == 1 else None)
+        else:                           # attention-only graph: the output is h1
+            ve.op(n.ts, L["h1"], L["y"], KT * M, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0)
+        d_y = ve.n
 
-        # ---------------- attention
-        GC = G * M
-        sc = lambda j, st: 4 * GC * (st * NKV + j)
-        P.pe_wait(SD["mask"], CW)
-        for j in range(NKV):
-            for st in range(ST):
-                c_sc = P.pe_group([(L["KT"] + 4 * (j * S + st * 128) + 0x1FC, tile(L["rq"], j * G))],
-                                  (n.SEM_ACT, a_kins) if (j == 0 and st == 0) else None, 128, 128, GC,
-                                  L["p_sc"] + sc(j, st), GC, 3, False, signal=(j == NKV - 1 and st == ST - 1))
-        for st in range(ST):
-            a_e = P.act_op(L["p_sc"] + sc(0, st), L["e"] + sc(0, st), QC, n.F_EXP,
-                           wait=(n.SEM_PE, c_sc) if st == 0 else None, bias_ptr=L["mask"] + 4 * st)
-        for j in range(NKV):
-            c_es = P.pe_group([(L["ones"] + 0x1FC, L["e"] + sc(j, st)) for st in range(ST)],
-                              (n.SEM_ACT, a_e) if j == 0 else None, 128, 128, GC,
-                              L["p_es"] + 4 * GC * j, GC, 3, False, signal=j == NKV - 1)
-        ve.op(n.reciprocal, L["p_es"], L["rs"], QC, ext=(n.SEM_PE, c_es))
-        for j in range(NKV):
-            for st in range(ST):
-                ve.op(n.tensor_tensor, L["e"] + sc(j, st), L["rs"] + 4 * GC * j, L["p"] + sc(j, st), GC,
-                      n.ALU_MUL)
-        d_p = ve.n
-        P.pe_wait(SD["vc"], 16)
-        P.pe_wait(SD["sel"], CW)
-        for j in range(NKV):
-            c_pv = P.pe_group([(blk(L["vc"], j, st) + 0x1FC, L["p"] + sc(j, st)) for st in range(ST)],
-                              (n.SEM_DVE, d_p) if j == 0 else None, 128, 128, GC,
-                              L["p_pv"] + 4 * GC * j, GC, 3, False, signal=j == NKV - 1)
-        for j in range(NKV):
-            c_pp = P.pe_group([(L["sel"] + 0x1FC, L["p"] + sc(j, POS // 128))], None, 128, 128, GC,
-                              L["p_pp"] + 4 * GC * j, GC, 3, False, signal=j == NKV - 1)
-        P.act_op(L["p_pv"], L["oc"], QC, n.F_COPY, wait=(n.SEM_PE, c_pv))
-        for j in range(NKV):
-            a_tmp = P.act_op(L["p_pp"] + 4 * GC * j, L["tmp"] + 4 * GC * j, GC, n.F_COPY,
-                             wait=(n.SEM_PE, c_pp) if j == 0 else None, scale_ptr=tile(L["PT"], RT + j))
-        ve.op(n.tensor_tensor, L["oc"], L["tmp"], L["o"], QC, n.ALU_ADD, ext=(n.SEM_ACT, a_tmp))
-        d_o = ve.n
+        # ---------------- output rows in waves of 4 transposes per PSUM bank
+        outs = [(tile(L["y"], t), L["yo"] + 512 * t) for t in range(KT)] if l == layers - 1 else []
+        nY = len(outs)
+        if attn:
+            outs += [(tile(L["rq"], NQ + j), L["kvo"] + 512 * j) for j in range(NKV)]
+            outs += [(tile(L["PT"], RT + j), L["kvo"] + 512 * (NKV + j)) for j in range(NKV)]
+        groups_ = [outs[:nY], outs[nY:]]
+        if combine:
+            groups_.append([(tile(L["xT"], t), L["so"] + 512 * t) for t in range(KT)])
+        waves = [g_[i:i + 4] for g_ in groups_ if g_ for i in range(0, len(g_), 4)]
+        B = L["banks"]
+        if l > 0:                           # the previous layer's kv row DMA has left kvo
+            P.pe_wait(SD["kv"], 16 * l)
+        last_read = {}                      # bank -> ACT count of the copy that read it
+        for w, wave in enumerate(waves):
+            bank = B[w % len(B)]
+            if bank in last_read:
+                P.pe_wait(n.SEM_ACT, last_read[bank])
+            for i, (src, _) in enumerate(wave):
+                cw = P.pe_group([(src + 4 * M - 4, ID)], (n.SEM_DVE, d_y) if (w == 0 and i == 0) else None,
+                                128, M, 128, bank + 512 * i, 128, 2, True, signal=i == len(wave) - 1)
+            # the wave's destinations are contiguous [M, 128*len] slices of yo / kvo
+            a_end = P.act_op(bank, wave[0][1], 128 * len(wave), n.F_COPY, nch=M, wait=(n.SEM_PE, cw))
+            last_read[bank] = a_end
+            assert all(wave[i][1] == wave[0][1] + 512 * i for i in range(len(wave))), "wave crosses yo/kvo"
 
-        # ---------------- o-proj (streamed) + residual, rms2
-        if fp8:
-            a_q, s_o = quantize(L["o"], QC, L["o8"], (n.SEM_DVE, d_o))
-            if "wo" in ROWS:         # group banks B2..B7 (scores/PV/p_pp read out by now)
-                c_op = P.proj_rows("wo", NQ, H, GCOLS, lambda h: L["o8"] + M * h, L["banks"][2:8],
-                                   lambda t: tile(L["p_op"], t), L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
-            else:
-                c_op = P.proj("wo", NQ, KT, lambda h: L["o8"] + M * h, lambda t: tile(L["p_op"], t),
-                              first_wait=(n.SEM_ACT, a_q), fp8=True)
-            a_Pos = P.act_op(L["p_op"], L["Pos"], KT * M, n.F_COPY, wait=(n.SEM_PE, c_op), scale_ptr=s_o)
-            ve.op(n.tensor_tensor, L["Pos"], L["wso"], L["Po"], KT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_Pos))
-            if tp_cc:
-                P.pool_items += tp_allreduce(L["Po"], L["arA"], 0, (n.SEM_DVE, ve.n))
-                ve.op(n.tensor_tensor, L["arA"], L["xT"], L["h1"], KT * M, n.ALU_ADD, ext=(CC_IN, 16))
-            else:
-                ve.op(n.tensor_tensor, L["Po"], L["xT"], L["h1"], KT * M, n.ALU_ADD)
-        else:
-            c_op = P.proj("wo", NQ, KT, lambda h: tile(L["o"], h), lambda t: tile(L["p_op"], t),
-                          first_wait=(n.SEM_DVE, d_o))
-            a_Po = P.act_op(L["p_op"], L["Po"], KT * M, n.F_COPY, wait=(n.SEM_PE, c_op))
-            ve.op(n.tensor_tensor, L["Po"], L["xT"], L["h1"], KT * M, n.ALU_ADD, ext=(n.SEM_ACT, a_Po))
-    else:                           # MLP-only graph: the input is h1
-        ve.op(n.ts, L["xT"], L["h1"], KT * M, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, ext=(n.SEM_ACT, a_xT))
-    ve.op(n.tensor_tensor, L["h1"], L["h1"], L["sq2"], KT * M, n.ALU_MUL)
-    d_sq2 = ve.n
-    c_hs = P.pe_group([(L["ones"] + 0x1FC, tile(L["sq2"], kt)) for kt in range(KT)],
-                      (n.SEM_DVE, d_sq2), 128, 128, M, L["p_hs"], M, 3, False)
-    a_ms2 = P.act_op(L["p_hs"], L["ms2"], M, n.F_COPY, wait=(n.SEM_PE, c_hs), scale=1.0 / H, bias=c.eps)
-    p_r2 = P.pool_rsqrt(L["ms2"], L["r2"], M, wait=(n.SEM_ACT, a_ms2))
-    for kt in range(KT):
-        ve.op(n.tensor_tensor, tile(L["h1"], kt), L["r2"], tile(L["hn"], kt), M, n.ALU_MUL,
-              ext=(n.SEM_POOL, p_r2) if kt == 0 else None)
-    if gdev:
-        ve.op(n.tensor_tensor, L["hn"], L["gw2"], L["hn"], KT * M, n.ALU_MUL)
-    d_hn = ve.n
-
-    if mlp:
-        # ---------------- MLP (streamed)
-        if fp8:
-            a_q, s_h = quantize(L["hn"], KT * M, L["hn8"], (n.SEM_DVE, d_hn))
-            if "wg" in ROWS:
-                RB = L["banks"][:6]
-                P.proj_rows("wg", KT, I, GCOLS, lambda k: L["hn8"] + M * k, RB, lambda f: tile(L["p_g"], f),
-                            L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
-                c_gu = P.proj_rows("wu", KT, I, GCOLS, lambda k: L["hn8"] + M * k, RB,
-                                   lambda f: tile(L["p_u"], f), L["rowbuf"])
-            else:
-                P.proj("wg", KT, FT, lambda k: L["hn8"] + M * k, lambda f: tile(L["p_g"], f),
-                       first_wait=(n.SEM_ACT, a_q), fp8=True)
-                c_gu = P.proj("wu", KT, FT, lambda k: L["hn8"] + M * k, lambda f: tile(L["p_u"], f), fp8=True)
-            P.act_op(L["p_g"], L["gs"], FT * M, n.F_COPY, wait=(n.SEM_PE, c_gu), scale_ptr=s_h)
-            a_us = P.act_op(L["p_u"], L["us"], FT * M, n.F_COPY, scale_ptr=s_h)
-            ve.op(n.tensor_tensor, L["gs"], L["wsg"], L["g"], FT * M, n.ALU_MUL, ext=(n.SEM_ACT, a_us))
-            ve.op(n.tensor_tensor, L["us"], L["wsu"], L["u"], FT * M, n.ALU_MUL)
-            a_u = P.act_op(L["g"], L["th"], FT * M, n.F_TANH, wait=(n.SEM_DVE, ve.n), scale=0.5)
-        else:
-            P.proj("wg", KT, FT, lambda k: tile(L["hn"], k), lambda f: tile(L["p_g"], f), first_wait=(n.SEM_DVE, d_hn))
-            c_gu = P.proj("wu", KT, FT, lambda k: tile(L["hn"], k), lambda f: tile(L["p_u"], f))
-            P.act_op(L["p_g"], L["th"], FT * M, n.F_TANH, wait=(n.SEM_PE, c_gu), scale=0.5)
-            P.act_op(L["p_g"], L["g"], FT * M, n.F_COPY)
-            a_u = P.act_op(L["p_u"], L["u"], FT * M, n.F_COPY)
-        ve.op(n.ts, L["th"], L["s"], FT * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5, ext=(n.SEM_ACT, a_u))
-        ve.op(n.tensor_tensor, L["s"], L["g"], L["sg"], FT * M, n.ALU_MUL)
-        ve.op(n.tensor_tensor, L["sg"], L["u"], L["a"], FT * M, n.ALU_MUL)
-        d_a = ve.n
-        if fp8:
-            a_q, s_a = quantize(L["a"], FT * M, L["a8"], (n.SEM_DVE, d_a))
-            if "wd" in ROWS:
-                c_dn = P.proj_rows("wd", FT, H, GCOLS, lambda f: L["a8"] + M * f, L["banks"][:6],
-                                   lambda t: tile(L["p_dseg"], t), L["rowbuf"], first_wait=(n.SEM_ACT, a_q))
-            else:
-                c_dn = P.proj("wd", FT, KT, lambda f: L["a8"] + M * f, lambda t: tile(L["p_dseg"], t),
-                              first_wait=(n.SEM_ACT, a_q), fp8=True, kseg=KSEG, segstride=4 * M * KT)
-            a_dns = P.act_op(L["p_dseg"], L["dseg"], NSEG * KT * M, n.F_COPY, wait=(n.SEM_PE, c_dn),
-                             scale_ptr=s_a)
-            for sg_ in range(1, NSEG):
-                ve.op(n.tensor_tensor, L["dseg"], L["dseg"] + sg_ * 4 * M * KT, L["dseg"], KT * M,
-                      n.ALU_ADD, ext=(n.SEM_ACT, a_dns) if sg_ == 1 else None)
-            ve.op(n.tensor_tensor, L["dseg"], L["wsd"], L["dn"], KT * M, n.ALU_MUL,
-                  ext=(n.SEM_ACT, a_dns) if NSEG == 1 else None)
-            if tp_cc:
-                P.pool_items += tp_allreduce(L["dn"], L["arB"], 1, (n.SEM_DVE, ve.n))
-                ve.op(n.tensor_tensor, L["arB"], L["h1"], L["y"], KT * M, n.ALU_ADD, ext=(CC_IN, 32))
-            else:
-                ve.op(n.tensor_tensor, L["dn"], L["h1"], L["y"], KT * M, n.ALU_ADD)
-        else:
-            c_dn = P.proj("wd", FT, KT, lambda f: tile(L["a"], f), lambda t: tile(L["p_dseg"], t),
-                          first_wait=(n.SEM_DVE, d_a), kseg=KSEG, segstride=4 * M * KT)
-            a_dn = P.act_op(L["p_dseg"], L["dseg"], NSEG * KT * M, n.F_COPY, wait=(n.SEM_PE, c_dn))
-            for sg_ in range(1, NSEG):
-                ve.op(n.tensor_tensor, L["dseg"], L["dseg"] + sg_ * 4 * M * KT, L["dseg"], KT * M,
-                      n.ALU_ADD, ext=(n.SEM_ACT, a_dn) if sg_ == 1 else None)
-            ve.op(n.tensor_tensor, L["dseg"], L["h1"], L["y"], KT * M, n.ALU_ADD,
-                  ext=(n.SEM_ACT, a_dn) if NSEG == 1 else None)
-    else:                           # attention-only graph: the output is h1
-        ve.op(n.ts, L["h1"], L["y"], KT * M, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0)
-    d_y = ve.n
-
-    # ---------------- output rows in waves of 4 transposes per PSUM bank
-    outs = [(tile(L["y"], t), L["yo"] + 512 * t) for t in range(KT)]
-    if attn:
-        outs += [(tile(L["rq"], NQ + j), L["kvo"] + 512 * j) for j in range(NKV)]
-        outs += [(tile(L["PT"], RT + j), L["kvo"] + 512 * (NKV + j)) for j in range(NKV)]
-    groups_ = [outs[:KT], outs[KT:]]
-    if combine:
-        groups_.append([(tile(L["xT"], t), L["so"] + 512 * t) for t in range(KT)])
-    waves = [g_[i:i + 4] for g_ in groups_ if g_ for i in range(0, len(g_), 4)]
-    B = L["banks"]
-    last_read = {}                      # bank -> ACT count of the copy that read it
-    for w, wave in enumerate(waves):
-        bank = B[w % len(B)]
-        if bank in last_read:
-            P.pe_wait(n.SEM_ACT, last_read[bank])
-        for i, (src, _) in enumerate(wave):
-            cw = P.pe_group([(src + 4 * M - 4, ID)], (n.SEM_DVE, d_y) if (w == 0 and i == 0) else None,
-                            128, M, 128, bank + 512 * i, 128, 2, True, signal=i == len(wave) - 1)
-        # the wave's destinations are contiguous [M, 128*len] slices of yo / kvo
-        a_end = P.act_op(bank, wave[0][1], 128 * len(wave), n.F_COPY, nch=M, wait=(n.SEM_PE, cw))
-        last_read[bank] = a_end
-        assert all(wave[i][1] == wave[0][1] + 512 * i for i in range(len(wave))), "wave crosses yo/kvo"
+        segs.append(len(P.pool_items))
+        dys.append(d_y)
+        aends.append(a_end)
 
     # ---------------- Pool stream
-    def din(name, idx, rows, rowbytes, dst, part_rows=True):
+    def din(name, idx, rows, rowbytes, dst, part_rows=True, wait=None):
         if part_rows:
             return n.dma(SD[name], n.hbm(idx), (rowbytes, 1, rows, 1), n.sbuf(dst),
-                         (n.PART_STRIDE, 1, rows, 1), rowbytes)
+                         (n.PART_STRIDE, 1, rows, 1), rowbytes, wait=wait)
         return n.dma(SD[name], n.hbm(idx), (128 * rowbytes, rowbytes, rows // 128, 128),
-                     n.sbuf(dst), (rowbytes, n.PART_STRIDE, rows // 128, 128), rowbytes)
+                     n.sbuf(dst), (rowbytes, n.PART_STRIDE, rows // 128, 128), rowbytes, wait=wait)
 
-    NIN = (20 if fp8 else 13) + (2 if gdev else 0) + (3 if combine else 0)
+    NIN = NIN_
     pool = bytearray(n.PROLOGUE)
     pool += din("x", 0, M, 4 * H, L["x"])
     if combine:
@@ -682,28 +710,40 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
         pool += n.dma(SD["x"], n.hbm(NIN - 2), (4 * H, 1, M, 1), n.sbuf(L["x"] + 2 * M * n.PART_STRIDE),
                       (n.PART_STRIDE, 1, M, 1), 4 * H)
         pool += din("cmb", NIN - 1, 3 * M, 4 * M, L["cmb"])
-    pool += din("kc", 3, NKV * S, 512, L["kc"], False)
-    pool += din("ones", 9, 128, 512, L["ones"])
-    pool += din("cs", 2, 128, 8 * TP, L["cs"])
-    pool += din("rot", 11, 128, 512, L["rot"])
-    pool += din("mask", 12, 128, 4 * ST, L["mask"])
-    pool += din("sel", 10, 128, 512, L["sel"])
-    if fp8:
-        pool += din("erow", 18, M, 4 * M, L["erow"])
-        pool += din("cmask", 19, 128, 4 * max(FT, KT, NQ) * M, L["cmask"])
-        for i, (nm, nt) in enumerate((("wsq", RT + VT), ("wso", KT), ("wsg", FT), ("wsu", FT), ("wsd", KT))):
-            pool += din(nm, 13 + i, 128, 4 * nt * M, L[nm])
-    if gdev:
-        pool += din("gw1", NIN - 2 - 3 * combine, 128, 4 * KT * M, L["gw1"])
-        pool += din("gw2", NIN - 1 - 3 * combine, 128, 4 * KT * M, L["gw2"])
-    pool += din("vc", 4, NKV * S, 512, L["vc"], False)
-    for ch in ring.chunks[:ring.R]:
-        pool += ring.dma(ch)
-    pool += P.pool_items
-    pool += n.dma(SD["y"], n.sbuf(L["yo"]), (n.PART_STRIDE, 1, M, 1), n.hbm(NIN), (4 * H, 1, M, 1),
+    kvdma = lambda l_: n.dma(SD["kv"], n.sbuf(L["kvo"]), (n.PART_STRIDE, 1, M, 1), n.hbm(NINT + 1 + l_),
+                             (4 * 256 * NKV, 1, M, 1), 4 * 256 * NKV, wait=(n.SEM_ACT, aends[l_]))
+    for l in range(layers):
+        # layer l's small inputs overwrite layer l-1's: wait until its y is final
+        gate = [(n.SEM_DVE, dys[l - 1]) if l else None]
+
+        def dl(name, i, rows, rowbytes, dst, part_rows=True):
+            w_, gate[0] = gate[0], None
+            return din(name, hx(l, i), rows, rowbytes, dst, part_rows, wait=w_)
+        pool += dl("kc", 3, NKV * S, 512, L["kc"], False)
+        pool += dl("ones", 9, 128, 512, L["ones"])
+        pool += dl("cs", 2, 128, 8 * TP, L["cs"])
+        pool += dl("rot", 11, 128, 512, L["rot"])
+        pool += dl("mask", 12, 128, 4 * ST, L["mask"])
+        pool += dl("sel", 10, 128, 512, L["sel"])
+        if fp8:
+            pool += dl("erow", 18, M, 4 * M, L["erow"])
+            pool += dl("cmask", 19, 128, 4 * max(FT, KT, NQ) * M, L["cmask"])
+            for i, (nm, nt) in enumerate((("wsq", RT + VT), ("wso", KT), ("wsg", FT), ("wsu", FT), ("wsd", KT))):
+                pool += dl(nm, 13 + i, 128, 4 * nt * M, L[nm])
+        if gdev:
+            pool += dl("gw1", NIN - 2 - 3 * combine, 128, 4 * KT * M, L["gw1"])
+            pool += dl("gw2", NIN - 1 - 3 * combine, 128, 4 * KT * M, L["gw2"])
+        pool += dl("vc", 4, NKV * S, 512, L["vc"], False)
+        if l == 0:
+            for ch in ring.chunks[:ring.R]:
+                pool += ring.dma(ch)
+        pool += P.pool_items[segs[l]:segs[l + 1]]
+        if l < layers - 1:
+            pool += kvdma(l)
+    pool += P.pool_items[segs[layers]:]
+    pool += n.dma(SD["y"], n.sbuf(L["yo"]), (n.PART_STRIDE, 1, M, 1), n.hbm(NINT), (4 * H, 1, M, 1),
                   4 * H, wait=(n.SEM_ACT, a_end))
-    pool += n.dma(SD["kv"], n.sbuf(L["kvo"]), (n.PART_STRIDE, 1, M, 1), n.hbm(NIN + 1),
-                  (4 * 256 * NKV, 1, M, 1), 4 * 256 * NKV, wait=(n.SEM_ACT, a_end))
+    pool += kvdma(layers - 1)
     if combine:
         pool += n.dma(SD["kv"], n.sbuf(L["so"]), (n.PART_STRIDE, 1, M, 1), n.hbm(NIN + 2), (4 * H, 1, M, 1),
                       4 * H, wait=(n.SEM_ACT, a_end))
@@ -714,7 +754,7 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
                       (4 * total, 1, 128, 1), 4 * nf, wait=(n.SEM_ACT, a_end))
         off += nf
     pool += n.slot(164, wait=(SD["y"], 16))[:32] + bytes(32)
-    pool += n.slot(164, wait=(SD["kv"], 16 * (1 + len(dbg) + combine)))[:32] + bytes(32)
+    pool += n.slot(164, wait=(SD["kv"], 16 * (layers + len(dbg) + combine)))[:32] + bytes(32)
     sp_dma = {"#comment": "identity", "desc": [{
         "from": "identity_0_sg0000", "from_dtype": "float32", "from_off": 0, "from_sizes": [512, 128],
         "from_steps": [1, 512], "num_tiling_dimensions": 1, "op": "copy", "to": "SB", "to_dtype": "float32",
@@ -725,7 +765,10 @@ def build(c: Cfg, slot_bytes=None, nslots=None, cmax=None, fp8=False, dbg=(), gd
     return streams, sp_dma, ring
 
 
-def in_shapes(c: Cfg, fp8=False, gdev=False, combine=False):
+def in_shapes(c: Cfg, fp8=False, gdev=False, combine=False, layers=1):
+    if layers > 1:
+        sh = in_shapes(c, fp8, gdev, combine)
+        return sh[:1] + sh[1:] * layers
     sh = bs.in_shapes(c)
     g = ([(128, c.KT * M)] * 2 if gdev else []) + ([(M, c.H), (M, c.H), (3 * M, M)] if combine else [])
     if not fp8:
@@ -742,15 +785,16 @@ def emit(outdir, c: Cfg, name="blockstream", fp8=False, dbg=(), gdev=False, **kw
     streams, sp_dma, _ = build(c, fp8=fp8, dbg=dbg, gdev=gdev, **kw)
     assert max(len(v) for v in streams.values()) // 64 <= 65536, "engine stream > 65536 instructions"
     combine = kw.get("combine", False)
-    outs = [(M, c.H), (M, 2 * c.NKV * 128)] + ([(M, c.H)] if combine else []) + \
+    nl = kw.get("layers", 1)
+    outs = [(M, c.H)] + [(M, 2 * c.NKV * 128)] * nl + ([(M, c.H)] if combine else []) + \
         ([(128, sum(nf for _, nf in dbg))] if dbg else [])
     ccd = None
     if kw.get("tp_cc"):
         assert not dbg
         nb = 4 * 128 * c.KT * M
-        ccd = {"vvars": [(f"{name}_cc{i}", i * ((nb + 4095) // 4096 * 4096), nb) for i in range(4)],
+        ccd = {"vvars": [(f"{name}_cc{i}", (i % 4) * ((nb + 4095) // 4096 * 4096), nb) for i in range(4 * nl)],
                "groups": [[0, 1]]}
-    return qr.container(outdir, streams, sp_dma, in_shapes(c, fp8, gdev, combine), outs, name, act_set="exp",
+    return qr.container(outdir, streams, sp_dma, in_shapes(c, fp8, gdev, combine, nl), outs, name, act_set="exp",
                         cc=ccd)
 
 
