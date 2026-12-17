@@ -11,6 +11,8 @@
 import sys
 from pathlib import Path
 
+import time  # noqa: F401
+
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -221,6 +223,145 @@ def postchain(plan: Path, out: Path, cache: Path, L: int, NB: int):
     np.save(cache / f"chain_{NB}.npy", np.stack([np.fromfile(out / f"YB{b}_0", np.float32) for b in range(NB)]))
 
 
+# ------------------------------------------------------------------------------------------ kv8 (fp8 KV cache) prefill
+KV_DIV = 224.0
+
+
+def kv8_q(x):
+    """x [..., D] -> (E4M3 codes u8, scale f32 [...]) per (token, head); the device's convention."""
+    from hip_frontend import encode_e4m3
+    x = np.asarray(x, np.float32)
+    s = np.maximum(np.abs(x).max(-1) * np.float32(1.0 / KV_DIV), np.float32(2.0 ** -126)).astype(np.float32)
+    return encode_e4m3((x * (np.float32(1.0) / s)[..., None]).astype(np.float32)).astype(np.uint8), s
+
+
+def kv8_arrays(K, V, S, T0, MR=1, nkv=4, D=128):
+    """K, V [nkv, P, D] (any P >= T0; positions < T0 are stored) -> the four cache tensors of prefill_stream
+    (Cfg(kv8=True)) as float32 views: kc8 [MR*nkv*D, S/4], vc8 [MR*S, nkv*D/4], sk8 [MR*nkv, S], sv8 [MR*S, nkv]."""
+    CHL = min(512, S)
+    nb, ntl = S // CHL, CHL // 128
+    K8 = np.zeros((nkv, D, S), np.uint8)
+    V8 = np.zeros((S, nkv, D), np.uint8)
+    SK = np.zeros((nkv, S), np.float32)
+    SV = np.zeros((S, nkv), np.float32)
+    if T0:
+        kc, ks = kv8_q(np.asarray(K[:, :T0], np.float32))
+        vc, vs = kv8_q(np.asarray(V[:, :T0], np.float32))
+        K8[:, :, :T0] = kc.transpose(0, 2, 1)
+        SK[:, :T0] = -ks
+        V8[:T0] = vc.transpose(1, 0, 2)
+        SV[:T0] = vs.T
+    K8 = np.ascontiguousarray(K8.reshape(nkv, D, nb, CHL).transpose(2, 1, 0, 3))              # [nb][D][nkv][CHL]
+    V8 = np.ascontiguousarray(V8.reshape(nb, ntl, 128, nkv, D).transpose(0, 2, 1, 3, 4))      # [nb][128][ntl][nkv][D]
+    SVb = np.ascontiguousarray(SV.reshape(nb, ntl, 128, nkv).transpose(0, 2, 1, 3))           # [nb][128][ntl][nkv]
+    b8 = lambda a, rows: np.frombuffer(np.tile(np.ascontiguousarray(a).reshape(-1), MR).tobytes(),
+                                       np.float32).reshape(rows, -1)
+    return (b8(K8, MR * nkv * D), b8(V8, MR * S), np.tile(SK, (MR, 1)).astype(np.float32),
+            np.tile(SVb.reshape(S, nkv), (MR, 1)).astype(np.float32))
+
+
+def kv8_read(kc, vc, sk, sv, S, T1, nkv=4, D=128):
+    """inverse of kv8_arrays for row 0: dequantised K, V [nkv, T1, D] (positions < T1)."""
+    from hip_frontend import decode_e4m3
+    CHL = min(512, S)
+    nb, ntl = S // CHL, CHL // 128
+    K8 = np.frombuffer(np.ascontiguousarray(kc).tobytes(), np.uint8)[:nkv * D * S].reshape(nb, D, nkv, CHL)
+    K8 = K8.transpose(2, 1, 0, 3).reshape(nkv, D, S)[:, :, :T1]                                # [nkv][D][T1]
+    V8 = np.frombuffer(np.ascontiguousarray(vc).tobytes(), np.uint8)[:S * nkv * D].reshape(nb, 128, ntl, nkv, D)
+    V8 = V8.transpose(0, 2, 1, 3, 4).reshape(S, nkv, D)[:T1]                                   # [T1][nkv][D]
+    SKr = np.asarray(sk, np.float32).reshape(-1, S)[:nkv, :T1]
+    SVr = np.asarray(sv, np.float32)[:S * nkv].reshape(nb, 128, ntl, nkv).transpose(0, 2, 1, 3).reshape(S, nkv)[:T1]
+    Kd = decode_e4m3(K8).astype(np.float32).transpose(0, 2, 1) * (-SKr)[:, :, None]            # [nkv][T1][D]
+    Vd = decode_e4m3(V8).astype(np.float32).transpose(1, 0, 2) * SVr.T[:, :, None]
+    return Kd, Vd, K8, V8
+
+
+def prep8(plan: Path, cache: Path, L: int, T0: int, S: int, MR: int = 1, share: bool = False, mlp: bool = True):
+    """inputs of Cfg(kv8=True) layer graphs for one block at T0. Weights per layer as `prep` (share: layer 0's
+    files for every layer = timing only); cs / mask / sel8 for the kv8 graph; cache = the f64 reference K/V
+    (position p -> reference position p % 2176) quantised to the device layout."""
+    import os
+    import prefill_kv8 as k8m
+    import prefill_stream as ps
+    c = cfg(T0)
+    c0 = ps.Cfg(H=rp.H, NQ=rp.NQ // rp.TP, NKV=rp.NKV // rp.TP, I=rp.I // rp.TP, T0=0, eps=rp.EPS, theta=rp.THETA)
+    bi = BLOCKS.index(T0) if T0 in BLOCKS else 1
+    x0 = np.load(cache / "in0.npy")[bi]
+    cs = ps.rope_cs(c)
+    pos = np.arange(T0) % T
+    for l in range(L):
+        t0 = time.time() if False else None
+        if share and l:
+            for r in range(rp.TP):
+                for tag, nin in (("A", 10), ("M", 9)):
+                    for i in range(nin):
+                        if i == 0 and (tag == "M" or l > 0):
+                            continue
+                        src = plan / f"{tag}0_r{r}_{i}.bin"
+                        if src.exists() and not (tag == "A" and i in (2, 6)):
+                            os.symlink(src, plan / f"{tag}{l}_r{r}_{i}.bin")
+                for i in (2, 6) + tuple(range(10, 15)):
+                    src = plan / f"A0_r{r}_{i}.bin"
+                    os.symlink(src, plan / f"A{l}_r{r}_{i}.bin")
+            continue
+        w = rp.load_prepared(l)
+        _, g1, g2 = rp.layer_codes(l)
+        K = np.load(cache / f"K{l}.npy", mmap_mode="r")
+        V = np.load(cache / f"V{l}.npy", mmap_mode="r")
+        for r in range(rp.TP):
+            W = rank_w(w, r)
+            hk = slice(r * rp.NKV // rp.TP, (r + 1) * rp.NKV // rp.TP)
+            A = ps.assemble_attn(c0, x0, W, g1)
+            A[2] = cs
+            A[6] = k8m.causal_mask_q()
+            A += [k8m.sel8_const(c.NKV)] + list(kv8_arrays(np.asarray(K[hk])[:, pos] if T0 else None,
+                                                           np.asarray(V[hk])[:, pos] if T0 else None, S, T0, MR))
+            Mi = ps.assemble_mlp(c, np.zeros((128, rp.H), np.float32), W, g2)
+            for tag, ins in (("A", A), ("M", Mi if mlp else Mi[:1])):
+                for i, a_ in enumerate(ins):
+                    if i == 0 and (tag == "M" or l > 0):
+                        continue
+                    a_ = np.ascontiguousarray(a_)
+                    a_.tofile(plan / f"{tag}{l}_r{r}_{i}.bin")
+        print(f"prep8 layer {l}", flush=True)
+
+
+def post8attn(plan: Path, out: Path, T0: int, S: int):
+    """attention-only 1-layer check: device o (dbg) vs numpy from the device's own q and the cache it holds."""
+    import prefill_stream as ps
+    c = cfg(T0)
+    M, NQ, NKV, RT, G = 128, c.NQ, c.NKV, c.RT, c.G
+    NTq = RT + c.VT
+    f64 = np.float64
+    for r in range(2):
+        DA = np.fromfile(out / f"DA{r}", np.float32).reshape(128, -1).astype(f64)
+        PT, o = DA[:, :NTq * M], DA[:, NTq * M:]
+        kc, vc = np.fromfile(out / f"KC0_{r}", np.uint8), np.fromfile(out / f"VC0_{r}", np.uint8)
+        sk, sv = np.fromfile(out / f"SK0_{r}", np.float32), np.fromfile(out / f"SV0_{r}", np.float32)
+        Kd, Vd, K8, V8 = kv8_read(kc, vc, sk, sv, S, T0 + 128)
+        e_o, e_k, e_v = [], [], []
+        # new keys vs the device's own f32 k / v
+        for j in range(NKV):
+            kf = PT[:, (NQ + j) * M:(NQ + j + 1) * M].T                    # [s, d]
+            vf = PT[:, (RT + j) * M:(RT + j + 1) * M].T
+            e_k.append(np.linalg.norm(Kd[j, T0:] - kf) / np.linalg.norm(kf))
+            e_v.append(np.linalg.norm(Vd[j, T0:] - vf) / np.linalg.norm(vf))
+        for h in range(NQ):
+            j = h // G
+            q = PT[:, h * M:(h + 1) * M]                                   # [d, q]
+            sc = Kd[j].astype(f64) @ q                                      # [T1, q]
+            kp = np.arange(T0 + 128)[:, None]
+            qp = T0 + np.arange(M)[None, :]
+            sc = np.where(kp <= qp, sc, -np.inf)
+            p = np.exp(sc - sc.max(0))
+            p /= p.sum(0)
+            exp_o = Vd[j].astype(f64).T @ p                                 # [d, q]
+            ob = o[:, h * M:(h + 1) * M]
+            e_o.append(np.linalg.norm(ob - exp_o) / np.linalg.norm(exp_o))
+        print(f"T0={T0} rank {r}: attention o rel err per head max {max(e_o):.3e} mean {np.mean(e_o):.3e} min {min(e_o):.3e}"
+              f" | new K vs f32 {max(e_k):.3e} V {max(e_v):.3e} | o finite {np.isfinite(o).all()}")
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a[0] == "ref":
@@ -235,3 +376,7 @@ if __name__ == "__main__":
         postchain(Path(a[1]), Path(a[2]), Path(a[3]), int(a[4]), int(a[5]))
     elif a[0] == "dbg":
         dbg(Path(a[1]), Path(a[2]), int(a[3]))
+    elif a[0] == "prep8":
+        prep8(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]), int(a[5]), int(a[6]), a[7] == "1", a[8] == "1")
+    elif a[0] == "post8attn":
+        post8attn(Path(a[1]), Path(a[2]), int(a[3]), int(a[4]))

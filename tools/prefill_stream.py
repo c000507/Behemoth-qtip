@@ -46,12 +46,16 @@ DH = 2560                       # down-projection column half (5 banks)
 
 
 class Cfg:
-    def __init__(self, H=5120, NQ=16, NKV=4, I=16384, T0=0, eps=1e-5, theta=1e9, chain=False):
+    def __init__(self, H=5120, NQ=16, NKV=4, I=16384, T0=0, eps=1e-5, theta=1e9, chain=False, kv8=False, S=None,
+                 MR=1, NSLK=2):
         """chain: the KV cache arrives as the earlier blocks' own outputs (one new-K^T
         [128 d, (j, s)] and one new-V [128 s, (j, d)] tensor per earlier block) instead
         of one K^T [j*d, T0] / V [j*T0, d] pair."""
         self.H, self.NQ, self.NKV, self.I, self.T0, self.eps, self.theta = H, NQ, NKV, I, T0, eps, theta
         self.chain = chain
+        self.kv8, self.MR, self.NSLK = kv8, MR, NSLK
+        self.S = S or max(512, -(-(T0 + 128) // 512) * 512)     # kv8: cache capacity (keys), multiple of CHL = 512 (or < 512)
+        assert not kv8 or (T0 + 128 <= self.S and (self.S % 512 == 0 or self.S < 512))
         assert T0 % 128 == 0
         self.KT, self.FT, self.G = H // 128, I // 128, NQ // NKV
         self.RT, self.VT = NQ + NKV, NKV
@@ -216,6 +220,10 @@ class Ctx:
         self.P.pool_items += b_
 
 
+def ring_ok(X, sem_max):
+    return all(sm < sem_max for sm in X.ring.sems)
+
+
 def _layout(regions, top_regions, slot_bytes, nslots):
     top = n.IDENT
     lay = {}
@@ -258,7 +266,11 @@ def attn_inputs(c: Cfg):
     sh = [(M, c.H), (c.H, c.NC // 4), (128, 2 * M), (c.NQ * D, c.H // 4), (128, 128), (128, 128), (128, 128),
           (128, c.RT + c.VT), (128, c.KT), (128, c.KT)]
     names = ["x", "wcat", "cs", "wo", "ones", "rot", "mask", "wsq", "wso", "gw1"]
-    if c.CT and c.chain:
+    if c.kv8:
+        sh += [(128, c.NKV * 128), (c.MR * c.NKV * D, c.S // 4), (c.MR * c.S, c.NKV * D // 4), (c.MR * c.NKV, c.S),
+               (c.MR * c.S, c.NKV)]
+        names += ["sel8", "kc8", "vc8", "sk8", "sv8"]
+    elif c.CT and c.chain:
         for b in range(c.CT):
             sh += [(128, c.NKV * M), (M, c.NKV * D)]
             names += [f"kn{b}", f"vn{b}"]
@@ -568,13 +580,15 @@ def layers_inputs(c: Cfg, K: int):
 
 
 def layers_outputs(c: Cfg, K: int):
+    if c.kv8:
+        return [(M, c.H)]
     return [(M, c.H)] + [(128, c.NKV * M), (M, c.NKV * D)] * K
 
 
 GCP = 1536                     # pipelined MLP column group (double-buffered g / u / a8)
 
 
-def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
+def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
     """K consecutive layers (attention half + MLP half each) in one graph; layer l+1
     reads layer l's y^T in place, h1 never leaves SB. Outputs: y rows of the last layer,
     new K^T / V rows of every layer."""
@@ -591,8 +605,14 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
                ("wsd", 4 * KT), ("gw2", 4 * KT), ("cs", 4 * 2 * M)] + QREGS
     assert 4 * NG * M <= 4 * NTq * M
     top = [("x", 4 * H), ("ones", 512), ("rot", 512), ("mask", 512)]
+    if c.kv8:
+        import prefill_kv8 as k8m
+        top += [("ib", 256), ("sel8", 4 * NKV * 128)]
+        regions += k8m.place(k8m.kv8_items(c, c.NSLK), [("xn", 0, 4 * (KT - NQ) * M), ("absn", 0, 4 * KT * M),
+                                                        ("rowbuf", 0, 4 * NTq * 128)])
+    else:
+        assert (CT + 1) * 512 <= 4 * (KT - NQ) * M and 2 * CT * 512 <= 4 * KT * M, "cache does not fit SB"
     (L, sb, ns) = _fit(lambda sb_, ns_: _layout(regions, top, sb_, ns_))
-    assert (CT + 1) * 512 <= 4 * (KT - NQ) * M and 2 * CT * 512 <= 4 * KT * M, "cache does not fit SB"
     outs = layers_outputs(c, K)
     X = Ctx(c, L, sb, ns, len(names), len(outs) + (1 if dbg else 0))
     P, ve, B, bk, R, SD = X.P, X.ve, X.B, X.bk, X.ring, X.SD
@@ -603,6 +623,8 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
     for l in range(K):
         R.plan_rows(f"wcat#{l}", idx[f"wcat#{l}"], H, c.NC, GC)
         R.plan_rows(f"wo#{l}", idx[f"wo#{l}"], NQ * D, H, GC)
+        if not mlp:
+            continue
         gu = lambda g0, ng: (plan_sub(R, f"wg#{l}", idx[f"wg#{l}"], I, list(range(KT)), g0, ng),
                              plan_sub(R, f"wu#{l}", idx[f"wu#{l}"], I, list(range(KT)), g0, ng))
         dd = lambda g0, ng: [plan_sub(R, f"wd#{l}", idx[f"wd#{l}"], H, list(range(g0 // 128, (g0 + ng) // 128)),
@@ -617,8 +639,12 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
             for g0, ng in groups:
                 gu(g0, ng)
                 dd(g0, ng)
-    shared = ["ones", "rot", "mask", "cs"]
+    shared = ["ones", "rot", "mask", "cs"] + (["sel8"] if c.kv8 else [])
     per_layer = ["wsq", "wso", "gw1", "wsg", "wsu", "wsd", "gw2"]
+    if c.kv8:
+        k8e = k8m.K8(X, c, L, idx, c.NSLK, [SD["kv"], SD["v2"], 20][:c.NSLK])
+        assert ring_ok(X, 20)
+        k8st = {"cnt": {}, "nw": 4 * c.MR}
     CW0, CWl = 16 * len(shared), 16 * len(per_layer)
     kv_n, last_pv, d_y = [0], None, None
     segs, dys = [0], []
@@ -634,7 +660,7 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
         P.pe_wait(SD["const"], CW0 + CWl * (l + 1))
         d_xn = X.rms(L["xT"], L["xn"], L["gw1"], KT, 1, ext_x)
         a_q, s_q = X.quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, reg="qs3")
-        if l > 0:
+        if l > 0 and not c.kv8:
             P.pe_wait(SD["kvo"], 32 * l)          # the previous layer's K/V rows have left PT / vnew
         a_r = X.proj_rows(f"wcat#{l}", list(range(KT)), 0, c.NC, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7],
                           (n.SEM_ACT, a_q), s_q, L["rowbuf"])
@@ -660,15 +686,18 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
         ve.op(n.tensor_tensor, L["t1"], L["t2"], L["PT"], RT * M, n.ALU_ADD)
         d_rope = ve.n
         a_v = X.tiles_to_rows(tile(L["PT"], RT), VT, L["vnew"], 2, first_wait=(n.SEM_DVE, d_rope))
-        P.pool_items += n.dma(SD["kvo"], n.sbuf(tile(L["PT"], NQ)), (n.PART_STRIDE, 1, 128, 1),
-                              n.hbm(len(names) + 1 + 2 * l), (4 * NKV * M, 1, 128, 1), 4 * NKV * M,
-                              wait=(n.SEM_DVE, d_rope))
-        P.pool_items += n.dma(SD["kvo"], n.sbuf(L["vnew"]), (n.PART_STRIDE, 1, M, 1),
-                              n.hbm(len(names) + 2 + 2 * l), (4 * NKV * D, 1, M, 1), 4 * NKV * D,
-                              wait=(n.SEM_ACT, a_v))
+        if not c.kv8:
+            P.pool_items += n.dma(SD["kvo"], n.sbuf(tile(L["PT"], NQ)), (n.PART_STRIDE, 1, 128, 1),
+                                  n.hbm(len(names) + 1 + 2 * l), (4 * NKV * M, 1, 128, 1), 4 * NKV * M,
+                                  wait=(n.SEM_DVE, d_rope))
+            P.pool_items += n.dma(SD["kvo"], n.sbuf(L["vnew"]), (n.PART_STRIDE, 1, M, 1),
+                                  n.hbm(len(names) + 2 + 2 * l), (4 * NKV * D, 1, M, 1), 4 * NKV * D,
+                                  wait=(n.SEM_ACT, a_v))
         KTB, VB = L["kv"], L["kv"] + 4 * CT * 128
         e_of = lambda t: L["e"] + 512 * t
-        for j in range(NKV):
+        if c.kv8:
+            k8e.run(l, d_rope, a_v, k8st, dys)
+        for j in range(0 if not c.kv8 else NKV, NKV):
             if CT and c.chain:
                 w_ = [(n.SEM_PE, last_pv) if last_pv else None]
                 rbk = 4 * NKV * M
@@ -716,7 +745,8 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
                 ve.op(n.tensor_tensor, B[ob_] + 512, L["rsum"], tile(L["o"], h), M, n.ALU_MUL)
                 bk.read(ob_, n.SEM_DVE, ve.n)
         d_o = ve.n
-        a_q, s_o = X.quantize(L["o"], NQ, L["o8"], (n.SEM_DVE, d_o), 1, reg="qs2")
+        a_q, s_o = X.quantize(L["o"], NQ, L["o8"], (n.SEM_ACT, k8st["o_act"]) if c.kv8 else (n.SEM_DVE, d_o), 1,
+                              reg="qs2")
         a_last = None
         for g0 in range(0, H, GC):
             nc_ = min(GC, H - g0)
@@ -727,7 +757,13 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
         X.allreduce(L["Po"], L["Po"], 2 * l, (n.SEM_DVE, ve.n), KT)
         ve.op(n.tensor_tensor, L["Po"], L["xT"], L["xT"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 1)))
         # ---------------- MLP half (input h1^T in xT)
-        d_hn = X.rms(L["xT"], L["hn"], L["gw2"], KT, 1, None)
+        if not mlp:
+            d_y = ve.n
+            segs.append(len(P.pool_items))
+            dys.append(d_y)
+            continue
+        # kv8: the cache-write DMAs read xn-arena buffers that hn overwrites
+        d_hn = X.rms(L["xT"], L["hn"], L["gw2"], KT, 1, (SD["kvo"], 16 * k8st["nw"] * (l + 1)) if c.kv8 else None)
         a_q, s_h = X.quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 1, reg="qs0")
         gbuf = lambda gi: L["g"] + (4 * NGP * M if pipe else 0) * (gi % 2)
         ubuf = lambda gi: L["u"] + (4 * NGP * M if pipe else 0) * (gi % 2)
@@ -814,7 +850,7 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
                       (4 * total, 1, 128, 1), 4 * nf, wait=(n.SEM_ACT, a_end))
         off += nf
     pool += n.slot(164, wait=(SD["y"], 16 * (1 + len(dbg))))[:32] + bytes(32)
-    pool += n.slot(164, wait=(SD["kvo"], 32 * K))[:32] + bytes(32)
+    pool += n.slot(164, wait=(SD["kvo"], (16 * 4 * c.MR if c.kv8 else 32) * K))[:32] + bytes(32)
     sp_dma = {"#comment": "identity", "desc": [{
         "from": "identity_0_sg0000", "from_dtype": "float32", "from_off": 0, "from_sizes": [512, 128],
         "from_steps": [1, 512], "num_tiling_dimensions": 1, "op": "copy", "to": "SB", "to_dtype": "float32",
@@ -825,8 +861,8 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True):
     return streams, sp_dma, dict(L=L, sh=sh, names=names, outs=outs, ring=(R.slot_bytes, R.R))
 
 
-def emit_layers(outdir, c: Cfg, K, name, dbg=()):
-    streams, sp_dma, info = build_layers(c, K, dbg)
+def emit_layers(outdir, c: Cfg, K, name, dbg=(), mlp=True):
+    streams, sp_dma, info = build_layers(c, K, dbg, mlp=mlp)
     assert max(len(v) for v in streams.values()) // 64 <= 65536, {k: len(v) // 64 for k, v in streams.items()}
     outs = info["outs"] + ([(128, sum(nf for _, nf in dbg))] if dbg else [])
     nb = 4 * 128 * c.KT * M
