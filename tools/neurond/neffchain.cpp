@@ -28,7 +28,7 @@
 //                                  back-to-back executes (no model switch)
 //   ccload N                       following steps' NEFFs are collective NEFFs:
 //                                  loaded with nrt_load_collectives(rank = core,
-//                                  N ranks), all ranks' loads concurrently (one
+//                                  N ranks), all ranks in lockstep (one
 //                                  thread per core); "ccload off" ends it. A plan
 //                                  containing ccload sets NEURON_RT_ROOT_COMM_ID
 //                                  (default 127.0.0.1:62128) and
@@ -252,28 +252,52 @@ int main(int argc, char** argv) {
             seen[key] = true;
             per_core[s.core].push_back({s.neff, s.cc_ranks});
         }
-        std::vector<std::thread> th;
+        // Lockstep: every rank finishes loading its k-th collective NEFF before
+        // any rank starts its (k+1)-th. Free-running per-core load threads let
+        // rank 0 load NEFF B while rank 1 still loads NEFF A, and the later NEFF
+        // then silently computed with the wrong collective (docs/neuron-collectives.md 4).
+        if (std::getenv("NEFFCHAIN_CC_FREE_LOAD"))
+            std::fprintf(stderr, "ccload: free-running loads (NEFFCHAIN_CC_FREE_LOAD)\n");
         std::vector<std::string> errs(per_core.size());
         std::vector<std::vector<std::pair<std::string, nrt_model_t*>>> got(per_core.size());
-        size_t k = 0;
-        for (auto& [core, lst] : per_core) {
-            th.emplace_back([&, core = core, lst = lst, k] {
-                for (auto& [neff, nr] : lst) {
-                    std::string blob = slurp(dir / neff);
-                    nrt_model_t* m = nullptr;
-                    auto t0 = std::chrono::steady_clock::now();
-                    NRT_STATUS st = nrt_load_collectives(blob.data(), blob.size(), core, -1,
-                                                         uint32_t(core), uint32_t(nr), &m);
-                    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    std::fprintf(stderr, "ccload %s core %d ranks %d status %d %.1f ms\n",
-                                 neff.c_str(), core, nr, int(st), ms);
-                    if (st != NRT_SUCCESS) { errs[k] = neff + " status " + std::to_string(int(st)); return; }
-                    got[k].push_back({neff + "@" + std::to_string(core), m});
+        size_t kmax = 0;
+        for (auto& [core, lst] : per_core) kmax = std::max(kmax, lst.size());
+        auto load_one = [&](int core, const std::string& neff, int nr, size_t k) {
+            std::string blob = slurp(dir / neff);
+            nrt_model_t* m = nullptr;
+            auto t0 = std::chrono::steady_clock::now();
+            NRT_STATUS st = nrt_load_collectives(blob.data(), blob.size(), core, -1,
+                                                 uint32_t(core), uint32_t(nr), &m);
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "ccload %s core %d ranks %d status %d %.1f ms\n",
+                         neff.c_str(), core, nr, int(st), ms);
+            if (st != NRT_SUCCESS) { errs[k] = neff + " status " + std::to_string(int(st)); return; }
+            got[k].push_back({neff + "@" + std::to_string(core), m});
+        };
+        if (std::getenv("NEFFCHAIN_CC_FREE_LOAD")) {
+            std::vector<std::thread> th;
+            size_t k = 0;
+            for (auto& [core, lst] : per_core) {
+                th.emplace_back([&, core = core, lst = lst, k] {
+                    for (auto& [neff, nr] : lst) load_one(core, neff, nr, k);
+                });
+                ++k;
+            }
+            for (auto& t : th) t.join();
+        } else {
+            for (size_t j = 0; j < kmax; ++j) {
+                std::vector<std::thread> th;
+                size_t k = 0;
+                for (auto& [core, lst] : per_core) {
+                    if (j < lst.size())
+                        th.emplace_back([&, core = core, neff = lst[j].first, nr = lst[j].second, k] {
+                            load_one(core, neff, nr, k);
+                        });
+                    ++k;
                 }
-            });
-            ++k;
+                for (auto& t : th) t.join();
+            }
         }
-        for (auto& t : th) t.join();
         for (auto& e : errs)
             if (!e.empty()) { std::fprintf(stderr, "FAIL ccload %s\n", e.c_str()); return 2; }
         for (auto& g : got) for (auto& [key, m] : g) loaded[key] = m;

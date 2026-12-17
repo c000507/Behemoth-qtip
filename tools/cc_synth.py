@@ -39,7 +39,7 @@ def vaddr(var_id: int, off: int = 0) -> int:
 
 
 def allreduce(src: int, dst: int, nelem: int, upd: int, wait=None, dtype=DT_F32,
-              op=OP_ADD) -> bytes:
+              op=OP_ADD, stream=0, channel=0, group=0) -> bytes:
     """PSEUDO_TRIGGER_COLLECTIVE2 + PSEUDO_EXTENSION (128 B): dst = sum over
     the replica group of src (nelem elements). Completion increments `upd`."""
     a = bytearray(64)
@@ -48,6 +48,7 @@ def allreduce(src: int, dst: int, nelem: int, upd: int, wait=None, dtype=DT_F32,
     struct.pack_into("<QIIII", a, 16, src, 1, 1, nelem, 1)
     b = bytearray(64)
     b[0] = 218
+    struct.pack_into("<HHH", b, 2, group, channel, stream)
     struct.pack_into("<QIIII", b, 8, dst, 1, 1, nelem, 1)
     return bytes(a) + bytes(b)
 
@@ -69,14 +70,17 @@ def _sp_dma(sem):
 
 
 def emit_allreduce(outdir, n=5120, reps=1, qsems=(8, 24), cc_sem=40, name="ar", direct=False,
-                   distinct_sems=False, chain_bufs=False):
+                   distinct_sems=False, chain_bufs=False, voff=0, stream=0, channel=0, dtype=DT_F32):
     """input0 [n] f32 -> output0 [n] f32 = all-reduce sum over ranks {0, 1},
     `reps` times (rep k >= 2 all-reduces the previous result again, so
     output = 2^(reps-1) * sum). direct=True points the collective at the
     input / output vars themselves instead of virtual scratch vars.
     distinct_sems: collective k signals cc_sem + k (else all signal cc_sem,
     waits count up); chain_bufs: collective k reads virtual k, writes k + 1
-    (else two virtual buffers ping-pong)."""
+    (else two virtual buffers ping-pong). voff: added to every virtual
+    var's backing offset; stream / channel: PSEUDO_EXTENSION ids; dtype:
+    the collective's element type (the graph's tensors stay f32-sized bytes;
+    DT_BF16 all-reduces 2n bf16 values)."""
     nb = 4 * n
     vin, vout = 3, 4                          # var ids: input0 = 1, output0 = 2, then the virtuals
     pool = bytearray(_blank())
@@ -85,7 +89,7 @@ def emit_allreduce(outdir, n=5120, reps=1, qsems=(8, 24), cc_sem=40, name="ar", 
         src, dst = vaddr(1), vaddr(2)
         for k in range(reps):
             s_, t_ = (src, dst) if k == 0 else (dst, dst)
-            pool += allreduce(s_, t_, n, upd=cc_sem, wait=(cc_sem, k) if k else None)
+            pool += allreduce(s_, t_, n, upd=cc_sem, wait=(cc_sem, k) if k else None, stream=stream, channel=channel)
         pool += nop((cc_sem, reps))
         vv = []
     else:
@@ -96,16 +100,17 @@ def emit_allreduce(outdir, n=5120, reps=1, qsems=(8, 24), cc_sem=40, name="ar", 
         done = (lambda k: (sem(k), 1)) if distinct_sems else (lambda k: (cc_sem, k + 1))
         for k in range(reps):
             s_, t_ = bufs[k % nbuf], bufs[(k + 1) % nbuf]
-            pool += allreduce(vaddr(s_), vaddr(t_), n, upd=sem(k), wait=(d0, 16) if k == 0 else done(k - 1))
+            pool += allreduce(vaddr(s_), vaddr(t_), n * (2 if dtype == DT_BF16 else 1), upd=sem(k),
+                              wait=(d0, 16) if k == 0 else done(k - 1), stream=stream, channel=channel, dtype=dtype)
         last = bufs[reps % nbuf]
         pool += g.dma(d1, vaddr(last), (1, 1, 1, 1), g.hbm(1), (1, 1, 1, 1), nb, wait=done(reps - 1))
         pool += nop((d1, 16))
         step = (nb + 4095) // 4096 * 4096
         vv = [(f"{name}_cc{i}", (i % 2) * step if not chain_bufs else 0, nb) for i in range(nbuf)]
         if not chain_bufs:
-            vv = [(f"{name}_cc{i}", i * step, nb) for i in range(nbuf)]
+            vv = [(f"{name}_cc{i}", voff + i * step, nb) for i in range(nbuf)]
         else:   # the compiler's layout: consecutive buffers alternate between two offsets
-            vv = [(f"{name}_cc{i}", (i % 2) * step, nb) for i in range(nbuf)]
+            vv = [(f"{name}_cc{i}", voff + (i % 2) * step, nb) for i in range(nbuf)]
     streams = {"PE0.bin": _blank(), "Activation0.bin": _blank(), "DVE0.bin": _blank(),
                "Pool0.bin": bytes(pool), "SP0.bin": _blank()}
     return qr.container(outdir, streams, _sp_dma(qsems[1]), [(n,)], (n,), name, act_set="exp",
