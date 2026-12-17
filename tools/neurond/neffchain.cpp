@@ -26,6 +26,13 @@
 //                                  copy, so reading them back costs nothing
 //   bench N                        additionally time every step alone, N
 //                                  back-to-back executes (no model switch)
+//   ccload N                       following steps' NEFFs are collective NEFFs:
+//                                  loaded with nrt_load_collectives(rank = core,
+//                                  N ranks), all ranks' loads concurrently (one
+//                                  thread per core); "ccload off" ends it. A plan
+//                                  containing ccload sets NEURON_RT_ROOT_COMM_ID
+//                                  (default 127.0.0.1:62128) and
+//                                  NEURON_RT_VISIBLE_CORES=0-(N-1) before nrt_init
 //
 // Semantics: the chain runs once (warm), outputs are read, then the chain
 // is re-run N times for timing. Steps must therefore be idempotent (no
@@ -80,6 +87,7 @@ struct Step {
     std::vector<std::pair<float, std::string>> lsrc;
     std::vector<std::string> ldst;
     int core = 0;
+    int cc_ranks = 0;
     std::string neff, src, dst;
     std::vector<std::string> ins, outs;
     nrt_model_t* model = nullptr;
@@ -104,13 +112,27 @@ int main(int argc, char** argv) {
     }
     fs::path plan(argv[1]), dir = fs::path(argv[1]).parent_path(), outdir(argv[2]);
     fs::create_directories(outdir);
+    {   // pre-scan: collectives need the env before nrt_init
+        std::ifstream pf0(plan);
+        std::string l0;
+        while (std::getline(pf0, l0)) {
+            std::stringstream ls0(l0);
+            std::string k0, a0;
+            if ((ls0 >> k0 >> a0) && k0 == "ccload" && a0 != "off") {
+                setenv("NEURON_RT_ROOT_COMM_ID", "127.0.0.1:62128", 0);
+                std::string vc = "0-" + std::to_string(std::max(1, std::stoi(a0)) - 1);
+                setenv("NEURON_RT_VISIBLE_CORES", vc.c_str(), 0);
+                break;
+            }
+        }
+    }
     CHECK(nrt_init(NRT_FRAMEWORK_TYPE_NO_FW, "", ""), "nrt_init");
 
     std::map<std::string, View> views;
     std::vector<Step> steps;
     std::vector<std::string> outs;
     long iters = 20, bench = 0;
-    int cur_core = 0, cur_group = -1, ngroups = 0;
+    int cur_core = 0, cur_group = -1, ngroups = 0, cur_cc = 0;
 
     std::ifstream pf(plan);
     std::string line;
@@ -159,6 +181,7 @@ int main(int argc, char** argv) {
             ls >> s.neff >> ins >> outs_;
             s.core = cur_core;
             s.group = cur_group;
+            s.cc_ranks = cur_cc;
             s.ins = split(ins, ',');
             s.outs = split(outs_, ',');
             steps.push_back(std::move(s));
@@ -178,6 +201,10 @@ int main(int argc, char** argv) {
             }
             s.src = s.ldst[0];
             steps.push_back(std::move(s));
+        } else if (kw == "ccload") {
+            std::string a;
+            ls >> a;
+            cur_cc = a == "off" ? 0 : std::stoi(a);
         } else if (kw == "core") {
             ls >> cur_core;
         } else if (kw == "hcopy") {
@@ -207,6 +234,43 @@ int main(int argc, char** argv) {
 
     // load + bind
     std::map<std::string, nrt_model_t*> loaded;  // one load per distinct NEFF file
+    {   // collective NEFFs: every rank's loads run concurrently (the global
+        // communicator forms only when all ranks join), in plan order per core
+        std::map<int, std::vector<std::pair<std::string, int>>> per_core;
+        std::map<std::string, bool> seen;
+        for (auto& s : steps) {
+            if (s.is_copy || s.is_lin || s.cc_ranks == 0) continue;
+            const std::string key = s.neff + "@" + std::to_string(s.core);
+            if (seen[key]) continue;
+            seen[key] = true;
+            per_core[s.core].push_back({s.neff, s.cc_ranks});
+        }
+        std::vector<std::thread> th;
+        std::vector<std::string> errs(per_core.size());
+        std::vector<std::vector<std::pair<std::string, nrt_model_t*>>> got(per_core.size());
+        size_t k = 0;
+        for (auto& [core, lst] : per_core) {
+            th.emplace_back([&, core = core, lst = lst, k] {
+                for (auto& [neff, nr] : lst) {
+                    std::string blob = slurp(dir / neff);
+                    nrt_model_t* m = nullptr;
+                    auto t0 = std::chrono::steady_clock::now();
+                    NRT_STATUS st = nrt_load_collectives(blob.data(), blob.size(), core, -1,
+                                                         uint32_t(core), uint32_t(nr), &m);
+                    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    std::fprintf(stderr, "ccload %s core %d ranks %d status %d %.1f ms\n",
+                                 neff.c_str(), core, nr, int(st), ms);
+                    if (st != NRT_SUCCESS) { errs[k] = neff + " status " + std::to_string(int(st)); return; }
+                    got[k].push_back({neff + "@" + std::to_string(core), m});
+                }
+            });
+            ++k;
+        }
+        for (auto& t : th) t.join();
+        for (auto& e : errs)
+            if (!e.empty()) { std::fprintf(stderr, "FAIL ccload %s\n", e.c_str()); return 2; }
+        for (auto& g : got) for (auto& [key, m] : g) loaded[key] = m;
+    }
     for (size_t si = 0; si < steps.size(); ++si) {
         Step& s = steps[si];
         std::string where = "step " + std::to_string(si) + " " + (s.is_copy ? "copy" : s.neff);
