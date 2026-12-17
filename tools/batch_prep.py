@@ -191,7 +191,8 @@ def dbg(plan: Path, out: Path, B: int, kv8=False, S=None, POS_=None):
         for name, nf in regs:
             st[r][name] = d[:, o_:o_ + nf].astype(np.float64)
             o_ += nf
-        ins[r] = [np.fromfile(plan / f"L0_r{r}_{i}.bin", np.float32).reshape(s_) for i, s_ in enumerate(sh)]
+        fn = lambda i: plan / (f"L0_r{r}_{i}.bin" if (plan / f"L0_r{r}_{i}.bin").exists() else f"C_r{r}_{i}.bin")
+        ins[r] = [np.fromfile(fn(i), np.float32).reshape(s_) for i, s_ in enumerate(sh)]
     f64 = np.float64
 
     def qmm(A_rows, codes):

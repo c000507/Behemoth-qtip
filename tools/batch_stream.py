@@ -45,6 +45,7 @@ import qkv_rope_synth as qr  # noqa: E402
 from block_synth import D, _align  # noqa: E402
 
 FP8 = bst.FP8
+KV8_WAIT_FIRST = True      # every chunk load of a layer waits for that layer's cache appends
 NIN = 20
 CC_OUT, CC_IN = 22, 23
 
@@ -457,10 +458,12 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             waits = []
             if s_ in k8["pv"]:
                 waits.append((n.SEM_PE, k8["pv"][s_]))
-            if i == 0:
+            if (i == 0 if KV8_WAIT_FIRST else t0 + nk_ - 1 == POS) and not k8.get("wl") == l:     # first chunk holding POS: wait for the appends
+                k8["wl"] = l
                 waits.append((SD["kv"], 16 * NW8 * (l + 1)))
-            for wt in waits[:-1]:
-                P.pool_items += n.slot(160, wait=wt)
+            for wt in waits[:-1]:     # an extra wait = a tiny dummy DMA on a semaphore nobody waits for
+                P.pool_items += n.dma(SKV[("vc", 1)], n.sbuf(L["rl"]), (PSd, 1, 1, 1), n.sbuf(L["rl"] + 4),
+                                      (PSd, 1, 1, 1), 4, wait=wt)
             wt = waits[-1] if waits else None
             it = [n.dma(sem, n.hbm(Kix, b * NKV * 128 * S + t0), (S, 128 * S, 128, NKV), n.sbuf(L[f"ks{s_}"]),
                         (PSd, CH, 128, NKV), nk_, wait=wt),
