@@ -4,7 +4,8 @@
   python3 tools/loop_tp.py build WORK [--L 40 --K 5 --B 2 --S 2048 --NB 16] [--st] [--dapp] [--head [--dbglog]] [--serve]
         -> WORK/ship/{dec,pf}/ (NEFFs + serve plans), the box modules and tools/loop_box.py
            --dapp   decd/: device KV append;   --head   dech/: + device head;   --serve   serve/: prefill + decode + head in ONE
-           plan (shared weight buffers, device cache copy; driven by tools/loop_serve.py);   --st   skip the prefill-only plan
+           plan (shared weight buffers, device cache copy; driven by tools/loop_serve.py and, as the engine's backend, by
+           tools/direct_worker.py); --logits: serve/ also gets a second head NEFF (mark h2) that writes the f32 logits (host sampling);   --st   skip the prefill-only plan
   python3 tools/loop_tp.py run WORK SCRIPT.sh [--timeout S]
         ship WORK/ship + extra files to the box, run SCRIPT.sh there (cwd = shipped dir, in the background),
         poll its log, fetch WORK/out/ (small files only: the job script decides what lands in out/)
@@ -34,10 +35,10 @@ from direct_plan import ChainPlan  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
 MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
-                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
+                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "direct_session.py", "direct_worker.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
 
 
-def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False, serve=False, NB=16):
+def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False, serve=False, NB=16, logits_head=False):
     c = bt.Cfg(B, kv8=True, CH=512, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
     c.pmask = True
     c.dapp = dapp
@@ -95,6 +96,9 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
     if head:
         head_steps(p, L, B, dbglog)
         p.lines.append("mark h1")
+        if logits_head:        # fallback for host sampling: same head + the f32 logits of every row (HDBG). `run d0 h2` / `run d1 h2`
+            head_steps(p, L, B, True, second=True)   # also run head 1 first (1.4 ms): the marks are positions in one step list
+            p.lines.append("mark h2")
     (p.root / "plan.txt").write_text("\n".join(p.lines) + "\n")
     return p
 
@@ -178,21 +182,23 @@ def head_cfg(B, dbglog=False):
     return hc
 
 
-def head_steps(p, L, B, dbglog):
+def head_steps(p, L, B, dbglog, second=False):
     """device head after the layer graphs: non-collective NEFF, one per core; input0 = the last layer's output (HX_r when
     L == 0: a head-only plan). Buffers HW (fp8 lm_head shard [H, NV]), HG / HWS / HIO / HGB / HONES (constants), HRES
     (out0 [B, 2] = max logit, 1-based shard index), HDBG (dbglog: logits [B, NV])."""
     hc = head_cfg(B, dbglog)
     neff = p.neffs._get(f"head{B}{'g' if dbglog else ''}", lambda d: bt.emit_head(d, hc, name=f"head{B}"))
     hs = bt.head_in_shapes(hc)
-    p.lines.append("ccload off")
+    if not second:          # the second head NEFF reuses the first one's buffers (weights, constants, HRES) and adds HDBG
+        p.lines.append("ccload off")
     for r in range(2):
         p.lines.append(f"core {r}")
-        if L == 0:
-            p.buf(f"HX_r{r}", 4 * B * hc.H)
-        for nm, sh in zip(("HW", "HONES", "HG", "HWS", "HIO", "HGB"), hs[1:]):
-            p.buf(f"{nm}_r{r}", 4 * int(np.prod(sh)))
-        p.buf(f"HRES_r{r}", 8 * B)
+        if not second:
+            if L == 0:
+                p.buf(f"HX_r{r}", 4 * B * hc.H)
+            for nm, sh in zip(("HW", "HONES", "HG", "HWS", "HIO", "HGB"), hs[1:]):
+                p.buf(f"{nm}_r{r}", 4 * int(np.prod(sh)))
+            p.buf(f"HRES_r{r}", 8 * B)
         if dbglog:
             p.buf(f"HDBG_r{r}", 4 * B * hc.NV)
     p.lines.append("par on")
@@ -248,7 +254,7 @@ def pf_plan(root: Path, L, K, S, NB):
     return p
 
 
-def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False, dapp=False, head=False, dbglog=False, serve=False):
+def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False, dapp=False, head=False, dbglog=False, serve=False, logits=False):
     ship = work / "ship"
     if ship.exists():
         shutil.rmtree(ship)
@@ -257,7 +263,7 @@ def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False, dapp=F
     if dapp:           # device append: one more decode plan (position-as-data DMA destinations)
         dec_plan(ship / "decd", L, K, B, S, dapp=True)
     if serve:          # ONE plan: prefill + decode + head sharing the weight buffers (no process restart between them)
-        dec_plan(ship / "serve", L, K, B, S, dapp=True, head=True, dbglog=dbglog, serve=True, NB=NB)
+        dec_plan(ship / "serve", L, K, B, S, dapp=True, head=True, dbglog=dbglog, serve=True, NB=NB, logits_head=logits)
     if head:           # device append + device head (final norm, fp8 lm_head, argmax per core shard)
         dec_plan(ship / "dech", L, K, B, S, dapp=True, head=True, dbglog=dbglog)
     if not st:
@@ -358,9 +364,10 @@ if __name__ == "__main__":
     head = "--head" in a
     serve = "--serve" in a
     dbglog = "--dbglog" in a
-    a = [x for x in a if x not in ("--st", "--pf0", "--dapp", "--head", "--dbglog", "--serve")]
+    logits = "--logits" in a
+    a = [x for x in a if x not in ("--st", "--pf0", "--dapp", "--head", "--dbglog", "--serve", "--logits")]
     if a[0] == "build":
-        ship = build(Path(a[1]), st=st, pf0=pf0, dapp=dapp, head=head, dbglog=dbglog, serve=serve, **kw)
+        ship = build(Path(a[1]), st=st, pf0=pf0, dapp=dapp, head=head, dbglog=dbglog, serve=serve, logits=logits, **kw)
         print("built", ship, sorted(p.name for p in (ship / "dec").glob("*.neff")))
     elif a[0] == "run":
         run(Path(a[1]), Path(a[2]).read_text())
