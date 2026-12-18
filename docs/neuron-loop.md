@@ -361,6 +361,8 @@ then final rms norm + bf16 lm_head in fp32 on the host (so the device HEAD is no
 Metrics (`tools/loop_eval_ana.py`): logits rel-L2 |a - b| / |b| per step, top-1 agreement, KL(b || a), perplexity of the target tokens.
 24 prompts x 64 steps = 1,536 steps per continuation (E: 1,507).
 
+Raw summaries: `docs/neuron-loop-data/soak/` (`accuracy_summary.json`, `per_depth.json`, `soak.json`, the device and engine token streams); the prompt token files and the per-step arrays stay on the box / .229.
+
 ### 14.1 Result: floor (fp8 weights) vs ours (everything else), vs the bf16 reference
 
 | continuation | pair | rel-L2 mean / p50 / p95 / max | KL mean (nats) | top-1 equal to ref16 | ppl (geo-mean of 24) |
