@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Autoregressive loop on the direct path (Devstral 24B fp8, trn1.2xlarge, TP2): plan builders and box launcher.
 
-  python3 tools/loop_tp.py build WORK [--L 40 --K 5 --B 2 --S 2048 --NB 16]
+  python3 tools/loop_tp.py build WORK [--L 40 --K 5 --B 2 --S 2048 --NB 16] [--st] [--dapp] [--head [--dbglog]] [--serve]
         -> WORK/ship/{dec,pf}/ (NEFFs + serve plans), the box modules and tools/loop_box.py
+           --dapp   decd/: device KV append;   --head   dech/: + device head;   --serve   serve/: prefill + decode + head in ONE
+           plan (shared weight buffers, device cache copy; driven by tools/loop_serve.py);   --st   skip the prefill-only plan
   python3 tools/loop_tp.py run WORK SCRIPT.sh [--timeout S]
         ship WORK/ship + extra files to the box, run SCRIPT.sh there (cwd = shipped dir, in the background),
         poll its log, fetch WORK/out/ (small files only: the job script decides what lands in out/)
