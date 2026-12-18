@@ -22,7 +22,7 @@ def texts(d):
 def make_prompt(corpus, i, n_tokens, cpt=4.2):
     t = corpus[i % len(corpus)]
     chars = int(n_tokens * cpt) - 60              # cpt chars per token (calibrate with usage.prompt_tokens); the chat template adds ~20 tokens
-    start = (i // len(corpus)) * 997 % max(1, len(t) - chars) if len(t) > chars else 0
+    start = ((i // len(corpus)) + 5 * rd) * 997 % max(1, len(t) - chars) if len(t) > chars else 0   # another slice per round: no prefix-cache hits
     return f"Continue and summarise the following text.\n\n{t[start:start + chars]}"
 
 
@@ -107,7 +107,7 @@ def main():
         for i in range(a.conc):
             body = {"model": a.model, "stream": True, "temperature": 0, "max_tokens": a.max_tokens,
                     "stream_options": {"include_usage": True},
-                    "messages": [{"role": "user", "content": make_prompt(corpus, i, lens[i % len(lens)], a.cpt)}]}
+                    "messages": [{"role": "user", "content": make_prompt(corpus, i, lens[i % len(lens)], a.cpt, rd)}]}
             th.append(threading.Thread(target=one, args=(a.url, body, i, res, cancels.get(i))))
         t0 = time.time()
         for t in th:
