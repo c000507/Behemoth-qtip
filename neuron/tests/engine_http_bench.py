@@ -93,8 +93,8 @@ def main():
     ap.add_argument("--rounds", type=int, default=1, help="repeat the whole set this many times in sequence (steady state)")
     ap.add_argument("--cancel", default="", help="i:n,... cancel request i after n content chunks")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--model", default="devstral")
-    ap.add_argument("--cpt", type=float, default=4.2, help="characters per token of the corpus")
+    ap.add_argument("--model", default="model")
+    ap.add_argument("--cpt", type=float, default=3.3, help="characters per token of the corpus")
     a = ap.parse_args()
     corpus = texts(a.text_dir)
     lens = [int(x) for x in a.lens.split(",")]
