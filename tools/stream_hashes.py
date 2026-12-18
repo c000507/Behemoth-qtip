@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Golden hashes of the engine instruction streams the hand-written builders emit (off-device regression guard).
+
+Every serving builder is deterministic python: for a fixed config the five engine streams (PE / ACT / DVE / Pool / SP)
+are fixed bytes. A change to any of them can alter device numerics or timing without any off-device signal (there is no
+emulator), so the streams of ~15 representative configs are hashed (sha256) and committed in tools/stream_hashes.json.
+
+  python3 tools/stream_hashes.py            compare against the committed file (exit 1 on any difference)
+  python3 tools/stream_hashes.py --update   rewrite the file (do this in the same commit as an intended change,
+                                            and re-validate on the device)
+
+A matching hash proves "byte-identical streams" (what the docs call "bit-identical after refactor"); it does not prove
+the streams are correct. Build env: the PF_* switches default as in the serving path (PF_DQ=1).
+"""
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+for k in [k for k in os.environ if k.startswith("PF_") or k in ("PREFILL_RING",)]:
+    del os.environ[k]
+import batch_stream as bt  # noqa: E402
+import block_stream as bst  # noqa: E402
+import block_synth as bs  # noqa: E402
+import prefill_stream as ps  # noqa: E402
+
+GOLDEN = HERE / "stream_hashes.json"
+
+
+def dec(M, S, K, kv8=True, pmask=False, **kw):
+    def f():
+        c = bt.Cfg(M, kv8=kv8, CH=512, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1 if kv8 else min(S - 1, 127), eps=1e-5,
+                   theta=1e9)
+        c.pmask = pmask
+        for k, v in kw.items():
+            setattr(c, k, v)
+        return bt.build(c, layers=K)[0]
+    return f
+
+
+def pf(T0, K, S, mlp=True):
+    def f():
+        return ps.build_layers(ps.Cfg(T0=T0, kv8=True, S=S), K, mlp=mlp)[0]
+    return f
+
+
+def blk(fp8):
+    def f():
+        return bst.build(bst.Cfg(**bs.LARGE), fp8=fp8)[0]
+    return f
+
+
+CONFIGS = {
+    "batch kv8 B2 S2048 K5": dec(2, 2048, 5),
+    "batch kv8 B2 S2048 K1": dec(2, 2048, 1),
+    "batch kv8 B2 S2048 K5 pmask": dec(2, 2048, 5, pmask=True),
+    "batch kv8 B2 S512 K2 pmask": dec(2, 512, 2, pmask=True),
+    "batch kv8 B4 S512 K2": dec(4, 512, 2),
+    "batch kv8 B16 S2048 K1 alias b16": dec(16, 2048, 1, alias=True, b16={"gu", "rms", "o"}),
+    "batch f32 B2 S128 K2": dec(2, 128, 2, kv8=False),
+    "batch f32 B16 S128 K1": dec(16, 128, 1, kv8=False),
+    "prefill kv8 T0=0 K5 S2048": pf(0, 5, 2048),
+    "prefill kv8 T0=1920 K5 S2048": pf(1920, 5, 2048),
+    "prefill kv8 T0=2048 K4 S2560": pf(2048, 4, 2560),
+    "block_stream large f32": blk(False),
+    "block_stream large fp8": blk(True),
+}
+
+
+def compute():
+    out = {}
+    for name, f in CONFIGS.items():
+        st = f()
+        out[name] = {k: hashlib.sha256(v).hexdigest()[:20] for k, v in sorted(st.items())}
+    return out
+
+
+if __name__ == "__main__":
+    cur = compute()
+    if "--update" in sys.argv:
+        GOLDEN.write_text(json.dumps(cur, indent=1, sort_keys=True) + "\n")
+        print(f"wrote {GOLDEN} ({len(cur)} configs)")
+        sys.exit(0)
+    gold = json.loads(GOLDEN.read_text())
+    bad = []
+    for name in sorted(set(gold) | set(cur)):
+        if gold.get(name) != cur.get(name):
+            diff = [k for k in set(gold.get(name, {})) | set(cur.get(name, {})) if gold.get(name, {}).get(k) != cur.get(name, {}).get(k)]
+            bad.append(f"{name}: streams differ: {sorted(diff)}")
+    for b in bad:
+        print("DIFF", b)
+    print("STREAM HASHES FAIL" if bad else f"STREAM HASHES OK ({len(cur)} configs)")
+    sys.exit(1 if bad else 0)

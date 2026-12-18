@@ -451,7 +451,7 @@ def run_prefill(job):
         t0 = time.time()
         ylast = d.rmany([(f"YG{L // job['K'] - 1}_r0", 0, 4 * 128 * rp.H)])[0].view(np.float32).reshape(128, rp.H)
         y = ylast[(n - 1) % 128].copy()
-        od = OUT / "pf" / pr
+        od = Path(job.get("pfdir", OUT / "pf")) / pr
         od.mkdir(parents=True, exist_ok=True)
         y.tofile(od / "y_last")
         ylast.tofile(od / "y_block")
