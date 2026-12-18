@@ -329,3 +329,35 @@ Open:
 5. Accuracy: the device head's single flip (gap 0.013 in 260 decisions) is inside the noise measured in section 3; a bf16 HF reference, hundreds of prompts, and a soak run (10^5 steps) are still missing.
    The DMA has no bound check: a wrong `n_past` writes outside the row.
 6. Not integrated with the engine scheduler (a `Backend` behind `neuron_engine.cpp`).
+
+## 15. Soak (branch neff-soak) - MEASURED, one session 2026-12-18, B = 8, S = 2048
+
+Driver `tools/loop_soak.py` on the combined plan (section 11): continuous batching in ONE process / one weight copy. A stream of random
+requests (prompt = slice of the real-text token files of section 14, 1..1588 tokens, 46 of 222 with a block-boundary length 1 / 2 /
+127 / 128 / 129 / 255-257 / 511-513 / 1023-1025 / 1535-1537; generation 8..2034 tokens, 41 requests ending exactly on the last fed
+position S - 1 = 2047, 114 requests crossing a 512-key chunk boundary during decode). Whenever a row finishes, the next request is
+prefilled (chained 128-row blocks), its cache copied into that row, its first token taken from the device head, while the other 7 rows
+keep their state (idle rows are fed token 1 at position 0). Every 25th request is a fixed canary (the same 200-token prompt, 100 tokens);
+the last-layer hidden state of its row is hashed at every step. Greedy, device head, device append, no host work except the embedding
+gather and the two input writes (section 10). EOS is ignored.
+
+| soak | |
+|---|---|
+| requests / generated tokens / decode steps | 222 / 104,034 / 13,938 (rows busy 7.45 of 8 on average), 1,009 s wall, 103 tokens/s overall including 222 prefills |
+| failures: hangs, DMA aborts (1203 / 1004), daemon errors, NaN-driven garbage | **none** (job rc 0; the daemon log has only the 2 `Failed to find model` lines of the shutdown after `q`) |
+| step time, 12,853 steps without a prefill or hidden-state read in the iteration | p50 65.58 ms, p90 65.82, p99 66.82, p99.9 67.90, **max 70.89**, min 65.21 (device part p50 62.62, max 68.04) |
+| drift (p50 per window of 1,000 steps, 7 windows) | 65.59 / 65.52 / 65.64 / 65.64 / 65.58 / 65.55 / 65.54 ms: **none** (p99 per window 66.1-67.4) |
+| prefill inside the soak (222) | device 65-890 ms (p50 265, mean 322), host-seen 98-1,122 ms (p50 349) |
+| canary (9 instances, rows 0 1 2 4 7, different neighbours and times) | tokens equal 9 / 9, per-step hidden-state hashes equal 9 / 9: **bitwise** |
+| replay: 6 soak requests (2 reaching position 2047: 1,803 and 1,849 tokens; 2 of 765 / 869; 2 short) run again ALONE in another row | 6 / 6 token streams bitwise equal |
+| replay: the same 6 together in shuffled rows | 6 / 6 equal |
+| long single stream (200-token prompt, 1,849 tokens, last fed position 2047) | completes; step p50 65.50 ms, max 68.29; first 200 steps p50 65.72, last 200 steps p50 65.42 (no growth with context: all 2048 slots are attended every step); 108 distinct tokens in the last 200 (no collapse into one repeated token) |
+| memory | device memory (neuron sysfs `device_mem/total`, both cores): 12,584,525,824 B at step 250, 12,585,508,864 B (+0.94 MiB, one step) from step ~750 to the end: flat. /dev/shm 0 MB throughout |
+| host memory | daemon RSS 1,394 -> 1,464 MB over 13,750 steps (**+5.3 MB per 1,000 steps**, not root-caused: no growth source found in `neffchain.cpp` by inspection; at this rate 10^6 steps would add ~0.5 GB); the python driver fluctuates 187-486 MB (+18 MB / 1,000 steps in a linear fit, but it also stores per-step records and 222 token lists, and drops at times) |
+
+Reading: the loop is stable at the scale tried (14k steps, 104k tokens, 222 request lifecycles, position 0 to 2047 in every row, every
+row used 21-31 times). The step time is a flat 65.6 ms at B = 8 (section 10 measured 65.7 in a 64-step run). Rows are independent AND the result of a
+request does not depend on which row it occupies, on its neighbours or on when it ran: the bitwise equality holds for hidden states
+(canary, 9 x 100 steps x 5120 floats hashed), and for token streams up to 1,849 tokens. What the soak does NOT show: 10^5 steps
+(this is 1.4 x 10^4), host memory flatness (the +5 KB / step daemon growth is small but unexplained), EOS / stop handling, sampling,
+concurrent use with the other agent's process on the same cores (the lock serialises runs).

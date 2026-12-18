@@ -9,6 +9,11 @@ per layer, two independent activation streams):
   fp8  : the weights re-quantised exactly like the engine's prepared shards (verified on the box against
          /home/ubuntu/work/b18/prepared layer 0: per output channel scale = bf16(max|w| / 224), codes = E4M3FN(bf16(w / scale)),
          99.98 % of the codes equal, the rest ties), dequantised back to fp32.
+  fp8+aq, fp8+aq+kv, fp8+aq+kv+pb : emulation of the direct path's by-design approximations on top of the fp8 weights, switched
+         on cumulatively: aq = per-token fp8 quantisation of the GEMM inputs (xn, hn full row; attention output and the MLP
+         product per TP rank half; scale max|a| / 232, E4M3FN round-nearest-even), kv = K / V quantised per (token, kv head)
+         with scale max|x| / 224 and q rounded to bf16, pb = attention probabilities rounded to bf16 before PV (unnormalised
+         exp, normalised afterwards in f32). If the device error equals the full emulation, it is all by design.
   => (bf16 vs fp8) = the weight-quantisation floor; (fp8 vs device) = what our kernels add on top (fp8 activations, fp8 KV, ...).
 
 usage: loop_ref16.py MODELDIR JOB.json OUTDIR [--L 40] [--threads 32] [--variants bf16,fp8]
@@ -74,6 +79,25 @@ def rot(x, cs):                                      # x [T, heads, D] (HF rotat
     return x * c[:, None, :] + torch.cat([-x2, x1], -1) * s[:, None, :]
 
 
+def bf(t):
+    return t.to(torch.bfloat16).to(torch.float32)
+
+
+def aqf(x, cols=None, div=232.0):
+    """per-row fp8 quantise + dequantise; cols = number of columns per TP rank slice (scale per slice)."""
+    sh = x.shape
+    if cols:
+        x = x.reshape(sh[0], -1, cols)
+    s = torch.clamp(x.abs().amax(-1, keepdim=True) / div, min=2.0 ** -126)
+    q = bf(x / s).to(torch.float8_e4m3fn).to(torch.float32) * s
+    return q.reshape(sh)
+
+
+def kvq(x):                                         # x [T, heads, D]: scale per (token, head)
+    s = torch.clamp(x.abs().amax(-1, keepdim=True) / 224.0, min=2.0 ** -126)
+    return (x / s).to(torch.float8_e4m3fn).to(torch.float32) * s
+
+
 def quant8(w):                                      # w [out, in] fp32 -> fp8-quantised, dequantised fp32
     bf = lambda t: t.to(torch.bfloat16).to(torch.float32)
     s = bf(w.abs().amax(1) / 224.0)
@@ -81,36 +105,60 @@ def quant8(w):                                      # w [out, in] fp32 -> fp8-qu
     return q * s[:, None]
 
 
-def attend(q, k, v, qpos0):
+def attend(q, k, v, qpos0, pb=False):
     """q [Tq, NQ, D], k / v [Tk, NKV, D] (keys at positions 0..Tk-1), queries at qpos0..; causal; fp32."""
     Tq, Tk = q.shape[0], k.shape[0]
     kk = k.repeat_interleave(G, 1).permute(1, 0, 2)
     vv = v.repeat_interleave(G, 1).permute(1, 0, 2)
     m = torch.arange(Tk)[None, :] <= (qpos0 + torch.arange(Tq))[:, None]
-    o = F.scaled_dot_product_attention(q.permute(1, 0, 2), kk, vv, attn_mask=m)
-    return o.permute(1, 0, 2).reshape(Tq, NQ * D)
+    if not pb:
+        o = F.scaled_dot_product_attention(q.permute(1, 0, 2), kk, vv, attn_mask=m)
+        return o.permute(1, 0, 2).reshape(Tq, NQ * D)
+    qq = q.permute(1, 0, 2)
+    out = torch.empty(NQ, Tq, D)
+    for h0 in range(0, NQ, 8):                       # chunks of heads (memory)
+        sc = (qq[h0:h0 + 8] @ kk[h0:h0 + 8].transpose(1, 2)) * (D ** -0.5)
+        sc = sc.masked_fill(~m[None], float("-inf"))
+        e = torch.exp(sc - sc.amax(-1, keepdim=True))
+        l = e.sum(-1, keepdim=True)
+        out[h0:h0 + 8] = (bf(e) @ vv[h0:h0 + 8]) / l
+    return out.permute(1, 0, 2).reshape(Tq, NQ * D)
 
 
-def layer(W, Hp, Hcs):
+def layer(W, Hp, Hcs, fl=()):
+    aq, kv, pb = "aq" in fl, "kv" in fl, "pb" in fl
+
     def qkv(x, pos):
         xn = rms(x, W["g1"])
+        if aq:
+            xn = aqf(xn)
         cs = rope_tab(pos)
-        return (rot((xn @ W["q"].T).view(-1, NQ, D), cs), rot((xn @ W["k"].T).view(-1, NKV, D), cs),
-                (xn @ W["v"].T).view(-1, NKV, D))
+        q, k, v = (rot((xn @ W["q"].T).view(-1, NQ, D), cs), rot((xn @ W["k"].T).view(-1, NKV, D), cs),
+                   (xn @ W["v"].T).view(-1, NKV, D))
+        if kv:
+            q, k, v = bf(q), kvq(k), kvq(v)
+        return q, k, v
 
     def fin(x, a):
+        if aq:
+            a = aqf(a, NQ * D // 2)
         h1 = x + a @ W["o"].T
         hn = rms(h1, W["g2"])
-        return h1 + (F.silu(hn @ W["g"].T) * (hn @ W["u"].T)) @ W["d"].T
+        if aq:
+            hn = aqf(hn)
+        th = F.silu(hn @ W["g"].T) * (hn @ W["u"].T)
+        if aq:
+            th = aqf(th, th.shape[1] // 2)
+        return h1 + th @ W["d"].T
 
     n = Hp.shape[0]
     q, k, v = qkv(Hp, torch.arange(n))
-    outp = fin(Hp, attend(q, k, v, 0))
+    outp = fin(Hp, attend(q, k, v, 0, pb))
     outc = []
     for Hc in Hcs:
         m = Hc.shape[0]
         qc, kc, vc = qkv(Hc, n + torch.arange(m))
-        outc.append(fin(Hc, attend(qc, torch.cat([k, kc]), torch.cat([v, vc]), n)))
+        outc.append(fin(Hc, attend(qc, torch.cat([k, kc]), torch.cat([v, vc]), n, pb)))
     return outp, outc
 
 
@@ -150,13 +198,13 @@ def main():
                                                 ("d", "mlp.down_proj.weight"))}
         g1, g2 = ck.get(P + "input_layernorm.weight"), ck.get(P + "post_attention_layernorm.weight")
         for v in variants:
-            W = {k: (quant8(t) if v == "fp8" else t) for k, t in raw.items()}
+            W = {k: (quant8(t) if v.startswith("fp8") else t) for k, t in raw.items()}
             W["g1"], W["g2"] = g1, g2
             with torch.no_grad():
                 for nm in job["prompts"]:
                     Hp, hc = st[(v, nm)]
                     labs = list(hc)
-                    op, oc = layer(W, Hp, [hc[lb] for lb in labs])
+                    op, oc = layer(W, Hp, [hc[lb] for lb in labs], v.split("+")[1:])
                     st[(v, nm)] = (op, dict(zip(labs, oc)))
             del W
         del raw

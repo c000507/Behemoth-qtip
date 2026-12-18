@@ -41,8 +41,10 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
     c = bt.Cfg(B, kv8=True, CH=512, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
     c.pmask = True
     c.dapp = dapp
+    import os
+    c.b16 = set(x for x in os.environ.get("LOOP_B16", "").split(",") if x)       # bf16 transients (bisect knob), default none
     p = ChainPlan(root)
-    key = f"{name}{'d' if dapp else ''}{B}k{K}s{S}"
+    key = f"{name}{'d' if dapp else ''}{B}k{K}s{S}{'b' + ''.join(sorted(c.b16)) if c.b16 else ''}"
     neff = p.neffs._get(key, lambda d: bt.emit(d, c, name=key, layers=K))
     sh = bt.in_shapes(c)
     SHR = (2, 21, 22) if dapp else (2, 21)

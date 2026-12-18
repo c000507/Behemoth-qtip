@@ -40,16 +40,19 @@ def main(ana):
         Y = torch.from_numpy(np.load(dv["y"]))
         lab = dv["label"]
         for b, nm in enumerate(dv["rows"]):
+            nv = int(dv["valid"][b]) if dv.get("valid") else 64          # steps with a real target (an engine stream may end early on EOS)
             tok = torch.as_tensor(dv["tokens"][b][:64])
             hid = {"ref16": torch.from_numpy(np.load(ref / "bf16" / f"{nm}__{lab}.npy")),
                    "ref8": torch.from_numpy(np.load(ref / "fp8" / f"{nm}__{lab}.npy")),
                    "dev": rms(Y[b], normf)}
+            hid = {k: h[:nv] for k, h in hid.items()}
+            tok = tok[:nv]
             lg = {k: h @ head.T for k, h in hid.items()}
             lp = {k: lsm(v) for k, v in lg.items()}
             r = {}
             for k in lg:
-                r[f"ppl_{k}"] = float(torch.exp(-lp[k][torch.arange(64), tok].mean()))
-                r[f"nll_{k}_steps"] = [float(x) for x in -lp[k][torch.arange(64), tok]]
+                r[f"ppl_{k}"] = float(torch.exp(-lp[k][torch.arange(nv), tok].mean()))
+                r[f"nll_{k}_steps"] = [float(x) for x in -lp[k][torch.arange(nv), tok]]
             for tag, a, bq in (("floor", "ref8", "ref16"), ("total", "dev", "ref16"), ("ours", "dev", "ref8")):
                 rel = ((lg[a] - lg[bq]).norm(dim=1) / lg[bq].norm(dim=1))
                 kl = (lp[bq].exp() * (lp[bq] - lp[a])).sum(1)
@@ -64,13 +67,14 @@ def main(ana):
             for k in lg:
                 am = lg[k].argmax(1)
                 mism = (am != tok).nonzero()
-                r[f"prefix_{k}"] = int(mism[0]) if len(mism) else 64
+                r[f"prefix_{k}"] = int(mism[0]) if len(mism) else nv
             # gap of ref16 at the steps where dev and ref16 disagree on top-1
             g16 = lg["ref16"].topk(2, dim=1).values
             r["ref16_gap"] = [float(x) for x in (g16[:, 0] - g16[:, 1])]
-            res[f"{nm}__{lab}"] = r
-            pool.setdefault(lab, []).append(r)
-            print(nm, lab, "ppl ref16 %.3f ref8 %.3f dev %.3f | rel floor %.3f total %.3f ours %.3f | top1 floor %.3f total %.3f" % (
+            tg = dv.get("tag", "dev")
+            res[f"{tg}:{nm}__{lab}"] = r
+            pool.setdefault(f"{tg}:{lab}", []).append(r)
+            print(dv.get("tag", "dev"), nm, lab, "ppl ref16 %.3f ref8 %.3f dev %.3f | rel floor %.3f total %.3f ours %.3f | top1 floor %.3f total %.3f" % (
                 r["ppl_ref16"], r["ppl_ref8"], r["ppl_dev"], np.mean(r["floor_rel"]), np.mean(r["total_rel"]), np.mean(r["ours_rel"]),
                 np.mean(r["floor_top1"]), np.mean(r["total_top1"])), flush=True)
     summ = {}
