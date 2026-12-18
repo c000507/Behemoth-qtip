@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import real_prep as rp  # noqa: E402
 
 POS = rp.POS
-POS_H = 2047          # handoff: the decode token's position (prefill covers 0..2046, S = 2048)
+POS_H = int(__import__("os").environ.get("PF_POSH", 2047))          # handoff: the decode token's position (prefill covers 0..2046, S = 2048)
 
 
 def tokens(p):

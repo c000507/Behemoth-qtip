@@ -19,7 +19,8 @@ import prefill_stream as ps  # noqa: E402
 import real_layer as rl  # noqa: E402
 from direct_plan import ChainPlan  # noqa: E402
 
-CACHE = "/home/ubuntu/work/prefref"
+CACHE = os.environ.get("PF_CACHE", "/home/ubuntu/work/prefref")
+ENVX = f"export PF_SEED={os.environ.get('PF_SEED', 4000)}\n"      # box-side prompt seed (prefill_prep.tokens)
 PY = "/opt/aws_neuronx_venv_jax_0_9/bin/python"
 MODS = rl.MODULES + ("batch_stream.py", "prefill_stream.py", "prefill_prep.py", "prefill_kv8.py")
 
@@ -143,8 +144,8 @@ def chain(work, L, NB, K, save=""):
             for nm, key in zip(cache_names(l, r), ("kc8", "vc8", "sk8", "sv8")):
                 p.view(nm, f"A{l}_r{r}_{ia[key]}", 0, 4 * int(np.prod(shA[ia[key]])))
                 p.out(nm)
-    (p.root / "pre.sh").write_text(f"set -e\n{PY} prefill_prep.py ref {CACHE} {L}\n{PY} prefill_prep.py prepchain8 . {CACHE} {L} {NB} {S}\n")
-    (p.root / "post.sh").write_text(f"{PY} prefill_prep.py postchain8 . \"$1\" {CACHE} {L} {NB} {S} {save}\nrm -f ./*.bin\n")
+    (p.root / "pre.sh").write_text(f"{ENVX}set -e\n{PY} prefill_prep.py ref {CACHE} {L}\n{PY} prefill_prep.py prepchain8 . {CACHE} {L} {NB} {S}\n")
+    (p.root / "post.sh").write_text(f"{ENVX}{PY} prefill_prep.py postchain8 . \"$1\" {CACHE} {L} {NB} {S} {save}\nrm -f ./*.bin\n")
     p.write(iters=3, bench=0)
     out = work / "out"
     so = neffchain_run.run(p.root, out, timeout=900, pre_timeout=5400)

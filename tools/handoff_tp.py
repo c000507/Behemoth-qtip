@@ -6,6 +6,7 @@ same prompt), S = 2048, POS = 2047. Checked against the f64 forward of the 2176-
 usage: python3 tools/handoff_tp.py WORKDIR [L=40] [K=5]
 """
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -18,13 +19,14 @@ import neffchain_run  # noqa: E402
 import real_layer as rl  # noqa: E402
 from direct_plan import ChainPlan  # noqa: E402
 
-HAND = "/home/ubuntu/work/handoff8"
-PREF = "/home/ubuntu/work/prefref"
+HAND = os.environ.get("PF_HAND", "/home/ubuntu/work/handoff8")
+PREF = os.environ.get("PF_CACHE", "/home/ubuntu/work/prefref")
+ENVX = f"export PF_SEED={os.environ.get('PF_SEED', 4000)} PF_POSH={int(os.environ.get('PF_S', 2048)) - 1}\n"
 BREF = "/home/ubuntu/work/batchref"
 PY = "/opt/aws_neuronx_venv_jax_0_9/bin/python"
 
 
-def main(work: Path, L=40, K=5, B=2, S=2048):
+def main(work: Path, L=40, K=5, B=2, S=int(os.environ.get('PF_S', 2048))):
     c = bt.Cfg(B, kv8=True, CH=512, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
     p = ChainPlan(work / "plan")
     for m in rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_prep.py"):
@@ -61,9 +63,9 @@ def main(work: Path, L=40, K=5, B=2, S=2048):
         p.lines.append(f"core {r}")
         p.view(f"Y{r}", f"Y{L - 1}_{r}", 0, RB)
         p.out(f"Y{r}")
-    (p.root / "pre.sh").write_text(f"set -e\n{PY} batch_prep.py ref {BREF} 1 {L}\n"
+    (p.root / "pre.sh").write_text(f"{ENVX}set -e\n{PY} batch_prep.py ref {BREF} 1 {L}\n"
                                    f"{PY} batch_prep.py prep . {BREF} {B} {L} 1 1 {S} 512 {HAND}\n")
-    (p.root / "post.sh").write_text(f"{PY} batch_prep.py posthand \"$1\" {B} {L} {HAND} {PREF}\nrm -f ./*.bin\n")
+    (p.root / "post.sh").write_text(f"{ENVX}{PY} batch_prep.py posthand \"$1\" {B} {L} {HAND} {PREF}\nrm -f ./*.bin\n")
     p.write(iters=10, bench=0)
     out = work / "out"
     so = neffchain_run.run(p.root, out, timeout=600, pre_timeout=5400)

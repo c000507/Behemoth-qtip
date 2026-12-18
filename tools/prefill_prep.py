@@ -8,6 +8,7 @@
                               (KV cache of [0, T0) from the f64 reference)
   post PLAN OUT CACHE L T0    block rows / last-row logits vs f64; new K/V vs f64
 """
+import os
 import sys
 from pathlib import Path
 
@@ -23,7 +24,7 @@ BLOCKS = (0, 2048)
 
 
 def tokens():
-    return np.random.default_rng(4000).integers(1000, 131072, T)
+    return np.random.default_rng(int(os.environ.get("PF_SEED", 4000))).integers(1000, 131072, T)
 
 
 def ref(cache: Path, L: int):
