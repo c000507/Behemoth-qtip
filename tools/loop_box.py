@@ -127,15 +127,16 @@ class Daemon:
 class Head:
     """embedding lookup, final rms norm, lm_head, argmax on the host (bf16 weights from the engine's safetensors)."""
 
-    def __init__(self):
+    def __init__(self, lm=True):
         t0 = time.time()
         self.emb = rp.safetensor("model.embed_tokens.weight")
         self.normf = rp.bf16_rows(rp.safetensor("model.norm.weight"))
         head = rp.safetensor("lm_head.weight")
         self.V = head.shape[0]
-        self.head = np.empty(head.shape, np.float32)
-        for i in range(0, head.shape[0], 8192):
-            self.head[i:i + 8192] = rp.bf16_rows(head[i:i + 8192])
+        if lm:
+            self.head = np.empty(head.shape, np.float32)
+            for i in range(0, head.shape[0], 8192):
+                self.head[i:i + 8192] = rp.bf16_rows(head[i:i + 8192])
         log(f"head loaded {time.time() - t0:.1f} s")
 
     def embed(self, toks):
@@ -226,11 +227,10 @@ class Rows:
             d.wmany(items)
         return time.time() - t0
 
-    def step(self, toks):
-        """feed toks (one per row) at positions npast; returns (Y [B,H] f32, device us, timing dict)."""
+    def write_inputs(self, toks):
+        """embedding rows + rope tables + key mask (+ append offsets) of the next step (host -> both cores)."""
         import qkv_rope_synth as qr
         d, c, B, S, L = self.d, self.c, self.B, self.S, self.L
-        tm = {}
         t0 = time.time()
         x = self.head.embed(toks)
         cs = qr.pack_tables(list(self.npast), c.theta, B, c.RT).astype(np.float32)
@@ -247,7 +247,13 @@ class Rows:
             if c.dapp:
                 items += [(f"C_r{r}_22", append_offsets(self.npast, B, S), 0)]
         d.wmany(items)
-        tm["in"] = time.time() - t0
+        return time.time() - t0
+
+    def step(self, toks):
+        """feed toks (one per row) at positions npast; returns (Y [B,H] f32, device us, timing dict)."""
+        d, c, B, S, L = self.d, self.c, self.B, self.S, self.L
+        tm = {}
+        tm["in"] = self.write_inputs(toks)
         tm["dev"] = d.run("d0", "d1") / 1e6
         t0 = time.time()
         Y = d.rmany([(f"Y{L - 1}_0", 0, 4 * B * rp.H)])[0].view(np.float32).reshape(B, rp.H).copy()
@@ -323,6 +329,44 @@ class Rows:
         return {"append_read": t_read, "append": time.time() - t0}
 
 
+def generate_dev(rows: Rows, hd, ngen, y0, force=None, verify=None):
+    """No host head: layers + head graph per step (`run d0 h1`), the host only embeds the returned token ids.
+    y0 [B, H]: last-prompt-token hidden states (first token through the device head too). verify: the host f32
+    Head -> per step the host argmax / top-2 gap of the same hidden state (read back, not on the timed path).
+    Returns tokens [B][ngen], per-step timing dicts, flip records."""
+    d, B, L = rows.d, rows.B, rows.L
+    for r in range(TPn):
+        d.w(f"Y{L - 1}_r{r}", np.asarray(y0, np.float32))
+    d.run("d1", "h1")
+    tok, _ = hd.read_tokens()
+    toks = [[] for _ in range(B)]
+    steps, flips = [], []
+    if verify is not None:
+        ref = verify.logits(y0)
+        flips.append([(int(np.argmax(ref[b])), int(tok[b]), float(np.sort(ref[b])[-1] - np.sort(ref[b])[-2])) for b in range(B)])
+    for j in range(ngen):
+        for b in range(B):
+            toks[b].append(int(tok[b]))
+        if j == ngen - 1:
+            break
+        feed = [force[b][j] for b in range(B)] if force else [int(t) for t in tok]
+        t_all = time.time()
+        tm = {"in": rows.write_inputs(feed)}
+        tm["dev"] = d.run("d0", "h1") / 1e6
+        t0 = time.time()
+        tok, _ = hd.read_tokens()
+        tm["rd"] = time.time() - t0
+        tm["step"] = time.time() - t_all
+        for b in range(B):
+            rows.npast[b] += 1
+        if verify is not None:
+            Y = d.rmany([(f"Y{L - 1}_r0", 0, 4 * B * rp.H)])[0].view(np.float32).reshape(B, rp.H).copy()
+            ref = verify.logits(Y)
+            flips.append([(int(np.argmax(ref[b])), int(tok[b]), float(np.sort(ref[b])[-1] - np.sort(ref[b])[-2])) for b in range(B)])
+        steps.append(tm)
+    return toks, steps, flips
+
+
 def read_slots(rows: Rows, layers, pos):
     """cache entries of slot pos[b] of every row (K column, V row, SK, SV) at the given layers, both ranks ->
     {(l, r): [K [B,128,NKV], V [B,NKV*128], SK [B,NKV], SV [B,NKV]]} (uint8 / f32 arrays)."""
@@ -385,8 +429,9 @@ def generate(rows: Rows, first_logits, ngen, force=None, probe=None):
 
 def run_decode(job):
     S, L, B = job["S"], job["L"], job["B"]
-    c = dec_cfg(B, S, job.get("dapp", False))
-    head = Head()
+    dhead = job.get("dhead", False)
+    c = dec_cfg(B, S, job.get("dapp", False) or dhead)
+    head = Head(lm=(not dhead) or job.get("verify", False))
     d = Daemon(Path(job["plan"]), OUT / "daemon_dec.log")
     log("daemon ready (NEFFs loaded)")
     t0 = time.time()
@@ -394,6 +439,31 @@ def run_decode(job):
     log(f"weights streamed {time.time() - t0:.1f} s")
     rows = Rows(d, c, L, B, S, head)
     pf = Path(job["pfdir"])
+    if dhead:
+        import loop_head as lh
+        hd = lh.HeadDev(d, B)
+        log("head weights to device %.1f s" % hd.load())
+        for jb in job["jobs"]:
+            names = jb["rows"]
+            meta = [json.loads((pf / nm / "meta.json").read_text()) for nm in names]
+            tcache = rows.load_caches([pf / nm for nm in names], [m["n"] for m in meta])
+            y0 = np.stack([np.fromfile(pf / nm / "y_last", np.float32) for nm in names])
+            force = [json.loads((Path(job["tokdir"]) / f"{jb['force'][b]}.json").read_text())[:job["ngen"]] for b in range(B)] \
+                if jb.get("force") else None
+            t0 = time.time()
+            toks, steps, flips = generate_dev(rows, hd, job["ngen"], y0, force, verify=head if job.get("verify") else None)
+            wall = time.time() - t0
+            od = OUT / jb["name"]
+            od.mkdir(parents=True, exist_ok=True)
+            keys = ("in", "dev", "rd", "step")
+            agg = {k: float(np.mean([s_[k] for s_ in steps[1:]])) for k in keys}        # drop the first step (warm-up)
+            (od / "result.json").write_text(json.dumps({"rows": names, "tokens": toks, "force": jb.get("force"), "steps": steps,
+                                                        "mean": agg, "wall": wall, "cache_load_s": tcache, "flips": flips}))
+            nfl = sum(1 for st in flips for (a, b_, g) in st if a != b_)
+            log(f"job {jb['name']}: {wall:.1f} s wall, mean step " + " ".join(f"{k} {v * 1e3:.2f} ms" for k, v in agg.items())
+                + (f"; device vs host f32 head argmax: {nfl} flips of {sum(len(st) for st in flips)}" if flips else ""))
+        d.close()
+        return
     for jb in job["jobs"]:
         names = jb["rows"]
         meta = [json.loads((pf / nm / "meta.json").read_text()) for nm in names]
