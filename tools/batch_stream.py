@@ -104,6 +104,13 @@ class Cfg(bs.Cfg):
         # the scaled scores of every chunk. With POS = S - 1 the new token is always appended at the last slot (always
         # valid); keys [n_past, S - 2] are masked, so a row's real length is data, not part of the NEFF.
         self.pmask = False
+        # dapp (kv8 + pmask): the new token's k / v / scales are written at the row's REAL slot n_past on device
+        # (DMA destination = table + a Pool register loaded from one more shared input, `aoff` [1, 4 * M] u32 byte
+        # offsets K | V | SK | SV per row); the mask is then valid for keys 0..n_past (no slot S - 1 special case).
+        self.dapp = False
+        # head (separate graph, M rows): final rms norm (gain in input 3) + fp8 lm_head shard [H, NV] weights-moving
+        # + per-column scale + on-device argmax of the shard (value, 1-based index) per row; dbglog: also the logits
+        self.head, self.NV, self.dbglog = False, 65536, False
         self.NSLOT = KV8_SLOTS
         self.alias = False        # all-reduce results in place (arA = Po, arB = dn), h1 / y in the residual tile xT
         self.b16 = set()          # bf16 transients: 'gu' (MLP g/u/th tiles), 'rms' (xn/hn), 'o' (attention output tiles)
@@ -112,10 +119,32 @@ class Cfg(bs.Cfg):
 
 
 PMASK_BIG = 1.0e9
+DYN_REG0 = 60                # Pool registers 60..63 carry the K / V / SK / SV append offsets (loaded per DMA)
+
+
+def reg_load(reg, sb_addr, wait=None):
+    """Pool op206: Pool register <- the u32 at SB address sb_addr (partition 0). Copied from the neuronx-cc
+    dynamic_update_slice oracle, device-verified by tools/dynappend_probe.py."""
+    b = bytearray(64)
+    gs._head(b, 206, wait)
+    b[12], b[13], b[14], b[15] = 8, 0, 1, 1
+    struct.pack_into("<I", b, 20, sb_addr)
+    struct.pack_into("<II", b, 24, 1, 1)
+    struct.pack_into("<I", b, 32, reg)
+    return bytes(b)
+
+
+def dyn_dma(sem, src, src_dims, tbl, reg, dst_dims, elem, wait=None):
+    """PSEUDO_DMA_DIRECT2D whose DESTINATION is table `tbl` + the byte offset in Pool register `reg` (marker 0x28,
+    no bound check): the append position is data."""
+    b = bytearray(gs.dma(sem, src, src_dims, gs.hbm(0), dst_dims, elem, wait=wait))
+    struct.pack_into("<Q", b, 40, (0x28 << 56) | (tbl << 32) | reg)
+    b[62], b[63] = 3, 3
+    return bytes(b)
 
 
 def nin(c):
-    return NIN + (1 if c.kv8 else 0) + (1 if c.kv8 and c.pmask else 0)
+    return NIN + (1 if c.kv8 else 0) + (1 if c.kv8 and c.pmask else 0) + (1 if c.kv8 and c.dapp else 0)
 
 
 def layout(c: Cfg, slot_bytes, nslots):
@@ -134,6 +163,8 @@ def layout(c: Cfg, slot_bytes, nslots):
     else:
         ops = [("x", 4 * c.H), ("ring", slot_bytes * nslots), ("kc0", KVB * 512), ("kc1", KVB * 512),
                ("vc0", KVB * 512), ("vc1", KVB * 512), ("ones", 512), ("sel", 512), ("rot", 512), ("mask", 4 * ST)]
+    if c.head:
+        ops = [o for o in ops if o[0] in ("x", "ring", "ones")]
     for name, per_part in ops:
         top -= _align(per_part)
         lay[name] = top
@@ -148,18 +179,27 @@ def layout(c: Cfg, slot_bytes, nslots):
               ("v8r", 32)]
         if c.pmask:
             ex += [(f"mk{s_}", c.CH) for s_ in range(c.NSLOT)]
-    for name, size in (("sc", 1), ("xT", KT * M), ("sq", 0 if c.alias else KT * M), ("xs", M), ("ms", M), ("r1", M),
+    HEAD_KEEP = {"sc", "xT", "sq", "ms", "r1", "xn", "cm", "cmT", "gmax", "qi", "dq", "bcs", "qs0", "qs1", "qs2", "qs3",
+                 "xq8", "gw1", "rowbuf", "absn"}
+    HG_ = 512 * 6
+    NG_ = -(-c.NV // HG_)
+    HEAD_X = [("hws0", HG_), ("hws1", HG_), ("hio", HG_), ("hy", HG_), ("hd", HG_), ("hm", NG_), ("hi", NG_), ("hb", NG_),
+              ("hc", NG_), ("hr", 4), ("hz", 1)] if c.head else []
+    slist = (("sc", 1), ("xT", KT * M), ("sq", 0 if c.alias else KT * M), ("xs", M), ("ms", M), ("r1", M),
                        ("xn", KT * M // (2 if "rms" in c.b16 else 1)), ("hn", KT * M // (2 if "rms" in c.b16 else 1)), ("cs", 2 * c.TP), ("PT", NTq * M), ("PTr", 0 if c.alias else RT * M), ("t1", 0 if c.alias else RT * M),
                        ("t2", 0 if c.alias else RT * M), ("rq", RT * M), ("KT", 1 if c.kv8 else NKV * c.S), ("qb", NQ),
                        ("e", 1 if c.kv8 else NQ * ST), ("rs", NQ), ("p", 1 if c.kv8 else NQ * ST), ("oc", NQ), ("tmp", NQ), ("ob", NQ), ("o", NQ * M // (2 if "o" in c.b16 else 1)), ("Po", KT * M),
                        ("arA", 0 if c.alias else KT * M), ("h1", 0 if c.alias else KT * M), ("g", FT * M // (2 if "gu" in c.b16 else 1)), ("u", FT * M // (2 if "gu" in c.b16 else 1)), ("th", FT * M // (2 if "gu" in c.b16 else 1)),
                        ("dn", KT * M), ("arB", 0 if c.alias else KT * M), ("y", 0 if c.alias else KT * M), ("yo", c.H), ("kvo", 1 if c.kv8 else 2 * NKV * 128),
-                       ("absn", NTX * M), ("cm", M), ("cmT", 128), ("gmax", 1), ("qi", 1),
+                       ("absn", NTX * M), ("cm", M), ("cmT", 128), ("gmax", 1), ("qi", 1), ("aoff", 4 * M if c.dapp else 0),
                        ("dq", M), ("bcs", M), ("qs0", 1), ("qs1", 1), ("qs2", 1), ("qs3", 1),
                        ("xq8", KT * M // 4 + 1), ("o8", NQ * M // 4 + 1), ("hn8", KT * M // 4 + 1),
                        ("a8", FT * M // 4 + 1), ("wsq", NTq), ("wso", KT), ("wsg", FT), ("wsu", FT), ("wsd", KT),
                        ("gw1", KT), ("gw2", KT), ("rowbuf", max(512 * 6, sum(_align(4 * z) for _, z in ex) // 4)), ("ib", 8 if c.kv8 else 0),
-                       ("arS", KT * M // 2 if c.ar16 else 0)):
+                       ("arS", KT * M // 2 if c.ar16 else 0))
+    if c.head:
+        slist = [(nm_, (KT * M if nm_ == "absn" else z_) if nm_ in HEAD_KEEP else 0) for nm_, z_ in slist] + HEAD_X
+    for name, size in slist:
         lay[name] = s
         s += _align(4 * size)
     if c.alias:
@@ -223,9 +263,11 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
     B = L["banks"]
     SD = {nm: n.SEM_DMA0 + i for i, nm in enumerate(("x", "kc", "const", "vc", "y", "kv"))}
     consts = ["ones", "cs", "rot"] + ([] if c.kv8 else ["mask"]) + ["sel", "wsq", "wso", "wsg", "wsu", "wsd", "gw1",
-                                                                     "gw2"]
+                                                                     "gw2"] + (["aoff"] if c.dapp else [])
     for nm in consts:
         SD[nm] = SD["const"]
+    if c.head:
+        consts = ["ones", "gw1", "hio", "hb"]
     CW = 16 * len(consts)
     ring_sems = [n.SEM_DMA0 + 6 + i for i in range(nslots)]
     # one semaphore per KV slot: a DMA's completion arrives as 16 separate +1s,
@@ -242,10 +284,12 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
     wn = lambda w_, l_: f"{w_}#{l_}"
     GCOLS = 512 * 6
     ring = bst.Ring(L["ring"], slot_bytes, nslots, ring_sems, 32, es=1)
-    for l in range(layers):
+    for l in range(0 if c.head else layers):
         for w, idx, K_, N_ in (("wcat", 1, H, NC), ("wo", 5, NQ * D, H), ("wg", 6, H, I), ("wu", 7, H, I),
                                ("wd", 8, I, H)):
             ring.plan_rows(wn(w, l), hx(l, idx), K_, N_, GCOLS)
+    if c.head:
+        ring.plan_rows("lm", 1, H, c.NV, GCOLS)
     P = bst.Prog(L["sc"], ring)
     ve = P.ve
     bk = Banks(P)
@@ -289,11 +333,12 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             bk.read(bank, n.SEM_ACT, a)
         return a
 
-    def proj(w, KTp, N, stat, banks6, dst, stage, first_wait, qs, odt=gs.FP32):
+    def proj(w, KTp, N, stat, banks6, dst, stage, first_wait, qs, odt=gs.FP32, row_cb=None):
         """weights-moving fp8 projection: dst [128, (N/128)*M] tiles = (A W) with
         the per-row act scale applied (ws column scales applied by the caller)."""
         R = ring
         a = None
+        rb_prev = [None]
         for g0 in range(0, N, GCOLS):
             ncols = min(GCOLS, N - g0)
             runs = [(c0, min(512, ncols - c0)) for c0 in range(0, ncols, 512)]
@@ -323,10 +368,15 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                     if jn < len(R.chunks):
                         P.pool_items += R.dma(R.chunks[jn], wait=(n.SEM_PE, P.c["pe"]))
             # row layout -> SB with the per-row dequant scale (partition = row)
+            if row_cb is not None and rb_prev[0] is not None:     # the previous group's consumers have read rowbuf
+                P.act_op(L["hz"], L["hz"], 1, n.F_COPY, nch=1, wait=(n.SEM_DVE, rb_prev[0]))
             ar = P.act_op(B[banks6[0]], L["rowbuf"], ncols, n.F_COPY, nch=M, wait=(n.SEM_PE, P.c["pe"]),
                           scale_ptr=qs)
             for j in range(len(runs)):
                 bk.read(banks6[j], n.SEM_ACT, ar)
+            if row_cb is not None:
+                rb_prev[0] = row_cb(g0, ncols, ar)
+                continue
             a = to_tiles(L["rowbuf"], ncols // 128, dst + (2 if odt == BF else 4) * M * (g0 // 128), stage,
                          first_wait=(n.SEM_ACT, ar), odt=odt)
         return a
@@ -423,7 +473,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
 
     # ================= fp8 KV attention (c.kv8) =================
     BF16 = 6
-    NW8 = NKV + 3                         # cache-write DMAs per layer (K x NKV, V, SK, SV), all on SD["kv"]
+    NW8 = 4 * M if c.dapp else NKV + 3    # cache-write DMAs per layer (K x NKV, V, SK, SV; dapp: 4 per row), all on SD["kv"]
     CH, NTC = c.CH, c.CH // 128
     NG = NKV * NQ
     CHL = min(CH, S)                      # HBM cache block (keys): K^T [M][S/CHL][128 d][NKV][CHL],
@@ -509,16 +559,32 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         PSd = n.PART_STRIDE
         tt = POS % CHL
         pp, kt_ = tt % 128, tt // 128
-        for j in range(NKV):          # K^T column POS: 1-byte elements
-            P.pool_items += n.dma(SD["kv"], n.sbuf(j * M * PSd + L["k8r"]), (1, PSd, 128, M),
-                                  n.hbm(Kix, BLK(0, POS) * 128 * NKV * CHL + j * CHL + tt), (NKV * CHL, S * 128 * NKV, 128, M),
-                                  1, wait=w if j == 0 else None)
-        P.pool_items += n.dma(SD["kv"], n.sbuf(L["v8r"]), (PSd, M * PSd, M, NKV),
-                              n.hbm(Vix, (BLK(0, POS) * 128 * NTL + pp * NTL + kt_) * 512), (S * 512, 128, M, NKV), 128)
-        P.pool_items += n.dma(SD["kv"], n.sbuf(L["nsk"]), (PSd, M * PSd, M, NKV), n.hbm(SKix, POS * 4),
-                              (NKV * S * 4, S * 4, M, NKV), 4)
-        P.pool_items += n.dma(SD["kv"], n.sbuf(L["ksc"] + 4), (PSd, M * PSd, M, NKV),
-                              n.hbm(SVix, (BLK(0, POS) * 128 * NTL + pp * NTL + kt_) * NKV * 4), (S * NKV * 4, 4, M, NKV), 4)
+        if c.dapp:
+            # per row b: 4 DMAs (K^T column, V row, SK, SV) whose destination offset is a Pool register loaded from
+            # the `aoff` input (host: byte offsets of the row's slot n_past); one DMA per array covers all NKV heads
+            for b in range(M):
+                for kind, (tbl, srcb, sdims, ddims, elem) in enumerate((
+                        (Kix, L["k8r"], (1, M * PSd, 128, NKV), (NKV * CHL, CHL, 128, NKV), 1),
+                        (Vix, L["v8r"], (PSd, M * PSd, 1, NKV), (S * 512, 128, 1, NKV), 128),
+                        (SKix, L["nsk"], (PSd, M * PSd, 1, NKV), (NKV * S * 4, S * 4, 1, NKV), 4),
+                        (SVix, L["ksc"] + 4, (PSd, M * PSd, 1, NKV), (S * NKV * 4, 4, 1, NKV), 4))):
+                    first = b == 0 and kind == 0
+                    P.pool_items += reg_load(DYN_REG0 + kind, L["aoff"] + 4 * (kind * M + b),
+                                             (SD["const"], CW * (l + 1)) if first else None)
+                    P.pool_items += dyn_dma(SD["kv"], n.sbuf(srcb + b * PSd), sdims, tbl, DYN_REG0 + kind, ddims, elem,
+                                            wait=w if first else None)
+        else:
+            for j in range(NKV):          # K^T column POS: 1-byte elements
+                P.pool_items += n.dma(SD["kv"], n.sbuf(j * M * PSd + L["k8r"]), (1, PSd, 128, M),
+                                      n.hbm(Kix, BLK(0, POS) * 128 * NKV * CHL + j * CHL + tt),
+                                      (NKV * CHL, S * 128 * NKV, 128, M), 1, wait=w if j == 0 else None)
+            P.pool_items += n.dma(SD["kv"], n.sbuf(L["v8r"]), (PSd, M * PSd, M, NKV),
+                                  n.hbm(Vix, (BLK(0, POS) * 128 * NTL + pp * NTL + kt_) * 512), (S * 512, 128, M, NKV), 128)
+            P.pool_items += n.dma(SD["kv"], n.sbuf(L["nsk"]), (PSd, M * PSd, M, NKV), n.hbm(SKix, POS * 4),
+                                  (NKV * S * 4, S * 4, M, NKV), 4)
+            P.pool_items += n.dma(SD["kv"], n.sbuf(L["ksc"] + 4), (PSd, M * PSd, M, NKV),
+                                  n.hbm(SVix, (BLK(0, POS) * 128 * NTL + pp * NTL + kt_) * NKV * 4),
+                                  (S * NKV * 4, 4, M, NKV), 4)
         # ---- chunks of keys 0..POS per row, flat over rows
         T_ = POS + 1
         ch = []
@@ -694,6 +760,10 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         # the o tiles are written by ACT: make the DVE (o quantisation) wait for the last scatter
         ve.op(n.ts, L["amax"], L["amax"], 1, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, ext=(n.SEM_ACT, k8["o_act"]))
 
+
+
+    if c.head:
+        return _head_streams(c, L, P, ve, bk, B, SD, CW, ring, ring_sems, quantize, rms, to_tiles, proj, tile, M, H, KT)
 
     segs, dys, aends = [0], [], []
     a_end = None
@@ -891,6 +961,8 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         if not c.kv8:
             pool += dl("mask", 12, 128, 4 * ST, L["mask"])
         pool += dl("sel", 10, 128, 512, L["sel"])
+        if c.dapp:
+            pool += dl("aoff", 22, 1, 16 * M, L["aoff"])
         for i, (nm, nt) in enumerate((("wsq", NTq), ("wso", KT), ("wsg", FT), ("wsu", FT), ("wsd", KT),
                                       ("gw1", KT), ("gw2", KT))):
             pool += dl(nm, 13 + i, 128, 4 * nt, L[nm])
@@ -921,6 +993,112 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
     return streams, sp_dma, dict(L=L, ring=(slot_bytes, nslots))
 
 
+HEAD_K = float(2 ** 30)       # indicator slope: max(1 + HEAD_K * (y - max), 0) is 1 at the maximum, 0 one f32 ulp below
+
+
+def _head_streams(c, L, P, ve, bk, B, SD, CW, ring, ring_sems, quantize, rms, to_tiles, proj, tile, M, H, KT):
+    """Engine streams of the HEAD graph: x [M, H] (last layer output) -> rms (gain gw1) -> fp8 quantise -> lm_head
+    shard (weights-moving, ring) -> logits y = acc * act_scale * ws[col] per 3072-column group (rows on partitions,
+    DVE) -> per group max and first-of-ties index via an exact indicator (all REAL ALU ops), combined at the end.
+    Inputs: 0 x, 1 wlm [H, NV] fp8, 2 ones, 3 gw [128, KT], 4 ws [1, NV], 5 iota [1, HG] (1..HG), 6 gbase [1, NG].
+    Outputs: 0 res [M, 2] = (max logit of the shard, 1-based shard index of it); 1 (dbglog) logits [M, NV]."""
+    NV, HG = c.NV, 512 * 6
+    NG = -(-NV // HG)
+    PSd = n.PART_STRIDE
+    wsem = (SD["kc"], SD["vc"])
+    NINH = 7
+    bc1 = lambda k_: ((0, 1, 1), (k_, 1, 1))
+
+    def ttx(src0, p0, src1, p1, dst, pd, alu, nch=128):
+        def f(wait=None, upd=None):
+            b_ = bytearray(tt3(src0, p0, src1, p1, dst, pd, alu, wait, upd))
+            b_[15] = nch
+            return bytes(b_)
+        return f
+
+    pool = bytearray(n.PROLOGUE)
+    bro = lambda sem, idx, off, dst, nbytes: n.dma(sem, n.hbm(idx, off), (0, 1, M, 1), n.sbuf(dst), (PSd, 1, M, 1), nbytes)
+
+    def ws_dma(g, wait=None):
+        nc_ = min(HG, NV - g * HG)
+        return n.dma(wsem[g % 2], n.hbm(4, g * HG * 4), (0, 1, M, 1), n.sbuf(L[f"hws{g % 2}"]), (PSd, 1, M, 1),
+                     4 * nc_, wait=wait)
+    pool += n.dma(SD["x"], n.hbm(0), (4 * H, 1, M, 1), n.sbuf(L["x"]), (PSd, 1, M, 1), 4 * H)
+    pool += n.dma(SD["const"], n.hbm(2), (512, 1, 128, 1), n.sbuf(L["ones"]), (PSd, 1, 128, 1), 512)
+    pool += n.dma(SD["const"], n.hbm(3), (4 * KT, 1, 128, 1), n.sbuf(L["gw1"]), (PSd, 1, 128, 1), 4 * KT)
+    pool += bro(SD["const"], 5, 0, L["hio"], 4 * HG)
+    pool += bro(SD["const"], 6, 0, L["hb"], 4 * NG)
+    pool += ws_dma(0)
+    if NG > 1:
+        pool += ws_dma(1)
+    for ch in ring.chunks[:ring.R]:
+        pool += ring.dma(ch)
+    # ---------------- program
+    P.pe_wait(n.SEM_IDENT, 16)
+    a_xT = to_tiles(L["x"], KT, L["xT"], 0, first_wait=(SD["x"], 16))
+    P.pe_wait(SD["ones"], CW)
+    ve.op(n.ts, L["hz"], L["hz"], 1, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, ext=(SD["const"], CW))   # gw1 / iota / gbase landed
+    d_xn = rms(L["xT"], L["xn"], L["gw1"], KT, 1, (n.SEM_ACT, a_xT), gs.FP32)
+    a_q, s_q = quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, gs.FP32)
+    dbg_cnt = [0]
+
+    def cb(g0, ncols, ar):
+        g = g0 // HG
+        ws = L[f"hws{g % 2}"]
+        ve.op(n.ts, L["hz"], L["hz"], 1, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, ext=(wsem[g % 2], 16 * (g // 2 + 1)))
+        if c.dbglog and dbg_cnt[0]:
+            ve.op(n.ts, L["hz"], L["hz"], 1, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, ext=(SD["kv"], 16 * dbg_cnt[0]))
+        ve.op(ttx(L["rowbuf"], flat(ncols), ws, flat(ncols), L["hy"], flat(ncols), n.ALU_MUL, nch=M), ext=(n.SEM_ACT, ar))
+        d_y = ve.n
+        if c.dbglog:
+            P.pool_items += n.dma(SD["kv"], n.sbuf(L["hy"]), (PSd, 1, M, 1), n.hbm(NINH + 1, 4 * g0), (4 * NV, 1, M, 1),
+                                  4 * ncols, wait=(n.SEM_DVE, d_y))
+            dbg_cnt[0] += 1
+        ve.op(n.reduce, L["hy"], L["hm"] + 4 * g, ncols, n.ALU_MAX, nch=M)
+        ve.op(ttx(L["hy"], flat(ncols), L["hm"] + 4 * g, bc1(ncols), L["hd"], flat(ncols), n.ALU_SUB, nch=M))
+        ve.op(n.ts, L["hd"], L["hd"], ncols, n.ALU_MUL, HEAD_K, n.ALU_ADD, 1.0, nch=M)
+        ve.op(n.ts, L["hd"], L["hd"], ncols, n.ALU_MAX, 0.0, n.ALU_BYPASS, 0.0, nch=M)
+        ve.op(ttx(L["hd"], flat(ncols), L["hio"], flat(ncols), L["hd"], flat(ncols), n.ALU_MUL, nch=M))
+        ve.op(n.reduce, L["hd"], L["hi"] + 4 * g, ncols, n.ALU_MAX, nch=M)
+        if g + 2 < NG:
+            P.pool_items += ws_dma(g + 2, wait=(n.SEM_DVE, d_y))
+        return ve.n
+    proj("lm", KT, NV, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7], None, 1, (n.SEM_ACT, a_q), s_q, row_cb=cb)
+    # ---------------- combine the groups
+    ve.op(n.reduce, L["hm"], L["hr"], NG, n.ALU_MAX, nch=M)
+    ve.op(ttx(L["hm"], flat(NG), L["hr"], bc1(NG), L["hc"], flat(NG), n.ALU_SUB, nch=M))
+    ve.op(n.ts, L["hc"], L["hc"], NG, n.ALU_MUL, HEAD_K, n.ALU_ADD, 1.0, nch=M)
+    ve.op(n.ts, L["hc"], L["hc"], NG, n.ALU_MAX, 0.0, n.ALU_BYPASS, 0.0, nch=M)
+    ve.op(ttx(L["hi"], flat(NG), L["hb"], flat(NG), L["hi"], flat(NG), n.ALU_ADD, nch=M))
+    ve.op(ttx(L["hc"], flat(NG), L["hi"], flat(NG), L["hc"], flat(NG), n.ALU_MUL, nch=M))
+    ve.op(n.reduce, L["hc"], L["hr"] + 4, NG, n.ALU_MAX, nch=M)
+    # the fixed order [max, idx] sits in hr[0:2] on partitions 0..M-1: a reduce writes one word per partition
+    pool += P.pool_items
+    pool += n.dma(SD["y"], n.sbuf(L["hr"]), (PSd, 1, M, 1), n.hbm(NINH), (8, 1, M, 1), 8, wait=(n.SEM_DVE, ve.n))
+    pool += n.slot(164, wait=(SD["y"], 16))[:32] + bytes(32)
+    if c.dbglog:
+        pool += n.slot(164, wait=(SD["kv"], 16 * dbg_cnt[0]))[:32] + bytes(32)
+    sp_dma = {"#comment": "identity", "desc": [{
+        "from": "identity_0_sg0000", "from_dtype": "float32", "from_off": 0, "from_sizes": [512, 128],
+        "from_steps": [1, 512], "num_tiling_dimensions": 1, "op": "copy", "to": "SB", "to_dtype": "float32",
+        "to_off": n.IDENT, "to_sizes": [512, 128], "to_steps": [1, 262144]}],
+        "id": 0, "queue": "qSPSpillReload0", "semaphore": n.SEM_IDENT}
+    streams = {"PE0.bin": bytes(P.pe), "Activation0.bin": bytes(P.act), "DVE0.bin": bytes(ve.buf),
+               "Pool0.bin": bytes(pool), "SP0.bin": bytes(P.sp)}
+    return streams, sp_dma, dict(L=L, ring=(ring.slot_bytes, ring.R))
+
+
+def head_in_shapes(c: Cfg):
+    NG = -(-c.NV // (512 * 6))
+    return [(c.M, c.H), (c.H, c.NV // 4), (128, 128), (128, c.KT), (1, c.NV), (1, 512 * 6), (1, NG)]
+
+
+def emit_head(outdir, c: Cfg, name="head"):
+    streams, sp_dma, info = build(c, layers=1)
+    outs = [(c.M, 2)] + ([(c.M, c.NV)] if c.dbglog else [])
+    return qr.container(outdir, streams, sp_dma, head_in_shapes(c), outs, name, act_set="exp")
+
+
 def in_shapes(c: Cfg, layers=1):
     M, KT, FT, NTq, NKV, S = c.M, c.KT, c.FT, c.RT + c.VT, c.NKV, c.S
     sh = [(M, c.H), (c.H, c.NC // 4), (128, 2 * c.TP), (M * NKV * S, D), (M * NKV * S, D),
@@ -932,6 +1110,8 @@ def in_shapes(c: Cfg, layers=1):
         sh.append((M * S, NKV))
         if c.pmask:
             sh.append((M, S))
+        if c.dapp:
+            sh.append((1, 4 * M))
     assert len(sh) == nin(c)
     return sh[:1] + sh[1:] * layers
 

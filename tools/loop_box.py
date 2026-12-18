@@ -147,11 +147,28 @@ class Head:
 
 
 # ------------------------------------------------------------------------------------------------ decode side
-def dec_cfg(B, S):
+def dec_cfg(B, S, dapp=False):
     import batch_stream as bt
     c = bt.Cfg(B, kv8=True, CH=512, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
     c.pmask = True
+    c.dapp = dapp
     return c
+
+
+def append_offsets(npast, B, S):
+    """byte offsets of the new token's slot per row for the device append: [K | V | SK | SV] x B (u32)."""
+    nb, ntl = S // CHL, CHL // 128
+    KB = 128 * NKV * CHL
+    off = np.zeros((4, B), np.uint32)
+    for b in range(B):
+        n_ = npast[b]
+        blk, tt = n_ // CHL, n_ % CHL
+        pp, kt = tt % 128, tt // 128
+        off[0, b] = (b * nb + blk) * KB + tt
+        off[1, b] = ((b * nb + blk) * 128 * ntl + pp * ntl + kt) * 512
+        off[2, b] = (b * NKV * S + n_) * 4
+        off[3, b] = ((b * nb + blk) * 128 * ntl + pp * ntl + kt) * NKV * 4
+    return off.reshape(1, 4 * B)
 
 
 def stream_dec_weights(d, c, L, B, cache_of=None):
@@ -219,11 +236,16 @@ class Rows:
         cs = qr.pack_tables(list(self.npast), c.theta, B, c.RT).astype(np.float32)
         mk = np.full((B, S), BIG, np.float32)
         for b in range(B):
-            mk[b, :self.npast[b]] = 0.0
-            mk[b, S - 1] = 0.0
+            if c.dapp:
+                mk[b, :self.npast[b] + 1] = 0.0          # the new token is written at slot n_past on device
+            else:
+                mk[b, :self.npast[b]] = 0.0
+                mk[b, S - 1] = 0.0
         items = []
         for r in range(TPn):
             items += [(f"L0_r{r}_0", x, 0), (f"C_r{r}_2", cs, 0), (f"C_r{r}_21", mk, 0)]
+            if c.dapp:
+                items += [(f"C_r{r}_22", append_offsets(self.npast, B, S), 0)]
         d.wmany(items)
         tm["in"] = time.time() - t0
         tm["dev"] = d.run("d0", "d1") / 1e6
@@ -235,6 +257,10 @@ class Rows:
     def append(self):
         """move the token just computed (graph wrote it at slot S-1) to slot npast of each row; npast += 1."""
         d, B, S, L = self.d, self.B, self.S, self.L
+        if self.c.dapp:
+            for b in range(B):
+                self.npast[b] += 1
+            return {"append_read": 0.0, "append": 0.0}
         t0 = time.time()
         nb = S // CHL
         sb = nb - 1
@@ -297,7 +323,38 @@ class Rows:
         return {"append_read": t_read, "append": time.time() - t0}
 
 
-def generate(rows: Rows, first_logits, ngen, force=None):
+def read_slots(rows: Rows, layers, pos):
+    """cache entries of slot pos[b] of every row (K column, V row, SK, SV) at the given layers, both ranks ->
+    {(l, r): [K [B,128,NKV], V [B,NKV*128], SK [B,NKV], SV [B,NKV]]} (uint8 / f32 arrays)."""
+    d, B, S = rows.d, rows.B, rows.S
+    nb, ntl = S // CHL, CHL // 128
+    KB = 128 * NKV * CHL
+    out = {}
+    for l in layers:
+        for r in range(TPn):
+            reads = []
+            for b in range(B):
+                n_ = pos[b]
+                blk, tt = n_ // CHL, n_ % CHL
+                pp, kt = tt % 128, tt // 128
+                reads.append((f"L{l}_r{r}_3", (b * nb + blk) * KB, KB))
+                reads.append((f"L{l}_r{r}_4", ((b * nb + blk) * 128 + pp) * ntl * 512 + kt * 512, 512))
+                reads.append((f"L{l}_r{r}_20", (((b * nb + blk) * 128 + pp) * ntl + kt) * 16, 16))
+            reads.append((f"L{l}_r{r}_12", 0, B * NKV * S * 4))
+            got = d.rmany(reads)
+            sk = got[-1].view(np.float32).reshape(B, NKV, S)
+            K, V, SKs, SVs = [], [], [], []
+            for b in range(B):
+                tt = pos[b] % CHL
+                K.append(got[3 * b].reshape(128, NKV, CHL)[:, :, tt].copy())
+                V.append(got[3 * b + 1].copy())
+                SVs.append(got[3 * b + 2].view(np.float32).copy())
+                SKs.append(sk[b, :, pos[b]].copy())
+            out[(l, r)] = [np.stack(K), np.stack(V), np.stack(SKs), np.stack(SVs)]
+    return out
+
+
+def generate(rows: Rows, first_logits, ngen, force=None, probe=None):
     """rows.npast set, caches loaded. first_logits [B, V] predict token 0. force: per row token list (teacher forcing).
     Returns tokens [B][ngen], logits [B, ngen, V] (logits[:, j] predicts token j), timings per step."""
     head, B = rows.head, rows.B
@@ -313,18 +370,22 @@ def generate(rows: Rows, first_logits, ngen, force=None):
             toks[b].append(nxt[b])
         if j == ngen - 1:
             break
+        pos0 = list(rows.npast)
         Y, tm = rows.step(feed)
         t0 = time.time()
         logits[:, j + 1] = head.logits(Y)
         tm["head"] = time.time() - t0
         tm.update(rows.append())
         steps.append(tm)
+        if probe is not None and j == 0:
+            sl = read_slots(rows, [0, 1, 20, 39], pos0)
+            np.savez(probe, **{f"l{l}_r{r}_{i}": a for (l, r), arrs in sl.items() for i, a in enumerate(arrs)})
     return toks, logits, steps
 
 
 def run_decode(job):
     S, L, B = job["S"], job["L"], job["B"]
-    c = dec_cfg(B, S)
+    c = dec_cfg(B, S, job.get("dapp", False))
     head = Head()
     d = Daemon(Path(job["plan"]), OUT / "daemon_dec.log")
     log("daemon ready (NEFFs loaded)")
@@ -342,7 +403,8 @@ def run_decode(job):
         force = [json.loads((Path(job["tokdir"]) / f"{jb['force'][b]}.json").read_text())[:job["ngen"]] for b in range(B)] \
             if jb.get("force") else None
         t0 = time.time()
-        toks, logits, steps = generate(rows, first, job["ngen"], force)
+        toks, logits, steps = generate(rows, first, job["ngen"], force,
+                                       probe=str(OUT / f"slot_{jb['name']}.npz") if job.get("probe") else None)
         wall = time.time() - t0
         od = OUT / jb["name"]
         od.mkdir(parents=True, exist_ok=True)

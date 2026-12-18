@@ -32,17 +32,18 @@ from direct_plan import ChainPlan  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
 MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
-                                      "prefill_kv8.py", "loop_box.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
+                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
 
 
-def dec_plan(root: Path, L, K, B, S, name="ld"):
+def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False):
     c = bt.Cfg(B, kv8=True, CH=512, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
     c.pmask = True
+    c.dapp = dapp
     p = ChainPlan(root)
-    key = f"{name}{B}k{K}s{S}"
+    key = f"{name}{'d' if dapp else ''}{B}k{K}s{S}"
     neff = p.neffs._get(key, lambda d: bt.emit(d, c, name=key, layers=K))
     sh = bt.in_shapes(c)
-    SHR = (2, 21)
+    SHR = (2, 21, 22) if dapp else (2, 21)
     RB = 4 * B * c.H
     p.lines += ["serve", "ccload 2"]
     for r in range(2):
@@ -68,8 +69,44 @@ def dec_plan(root: Path, L, K, B, S, name="ld"):
         p.lines.append("par off")
         l0 += kg
     p.lines.append("mark d1")
+    if head:
+        head_steps(p, L, B, dbglog)
+        p.lines.append("mark h1")
     (p.root / "plan.txt").write_text("\n".join(p.lines) + "\n")
     return p
+
+
+def head_cfg(B, dbglog=False):
+    hc = bt.Cfg(B, H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
+    hc.head, hc.dbglog = True, dbglog
+    return hc
+
+
+def head_steps(p, L, B, dbglog):
+    """device head after the layer graphs: non-collective NEFF, one per core; input0 = the last layer's output (HX_r when
+    L == 0: a head-only plan). Buffers HW (fp8 lm_head shard [H, NV]), HG / HWS / HIO / HGB / HONES (constants), HRES
+    (out0 [B, 2] = max logit, 1-based shard index), HDBG (dbglog: logits [B, NV])."""
+    hc = head_cfg(B, dbglog)
+    neff = p.neffs._get(f"head{B}{'g' if dbglog else ''}", lambda d: bt.emit_head(d, hc, name=f"head{B}"))
+    hs = bt.head_in_shapes(hc)
+    p.lines.append("ccload off")
+    for r in range(2):
+        p.lines.append(f"core {r}")
+        if L == 0:
+            p.buf(f"HX_r{r}", 4 * B * hc.H)
+        for nm, sh in zip(("HW", "HONES", "HG", "HWS", "HIO", "HGB"), hs[1:]):
+            p.buf(f"{nm}_r{r}", 4 * int(np.prod(sh)))
+        p.buf(f"HRES_r{r}", 8 * B)
+        if dbglog:
+            p.buf(f"HDBG_r{r}", 4 * B * hc.NV)
+    p.lines.append("par on")
+    for r in range(2):
+        p.lines.append(f"core {r}")
+        x = f"HX_r{r}" if L == 0 else f"Y{L - 1}_{r}"
+        ins = [x] + [f"{nm}_r{r}" for nm in ("HW", "HONES", "HG", "HWS", "HIO", "HGB")]
+        p.step(neff, [f"input{i}={v}" for i, v in enumerate(ins)],
+               [f"output0=HRES_r{r}"] + ([f"output1=HDBG_r{r}"] if dbglog else []))
+    p.lines.append("par off")
 
 
 def pf_plan(root: Path, L, K, S, NB):
@@ -115,12 +152,16 @@ def pf_plan(root: Path, L, K, S, NB):
     return p
 
 
-def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False):
+def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False, dapp=False, head=False, dbglog=False):
     ship = work / "ship"
     if ship.exists():
         shutil.rmtree(ship)
     ship.mkdir(parents=True)
     dec_plan(ship / "dec", L, K, B, S)
+    if dapp:           # device append: one more decode plan (position-as-data DMA destinations)
+        dec_plan(ship / "decd", L, K, B, S, dapp=True)
+    if head:           # device append + device head (final norm, fp8 lm_head, argmax per core shard)
+        dec_plan(ship / "dech", L, K, B, S, dapp=True, head=True, dbglog=dbglog)
     if not st:
         pf_plan(ship / "pf", L, K, S, NB)
         if pf0:         # PF_DQ=0: plain kv8 attention in the prefill (the bisect of the handoff prompt-D error)
@@ -215,9 +256,12 @@ if __name__ == "__main__":
             del a[i:i + 2]
     st = "--st" in a
     pf0 = "--pf0" in a
-    a = [x for x in a if x not in ("--st", "--pf0")]
+    dapp = "--dapp" in a
+    head = "--head" in a
+    dbglog = "--dbglog" in a
+    a = [x for x in a if x not in ("--st", "--pf0", "--dapp", "--head", "--dbglog")]
     if a[0] == "build":
-        ship = build(Path(a[1]), st=st, pf0=pf0, **kw)
+        ship = build(Path(a[1]), st=st, pf0=pf0, dapp=dapp, head=head, dbglog=dbglog, **kw)
         print("built", ship, sorted(p.name for p in (ship / "dec").glob("*.neff")))
     elif a[0] == "run":
         run(Path(a[1]), Path(a[2]).read_text())

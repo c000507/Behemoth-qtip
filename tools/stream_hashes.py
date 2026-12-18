@@ -41,6 +41,16 @@ def dec(M, S, K, kv8=True, pmask=False, **kw):
     return f
 
 
+def head(M, **kw):
+    def f():
+        c = bt.Cfg(M, H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
+        c.head = True
+        for k, v in kw.items():
+            setattr(c, k, v)
+        return bt.build(c, layers=1)[0]
+    return f
+
+
 def pf(T0, K, S, mlp=True):
     def f():
         return ps.build_layers(ps.Cfg(T0=T0, kv8=True, S=S), K, mlp=mlp)[0]
@@ -58,6 +68,10 @@ CONFIGS = {
     "batch kv8 B2 S2048 K1": dec(2, 2048, 1),
     "batch kv8 B2 S2048 K5 pmask": dec(2, 2048, 5, pmask=True),
     "batch kv8 B2 S512 K2 pmask": dec(2, 512, 2, pmask=True),
+    "batch kv8 B2 S2048 K5 pmask dapp": dec(2, 2048, 5, pmask=True, dapp=True),
+    "batch kv8 B8 S512 K2 pmask dapp": dec(8, 512, 2, pmask=True, dapp=True),
+    "head B2": head(2),
+    "head B8 dbglog": head(8, dbglog=True),
     "batch kv8 B4 S512 K2": dec(4, 512, 2),
     "batch kv8 B16 S2048 K1 alias b16": dec(16, 2048, 1, alias=True, b16={"gu", "rms", "o"}),
     "batch f32 B2 S128 K2": dec(2, 128, 2, kv8=False),

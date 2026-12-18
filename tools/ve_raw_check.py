@@ -240,12 +240,15 @@ def main():
     cases = []
     for name, c in (("batch_stream kv8 B2 S1024 K2", dict(M=2, kv8=True, S=1024, POS=1023)),
                     ("batch_stream kv8 B2 S1024 K2 pmask", dict(M=2, kv8=True, S=1024, POS=1023, pmask=True)),
+                    ("batch_stream kv8 B2 S1024 K2 pmask dapp", dict(M=2, kv8=True, S=1024, POS=1023, pmask=True, dapp=True)),
+                    ("batch_stream HEAD B2", dict(M=2, kv8=False, S=128, POS=127, head=True)),
+                    ("batch_stream HEAD B8 dbglog", dict(M=8, kv8=False, S=128, POS=127, head=True, dbglog=True)),
                     ("batch_stream f32 B2 S128 K2", dict(M=2, kv8=False, S=128, POS=127)),
                     ("batch_stream kv8 B16 S512 K1 alias", dict(M=16, kv8=True, S=512, POS=511, alias=True, b16={"gu", "rms", "o"}))):
         kw = dict(c)
         M = kw.pop("M")
         pm = kw.pop("pmask", False)
-        extra = {k: kw.pop(k) for k in ("alias", "b16") if k in kw}
+        extra = {k: kw.pop(k) for k in ("alias", "b16", "dapp", "head", "dbglog") if k in kw}
         cfg = bt.Cfg(M, CH=512, H=5120, NQ=16, NKV=4, I=16384, eps=1e-5, theta=1e9, **kw)
         cfg.pmask = pm
         for k_, v_ in extra.items():
