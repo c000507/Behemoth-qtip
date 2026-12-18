@@ -9,6 +9,8 @@ per layer, two independent activation streams):
   fp8  : the weights re-quantised exactly like the engine's prepared shards (verified on the box against
          /home/ubuntu/work/b18/prepared layer 0: per output channel scale = bf16(max|w| / 224), codes = E4M3FN(bf16(w / scale)),
          99.98 % of the codes equal, the rest ties), dequantised back to fp32.
+  fp8+aqx / aqo / aqh / aqt : one activation site only (xn, attention output, hn, silu(g)*u)
+  fp8+aqg : all four sites with a scale per 128 columns (finer scales)
   fp8+aq, fp8+aq+kv, fp8+aq+kv+pb : emulation of the direct path's by-design approximations on top of the fp8 weights, switched
          on cumulatively: aq = per-token fp8 quantisation of the GEMM inputs (xn, hn full row; attention output and the MLP
          product per TP rank half; scale max|a| / 232, E4M3FN round-nearest-even), kv = K / V quantised per (token, kv head)
@@ -46,9 +48,18 @@ class Ckpt:
     def _open(self, shard):
         if shard not in self.hdr:
             p = self.d / shard
-            with open(p, "rb") as f:
-                n = struct.unpack("<Q", f.read(8))[0]
-                self.hdr[shard] = (json.loads(f.read(n)), 8 + n)
+            while True:                                   # a shard still being downloaded: wait until it is complete
+                try:
+                    with open(p, "rb") as f:
+                        n = struct.unpack("<Q", f.read(8))[0]
+                        hd = json.loads(f.read(n))
+                    need = 8 + n + max(v["data_offsets"][1] for k, v in hd.items() if k != "__metadata__")
+                    if p.stat().st_size >= need:
+                        break
+                except (OSError, struct.error, json.JSONDecodeError):
+                    pass
+                time.sleep(20)
+            self.hdr[shard] = (hd, 8 + n)
             self.mm[shard] = np.memmap(p, dtype=np.uint8, mode="r")
         return self.hdr[shard]
 
@@ -127,11 +138,16 @@ def attend(q, k, v, qpos0, pb=False):
 
 def layer(W, Hp, Hcs, fl=()):
     aq, kv, pb = "aq" in fl, "kv" in fl, "pb" in fl
+    # single-site activation quantisation (attribution): aqx = xn (qkv input), aqo = attention output (o-proj input),
+    # aqh = hn (gate / up input), aqt = silu(g) * u (down-proj input); "aq" = all four
+    qg = "aqg" in fl                       # aqg: all four sites with a scale per 128 columns instead of per row (what finer scales would buy)
+    qx, qo, qh, qt = (aq or qg or "aqx" in fl), (aq or qg or "aqo" in fl), (aq or qg or "aqh" in fl), (aq or qg or "aqt" in fl)
+    gs_ = 128 if qg else None
 
     def qkv(x, pos):
         xn = rms(x, W["g1"])
-        if aq:
-            xn = aqf(xn)
+        if qx:
+            xn = aqf(xn, gs_)
         cs = rope_tab(pos)
         q, k, v = (rot((xn @ W["q"].T).view(-1, NQ, D), cs), rot((xn @ W["k"].T).view(-1, NKV, D), cs),
                    (xn @ W["v"].T).view(-1, NKV, D))
@@ -140,15 +156,15 @@ def layer(W, Hp, Hcs, fl=()):
         return q, k, v
 
     def fin(x, a):
-        if aq:
-            a = aqf(a, NQ * D // 2)
+        if qo:
+            a = aqf(a, gs_ or NQ * D // 2)
         h1 = x + a @ W["o"].T
         hn = rms(h1, W["g2"])
-        if aq:
-            hn = aqf(hn)
+        if qh:
+            hn = aqf(hn, gs_)
         th = F.silu(hn @ W["g"].T) * (hn @ W["u"].T)
-        if aq:
-            th = aqf(th, th.shape[1] // 2)
+        if qt:
+            th = aqf(th, gs_ or th.shape[1] // 2)
         return h1 + th @ W["d"].T
 
     n = Hp.shape[0]
@@ -163,9 +179,9 @@ def layer(W, Hp, Hcs, fl=()):
 
 
 def main():
-    a = sys.argv[1:]
-    L, thr, variants = 40, 32, ["bf16", "fp8"]
-    for opt in ("--L", "--threads", "--variants"):
+    a = [x for x in sys.argv[1:] if x != "--no-norm"]
+    L, thr, variants, save_layers = 40, 32, ["bf16", "fp8"], 0
+    for opt in ("--L", "--threads", "--variants", "--save-layers"):
         if opt in a:
             i = a.index(opt)
             val = a[i + 1]
@@ -174,6 +190,8 @@ def main():
                 L = int(val)
             elif opt == "--threads":
                 thr = int(val)
+            elif opt == "--save-layers":
+                save_layers = int(val)
             else:
                 variants = val.split(",")
     torch.set_num_threads(thr)
@@ -208,8 +226,12 @@ def main():
                     st[(v, nm)] = (op, dict(zip(labs, oc)))
             del W
         del raw
+        if save_layers and (l + 1) % save_layers == 0:          # raw residual stream at the end of every `save_layers`-th layer
+            for (v, nm), (Hp, hc) in st.items():
+                for lb, Hcx in hc.items():
+                    np.save(out / v / f"{nm}__{lb}__L{l}.npy", torch.cat([Hp[-1:], Hcx]).numpy())
         print(f"layer {l}: {time.time() - t0:.1f} s (total {time.time() - t00:.0f} s)", flush=True)
-    normf = ck.get("model.norm.weight")
+    normf = torch.ones(H) if "--no-norm" in sys.argv else ck.get("model.norm.weight")       # --no-norm: smoke tests before the last shard is there
     for (v, nm), (Hp, hc) in st.items():
         for lb, Hcx in hc.items():
             rows = torch.cat([Hp[-1:], Hcx])                  # 64 rows: after prompt + cont[:j], j = 0..63

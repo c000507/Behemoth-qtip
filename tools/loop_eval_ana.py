@@ -45,6 +45,9 @@ def main(ana):
             hid = {"ref16": torch.from_numpy(np.load(ref / "bf16" / f"{nm}__{lab}.npy")),
                    "ref8": torch.from_numpy(np.load(ref / "fp8" / f"{nm}__{lab}.npy")),
                    "dev": rms(Y[b], normf)}
+            emu = ref / "fp8+aq+kv+pb" / f"{nm}__{lab}.npy"
+            if emu.exists():                                  # emulation of the by-design approximations (loop_ref16 fp8+aq+kv+pb)
+                hid["emu"] = torch.from_numpy(np.load(emu))
             hid = {k: h[:nv] for k, h in hid.items()}
             tok = tok[:nv]
             lg = {k: h @ head.T for k, h in hid.items()}
@@ -53,7 +56,10 @@ def main(ana):
             for k in lg:
                 r[f"ppl_{k}"] = float(torch.exp(-lp[k][torch.arange(nv), tok].mean()))
                 r[f"nll_{k}_steps"] = [float(x) for x in -lp[k][torch.arange(nv), tok]]
-            for tag, a, bq in (("floor", "ref8", "ref16"), ("total", "dev", "ref16"), ("ours", "dev", "ref8")):
+            pairs = [("floor", "ref8", "ref16"), ("total", "dev", "ref16"), ("ours", "dev", "ref8")]
+            if "emu" in hid:
+                pairs += [("design", "emu", "ref8"), ("emu_total", "emu", "ref16"), ("resid", "dev", "emu")]
+            for tag, a, bq in pairs:
                 rel = ((lg[a] - lg[bq]).norm(dim=1) / lg[bq].norm(dim=1))
                 kl = (lp[bq].exp() * (lp[bq] - lp[a])).sum(1)
                 agree = (lg[a].argmax(1) == lg[bq].argmax(1))
@@ -80,7 +86,7 @@ def main(ana):
     summ = {}
     for lab, rs in pool.items():
         s = {"n_prompts": len(rs)}
-        for tag in ("floor", "total", "ours"):
+        for tag in [t for t in ("floor", "total", "ours", "design", "emu_total", "resid") if f"{t}_rel" in rs[0]]:
             rel = np.concatenate([x[f"{tag}_rel"] for x in rs])
             kl = np.concatenate([x[f"{tag}_kl"] for x in rs])
             hr = np.concatenate([x[f"{tag}_hrel"] for x in rs])
@@ -89,7 +95,7 @@ def main(ana):
             s[tag] = dict(rel_mean=float(rel.mean()), rel_p50=float(np.percentile(rel, 50)), rel_p95=float(np.percentile(rel, 95)),
                           rel_max=float(rel.max()), hid_rel_mean=float(hr.mean()), kl_mean=float(kl.mean()), kl_p95=float(np.percentile(kl, 95)),
                           top1=float(t1.mean()), rel_step0_mean=float(first.mean()))
-        for k in ("ref16", "ref8", "dev"):
+        for k in [k for k in ("ref16", "ref8", "emu", "dev") if f"ppl_{k}" in rs[0]]:
             s[f"nll_{k}"] = float(np.mean(np.concatenate([x[f"nll_{k}_steps"] for x in rs])))
             s[f"ppl_{k}_geo"] = float(np.exp(s[f"nll_{k}"]))
             s[f"prefix_{k}_mean"] = float(np.mean([x[f"prefix_{k}"] for x in rs]))

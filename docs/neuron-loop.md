@@ -2,6 +2,7 @@
 
 Branch `neff-loop` (off `neff-prefill256b` a110a88), sections 1-7; branch `neff-devloop` (off `neff-loop`), sections 8-13
 (the host is gone from the per-token path: device KV append, device head, one process for prefill + decode + head).
+Branch `neff-soak` (off `neff-devloop`), sections 14-15 (accuracy against a bf16 checkpoint reference, soak).
 Session 2026-12-18, box i-0adbefb8af607c610. Every number below is tagged MEASURED (device or box CPU, this session) or
 ESTIMATED. Raw logs live only on the box (`/home/ubuntu/work/loopdata`, `/home/ubuntu/work/loop/<run>/`); the metrics files
 are copied into this doc. Sections 4 and 6 describe the loop AS BUILT on `neff-loop` (host head + host append); section 13
@@ -37,7 +38,7 @@ computed). Rows can have different lengths and different prompts (per-row rope t
 - Numerical reference: `loop_ref.py`, f32 activations / KV / softmax over the dequantised fp8 weights of the same prepared
   shards. **There is no bf16 HF reference**: the bf16 checkpoint is not on the box or on the dev machine (only embed / norm /
   lm_head safetensors + prepared fp8 shards), and CPU HF of a 24B bf16 model does not fit the 32 GB box. So "reference" =
-  same weights, no activation / KV quantisation; weight-quantisation error is not measured by anything here.
+  same weights, no activation / KV quantisation; weight-quantisation error is not measured by anything here (it is, from section 14 on: a bf16 checkpoint reference).
 
 ## 3. Milestone 1 results (MEASURED)
 
@@ -326,9 +327,145 @@ Open:
    so only NEFFs and caches multiply.
 4. Host path: embedding gather and the per-step input writes still go through files (0.9-2.8 ms per step, 1.7 % - 4 %); an on-device embedding
    (jnp.take-style pool-indirect gather exists in `gather_synth.py`) plus a persistent position counter on the device would make the loop device-resident.
-5. Accuracy: the device head's single flip (gap 0.013 in 260 decisions) is inside the noise measured in section 3; a bf16 HF reference, hundreds of prompts, and a soak run (10^5 steps) are still missing.
+5. Accuracy: measured against a bf16 checkpoint on 24 prompts and soaked for 1.4 x 10^4 steps (sections 14, 15); open: hundreds of prompts, 10^5 steps, lower activation error (14.4).
    The DMA has no bound check: a wrong `n_past` writes outside the row.
 6. Not integrated with the engine scheduler (a `Backend` behind `neuron_engine.cpp`).
+
+## 14. Accuracy against a bf16 checkpoint reference (branch neff-soak) - MEASURED
+
+**What was missing** (section 2): a reference that is not our own forward over the same fp8 weights. Now there is one, and the fp8-weight
+quantisation error is separated from what our kernels add.
+
+Reference (`tools/loop_ref16.py`, host CPU torch, layer-streamed, on the 64-core / 377 GB host .229; the checkpoint is
+`unsloth/Devstral-Small-2507` = Devstral-Small-2507 in bf16, 10 safetensors shards, 47.1 GB, downloaded to that host, nothing on the dev
+machine or the box; the box has 20 GB disk / 30 GB RAM and could not hold it). All arithmetic fp32 (activations, softmax, KV; a bf16
+HF forward would add its own activation rounding). 3 variants (bf16, fp8, emu) x 24 prompts x 3 continuations: 52 s per layer, 2,555 s in total:
+- `ref16` = the bf16 weights as they are.
+- `ref8` = the same weights re-quantised exactly like the engine's prepared shards. Verified against `/home/ubuntu/work/b18/prepared` layer 0
+  (q, k, v, o, gate; box CPU): scale per output channel = bf16(max|w| / 224) (k and o: equal for 100 % of the channels), codes = E4M3FN(bf16(w / scale))
+  (99.98 % of the codes equal; the 0.02 % are ties); torch's float8_e4m3fn conversion equals ml_dtypes' (RNE, checked on 2 M values).
+- `emu` = `ref8` plus the by-design approximations of the direct path switched on one by one (per-token fp8 quantisation of the GEMM inputs with
+  scale max / 232 and per TP rank for the two row-parallel inputs, K / V quantised per (token, kv head) with scale max / 224, q rounded to bf16,
+  attention probabilities rounded to bf16). It is NOT the kernel; it is what the kernel is supposed to compute.
+
+Prompts: 24 real texts, 200 .. 1950 tokens (BOS + raw text, no chat template, sliced from the middle of the documents for the Wikipedia
+ones): English prose (thermodynamics, Roman Empire, Mount Everest, Python), German (Berlin), French (Revolution), Spanish (Don Quijote article),
+Russian (Moscow), Chinese (Beijing), Japanese (Tokyo), Italian (Rome), Portuguese (Brazil) = 12 Wikipedia articles in 9 languages; code:
+Python x3 (heapq, json decoder, difflib), Go, JavaScript, C (ggml-alloc.c), CUDA, Rust, SQL, shell; a LaTeX paper; a markdown design doc.
+Each has 3 teacher-forced 64-token continuations (position j of the 64 predicts token j):
+- C = the natural continuation (the next 64 tokens of the text),
+- D = the device's own greedy free run (device head), E = the engine's greedy free run (`neuron_engine_cli`, spec off; 1 of 24 stopped at EOS after 35 tokens, its E rows beyond that are masked).
+The device runs are B = 8 batches of the combined plan (section 11; three batches of eight prompts, mixed lengths), the engine ran sequentially.
+For every (prompt, continuation) the last-layer hidden state of the device at the 64 positions was read back (`tools/loop_serve.py`, `ylog`),
+then final rms norm + bf16 lm_head in fp32 on the host (so the device HEAD is not in these logits; its flips are counted separately below).
+Metrics (`tools/loop_eval_ana.py`): logits rel-L2 |a - b| / |b| per step, top-1 agreement, KL(b || a), perplexity of the target tokens.
+24 prompts x 64 steps = 1,536 steps per continuation (E: 1,507).
+
+### 14.1 Result: floor (fp8 weights) vs ours (everything else), vs the bf16 reference
+
+| continuation | pair | rel-L2 mean / p50 / p95 / max | KL mean (nats) | top-1 equal to ref16 | ppl (geo-mean of 24) |
+|---|---|---|---|---|---|
+| C natural | **floor** ref8 vs ref16 | 0.059 / 0.049 / 0.124 / 0.60 | 0.0051 | 97.7 % | ref16 3.113, ref8 3.124 (+0.4 %) |
+| | **device** vs ref16 | 0.126 / 0.100 / 0.302 / 1.33 | 0.0170 | 95.8 % | device 3.138 (**+0.8 %**) |
+| | device vs ref8 (what the kernels add on the same weights) | 0.111 / 0.086 / 0.266 / 1.28 | 0.0121 | 95.6 % | |
+| | emulation (fp8 w + act + KV + bf16 q, p) vs ref16 | 0.145 / 0.112 / 0.342 / 1.59 | 0.0214 | 93.9 % | emu 3.141 (+0.9 %) |
+| D device greedy | floor | 0.062 / 0.050 / 0.144 / 0.63 | 0.0087 | 96.9 % | ref16 1.609, ref8 1.589, device 1.618 (+0.5 %) |
+| | device vs ref16 | 0.126 / 0.100 / 0.305 / 1.11 | 0.0210 | 94.7 % | |
+| E engine greedy | floor | 0.064 / 0.051 / 0.157 / 0.66 | 0.0065 | 97.5 % | ref16 1.564, ref8 1.557, device 1.603 (**+2.5 %**), emu 1.623 |
+| | device vs ref16 | 0.127 / 0.101 / 0.311 / 1.11 | 0.0185 | 95.0 % | |
+
+Error against the bf16 reference is NOT a function of the step (rel-L2 of the device vs ref16 by step bucket: step 0 = the prefill row 0.122,
+steps 1-7 0.133, 8-23 0.123, 24-63 0.126; floor 0.054 / 0.062 / 0.059 / 0.058) nor of the prompt length (corr(rel, n) = -0.06); code 0.139 vs other text 0.117.
+Per-prompt perplexity change of the device vs ref16 on C: mean +0.84 %, median +1.1 %, range -5.3 % .. +7.6 %; ref8: +0.4 % (-1.6 .. +3.0 %).
+On the device's own greedy tokens D +0.6 % (median +1.3 %, -10.9 % .. +4.9 %), on the engine's tokens E +2.5 % (median +2.2 %, -1.9 % .. +8.6 %).
+
+Reading: of the 0.126 rel-L2 against the bf16 checkpoint, 0.059 is fp8 WEIGHT quantisation (the floor, shared by the engine) and sqrt(0.126^2 - 0.059^2) = 0.111
+is added on top (activations, KV, softmax, accumulation order). In KL terms the floor is 0.005 nats per token and the device 0.017 (3.3x). The
+top-1 of the device differs from the bf16 reference in 4.2 % of the natural-text steps (5.3 % on D, 5.0 % on E) vs 2.3 % (3.1 %, 2.5 %) for the fp8 weights
+alone; the disagreements are near-ties: of the 65 / 82 / 76 disagreements 25 / 27 / 30 have a reference top1 - top2 gap below 0.1 logits, 43 / 57 / 55 below
+0.3, only 4 / 7 / 2 above 1.0. The net quality cost on natural text is small (+0.8 % perplexity of the natural continuation, of which half is the
+weights), the logits are visibly noisier (0.126 rel-L2) than the weights alone.
+
+Greedy agreement (exact-match prefix of 64): the device's free run D follows the bf16 reference's argmax (teacher-forced on D) for a mean of
+26.0 steps (median 18.5; 5 of 24 prompts the full 64); the same check against ref8 gives 27.5 (5/24), so this is not the weights. The engine's tokens E follow ref16 for
+34.2 steps (median 22.5, 10/24 full) and ref8 for 33.4. The device and engine free runs match each other for a mean of 28.2 steps (median 23, 4 of 24 for all 64;
+691 of 1,507 token positions equal): both are greedy runs through near-ties of a noisy model, they end up on different, equally plausible continuations.
+
+**The old wiki_b perplexity gap (3.21 vs 2.88 = +11 %, section 3) is not a defect.** It was one 64-token engine sequence scored under the device logits
+and an f32 reference; per prompt the +/-% spread of perplexity is -5 .. +8 % here (E: -2 .. +8.6 %), the pooled bias over 24 prompts is +0.8 % (C) to +2.5 % (E).
+The two wiki-like prompts here with the largest gap (en_roman C +7.6 %, md_doc +4 %) sit inside that spread. The aggregate bias is what
+the emulation predicts (+0.9 % C, +3.8 % E).
+
+**Device head** (fp8 lm_head, fp8 normed activation, 24 prompts x 64 free-run steps, host f32 head over the same hidden state; 1,536 decisions):
+**28 flips = 1.8 %**. Flips by host top1 - top2 gap: < 0.01 3 of 8, 0.01-0.03 4 of 14, 0.03-0.05 4 of 11, 0.05-0.1 9 of 27, 0.1-0.3 8 of 117, >= 0.3 0 of 1,359
+(largest flipped gap 0.23). Section 9's "a flip needs a gap < 0.03" was an artefact of 4 prompts: a flip needs a gap below ~0.25 logits and is common below 0.1.
+That is about a third of the device's top-1 disagreement with the bf16 reference (5.3 % on D). Not fixed (needs an emitter change; see 14.4).
+
+### 14.2 Where the error comes from: depth, emulation, bisect
+
+Raw residual stream rel-L2 vs ref16 at the layer-group boundaries (every 5th layer; 8 prompts, C continuation, 64 positions; "prefill" = the row of the last prompt
+token produced by the prefill graphs, "decode" = the 63 following rows; `tools/loop_layer_ana.py`, `ylayers` in `loop_serve.py`):
+
+| layer (0-based) | 4 | 9 | 14 | 19 | 24 | 29 | 34 | 39 |
+|---|---|---|---|---|---|---|---|---|
+| ref8 (fp8 weights only) | 0.029 | 0.041 | 0.055 | 0.056 | 0.054 | 0.057 | 0.065 | 0.075 |
+| + fp8 activations (aq) | 0.051 | 0.066 | 0.089 | 0.095 | 0.098 | 0.110 | 0.125 | 0.144 |
+| + fp8 KV, bf16 q (kv) | 0.057 | 0.074 | 0.097 | 0.103 | 0.104 | 0.113 | 0.126 | 0.149 |
+| + bf16 probabilities (pb) = emu | 0.057 | 0.073 | 0.097 | 0.103 | 0.104 | 0.113 | 0.127 | 0.147 |
+| **device, prefill row** | 0.053 | 0.070 | 0.094 | 0.092 | 0.091 | 0.098 | 0.110 | 0.147 |
+| **device, decode rows** | 0.055 | 0.072 | 0.094 | 0.094 | 0.092 | 0.099 | 0.110 | 0.129 |
+| device (PF_DQ=0 build) prefill row / decode rows | 0.054 / 0.055 | 0.068 / 0.073 | 0.090 / 0.096 | 0.088 / 0.099 | 0.090 / 0.097 | 0.096 / 0.105 | 0.109 / 0.118 | 0.143 / 0.136 |
+
+1. **The device error is what the emulation of its own design predicts.** At every depth the device is at or 3-13 % BELOW the emulated W8A8-KV8 forward (0.147 vs 0.147 at layer 39 for the prefill row,
+   0.129 for decode rows; the end-to-end logits numbers of 14.1 agree: 0.126 device vs 0.145 emulation). Nothing is left to attribute to a bug in the kernels; both the wiki_b gap and
+   the next item are this noise.
+2. **The dominant source is the per-token fp8 quantisation of the GEMM inputs**: it takes the residual-stream error at layer 39 from 0.075 (weights alone) to 0.144;
+   KV fp8 adds 0.149 (in quadrature 0.04), bf16 probabilities nothing (0.147). The weights alone are the smaller part (0.075).
+   (Per-site attribution of the activation quantisation: 14.3.)
+3. **The code_cpp PF_DQ=1 outlier (section 3 / AGENTS 72: 0.41 vs 0.096, "4x worse") is per-prompt noise of the prefill row, not a defect of the DQ attention.** On 24 new
+   prompts the logits rel-L2 of the prefill row ranges 0.05 .. 0.34 (DQ=1: mean 0.122, median 0.103, p95 0.20, max 0.34; DQ=0: mean 0.137, median 0.130, p95 0.29, max 0.29);
+   DQ=1 is the better build on 13 of 24 prompts for that row and on 16 of 24 for the mean over 64 steps (0.126 vs 0.131), the ratio between the two builds on one prompt reaches 3.7x in EITHER direction
+   (code_c 0.060 DQ=1 vs 0.196 DQ=0; code_sql 0.201 vs 0.152), and at every depth the two builds have the same residual error (table, last row; layer 39 prefill row 0.147 vs 0.143). A single 1,952-token prompt
+   landing on a bad draw (the one that was observed) explains it. No change recommended; DQ=1 stays the default (it is also the fast path).
+4. **bf16 transients (`LOOP_B16=gu,rms,o`, the `--b16` knob of section 70/71) cost nothing measurable in accuracy**: logits rel-L2 vs ref16 0.1265 vs 0.1258, top-1 95.2 % vs 95.8 %, KL 0.0177 vs 0.0170,
+   perplexity +0.7 % vs +0.8 % (24 prompts, C continuation). Step time is the same (65.6 ms). They can be switched on whenever SB room is needed.
+5. `PF_VQACT=0` produced bit-identical results to the default (the knob has no effect in the DQ=1 path).
+
+### 14.3 Attribution of the activation quantisation (emulation, MEASURED on the CPU reference; 8 prompts, C continuation, 64 steps each)
+
+Final normed hidden state / logits rel-L2 against ref16 (KL in nats, top-1 equal to ref16), one fp8 activation site at a time on top of the fp8 weights:
+
+| emulated forward | hidden rel | logits rel | KL | top-1 |
+|---|---|---|---|---|
+| fp8 weights only (the floor) | 0.066 | 0.058 | 0.0046 | 98.2 % |
+| + fp8 xn (q / k / v input) | 0.074 | 0.066 | 0.0057 | 97.5 % |
+| + fp8 attention output (o-proj input) | 0.070 | 0.061 | 0.0048 | 98.0 % |
+| + fp8 hn (gate / up input) | 0.080 | 0.072 | 0.0080 | 97.3 % |
+| + fp8 silu(g) * u (down-proj input) | **0.094** | **0.099** | **0.0093** | 95.5 % |
+| all four sites | 0.122 | 0.136 | 0.0185 | 94.9 % |
+| all four + fp8 KV / bf16 q | 0.127 | 0.138 | 0.0200 | 94.9 % |
+| all four + KV + bf16 probabilities (= emu) | 0.125 | 0.137 | 0.0220 | 94.7 % |
+| **fp8 weights + fp8 KV + bf16 q and probabilities, activations NOT quantised** | 0.075 | 0.069 | 0.0061 | 96.7 % |
+| (side test) all four sites with a scale per 128 columns instead of per row | 0.226 | 0.291 | 0.066 | 92.2 % |
+
+The MLP product silu(g) * u (down-projection input, 16,384 columns per rank, heavy tailed) is the single largest activation error (in quadrature 0.067 of the final hidden
+state, vs hn 0.044, xn 0.033, attention output 0.023; all four 0.103), and the whole activation quantisation is the largest part of the device's
+excess over the floor. Finer scales do not help: a scale per 128 columns is 2x WORSE than the per-row scale (fp8 is a floating-point format,
+the scale only fixes the range; the reason for the worse result in the GEMM outputs, per-row 0.87 % vs per-128 2.3 % on the layer-0 q projection, was not chased).
+
+### 14.4 What this says to do (not done here)
+
+- Nothing in the data needs a kernel bug fix: the device matches its own design. Accuracy is limited by the design choice of fp8 activations.
+- The cheap-to-estimate lever is to keep the GEMM inputs of the DECODE graph in bf16 (weights stay fp8): the table says rel-L2 0.137 -> 0.069, KL 0.022 -> 0.006, top-1 agreement 94.7 -> 96.7 %
+  (about the floor 0.058 / 0.0046). Whether it is cheap on the device is a hypothesis, not a measurement: the PE takes a bf16 stationary with an fp8 moving operand
+  (AGENTS 70, used for q x K^T), and the decode GEMMs stream the weights (moving), so the activations could stay bf16 without the quantise chain (~72 us DVE per rms + quantise per
+  instance, AGENTS 72) - but the PE rate for that mixed pair on every GEMM shape, the SB room for bf16 [128, FT*M] tiles at B = 8..16 and the all-reduce payloads were not measured.
+  If only one site is done, the down-projection input is the one (0.099 -> ~0.11 logits rel-L2 expected from the quadrature of the table).
+  The prefill (activations moving there) would stay fp8.
+- Device head flips (1.8 % of decisions, about a third of the top-1 disagreement with the bf16 reference): fp8 weight + fp8 normed activation; the same lever applies (a bf16 / hi+lo activation into
+  the fp8 lm_head matmul). Not built.
+- Not measured and still open: longer contexts than 2048 (no device graph), the engine's logits under teacher forcing (the engine CLI returns tokens only: engine numbers above are its free-run tokens scored by
+  the references), the HF bf16-activation forward (our reference is the higher-fidelity fp32 compute over the bf16 checkpoint), prompts beyond 24 and 64 generated tokens, chat-template inputs.
 
 ## 15. Soak (branch neff-soak) - MEASURED, one session 2026-12-18, B = 8, S = 2048
 
@@ -353,11 +490,10 @@ gather and the two input writes (section 10). EOS is ignored.
 | replay: the same 6 together in shuffled rows | 6 / 6 equal |
 | long single stream (200-token prompt, 1,849 tokens, last fed position 2047) | completes; step p50 65.50 ms, max 68.29; first 200 steps p50 65.72, last 200 steps p50 65.42 (no growth with context: all 2048 slots are attended every step); 108 distinct tokens in the last 200 (no collapse into one repeated token) |
 | memory | device memory (neuron sysfs `device_mem/total`, both cores): 12,584,525,824 B at step 250, 12,585,508,864 B (+0.94 MiB, one step) from step ~750 to the end: flat. /dev/shm 0 MB throughout |
-| host memory | daemon RSS 1,394 -> 1,464 MB over 13,750 steps (**+5.3 MB per 1,000 steps**, not root-caused: no growth source found in `neffchain.cpp` by inspection; at this rate 10^6 steps would add ~0.5 GB); the python driver fluctuates 187-486 MB (+18 MB / 1,000 steps in a linear fit, but it also stores per-step records and 222 token lists, and drops at times) |
-
+| host memory | daemon RSS 1,394 -> 1,464 MB over 13,750 steps (**+5.3 MB per 1,000 steps**). Isolated afterwards with `tools/loop_rss.py` (serve plan without weights, 4,000 repetitions per phase): `run d0->h1` alone +6.8 / +4.4 KB per repetition (two consecutive phases; one repetition = 18 `nrt_execute` calls = ~0.25-0.4 KB per call), input writes (2 x 108 KB) 0.00, result reads 0.00. So the growth is inside `nrt_execute` (libnrt; `neffchain.cpp` only allocates two small vectors per group, freed), it does NOT fade over 12,000 repetitions. At 4.4 KB per step: 10^6 steps (~18 h at B = 8) would add ~4.4 GB of the box's 30 GB: harmless for a soak, a real leak for a server that runs for days (restart policy or a libnrt fix needed; not investigated further). The python driver fluctuates 187-486 MB (per-step records kept for the statistics) |
 Reading: the loop is stable at the scale tried (14k steps, 104k tokens, 222 request lifecycles, position 0 to 2047 in every row, every
 row used 21-31 times). The step time is a flat 65.6 ms at B = 8 (section 10 measured 65.7 in a 64-step run). Rows are independent AND the result of a
 request does not depend on which row it occupies, on its neighbours or on when it ran: the bitwise equality holds for hidden states
 (canary, 9 x 100 steps x 5120 floats hashed), and for token streams up to 1,849 tokens. What the soak does NOT show: 10^5 steps
-(this is 1.4 x 10^4), host memory flatness (the +5 KB / step daemon growth is small but unexplained), EOS / stop handling, sampling,
+(this is 1.4 x 10^4), host memory flatness (+4-7 KB per step inside libnrt, see above), EOS / stop handling, sampling,
 concurrent use with the other agent's process on the same cores (the lock serialises runs).
