@@ -84,6 +84,7 @@ struct Worker {
             logits_bytes = size_t(st.st_size);
             void *m = mmap(nullptr, logits_bytes, PROT_READ, MAP_SHARED, fd, 0);
             close(fd);
+            unlink(path.c_str()); // both sides hold a mapping now; nothing stays in /dev/shm if the worker is killed
             if (m == MAP_FAILED)
                 throw std::runtime_error("cannot map the logits file");
             logits = static_cast<const float *>(m);
