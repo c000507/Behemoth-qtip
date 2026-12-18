@@ -32,10 +32,10 @@ from direct_plan import ChainPlan  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
 MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
-                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
+                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
 
 
-def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False):
+def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False, serve=False, NB=16):
     c = bt.Cfg(B, kv8=True, CH=512, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
     c.pmask = True
     c.dapp = dapp
@@ -46,17 +46,35 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
     SHR = (2, 21, 22) if dapp else (2, 21)
     RB = 4 * B * c.H
     p.lines += ["serve", "ccload 2"]
+    SI = (0, 2, 21, 22) if dapp else None        # per-step inputs: ONE buffer SI_r per core (x | cs | mask | aoff), the
+    al = lambda v: -(-v // 4096) * 4096          # graph inputs are views of it -> two host writes per step
+    off_si, o_ = {}, 0
+    if SI:
+        for i in SI:
+            off_si[i] = o_
+            o_ += al(4 * int(np.prod(sh[i])))
+    p.si_off, p.si_bytes = off_si, o_
     for r in range(2):
         p.lines.append(f"core {r}")
+        if SI:
+            p.buf(f"SI_r{r}", o_)
         for i in SHR:
-            p.buf(f"C_r{r}_{i}", 4 * int(np.prod(sh[i])))
+            if SI and i in SI:
+                p.view(f"C_r{r}_{i}", f"SI_r{r}", off_si[i], 4 * int(np.prod(sh[i])))
+            else:
+                p.buf(f"C_r{r}_{i}", 4 * int(np.prod(sh[i])))
         for l in range(L):
             for i, s_ in enumerate(sh):
                 if i in SHR or (i == 0 and l > 0):
                     continue
+                if SI and i == 0 and l == 0:
+                    p.view(f"L0_r{r}_0", f"SI_r{r}", off_si[0], 4 * int(np.prod(s_)))
+                    continue
                 p.buf(f"L{l}_r{r}_{i}", 4 * int(np.prod(s_)))
             p.buf(f"Y{l}_{r}", RB)
     gsz = [K] * (L // K) + ([L % K] if L % K else [])
+    if serve:
+        pf_serve(p, L, K, B, S, NB, sh)
     p.lines.append("mark d0")
     l0 = 0
     for g, kg in enumerate(gsz):
@@ -69,11 +87,87 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
         p.lines.append("par off")
         l0 += kg
     p.lines.append("mark d1")
+    if SI:
+        import json as _json
+        (p.root / "si.json").write_text(_json.dumps({**{str(k): v for k, v in off_si.items()}, "bytes": o_}))
     if head:
         head_steps(p, L, B, dbglog)
         p.lines.append("mark h1")
     (p.root / "plan.txt").write_text("\n".join(p.lines) + "\n")
     return p
+
+
+# decode input index -> prefill (attention / MLP) input index of the SAME bytes: the weights, scales, rope rotation and the
+# ones tile are identical in the two graph families (plain row-major fp8 [K, N] + [128, n] f32 tiles), so one set of
+# buffers serves both (the old two-process flow kept two 11 GB copies).
+PF_SHARED = {"A": {1: 1, 5: 3, 9: 4, 11: 5, 13: 7, 14: 8, 18: 9}, "M": {6: 1, 7: 2, 8: 3, 15: 5, 16: 6, 17: 7, 19: 8}}
+
+
+def pf_serve(p, L, K, B, S, NB, dsh):
+    """prefill graphs in the decode plan: prefill weight inputs are views of the decode weight buffers L{l}_r{r}_{i},
+    own buffers only for the block activations, the one-row prefill cache, the causal mask and the sel8 constant; after
+    each prompt `cp{b}a` -> `cp{b}b` copies its cache (device -> device) into row b of the decode cache."""
+    cs_ = {b: ps.Cfg(T0=128 * b, kv8=True, S=S) for b in range(NB)}
+    neffs = {b: p.neffs._get(f"pf8c{b}k{K}s{S}", lambda d, b=b: ps.emit_layers(d, cs_[b], K, f"pf8c{b}k{K}s{S}"))
+             for b in range(NB)}
+    na, shA = ps.attn_inputs(cs_[0])
+    nm_, shM = ps.mlp_inputs(cs_[0])
+    RB = 4 * 128 * cs_[0].H
+    mi = [i for i, x in enumerate(nm_) if i > 0 and x != "ones"]
+    ng = L // K
+    pfi = {"A": {v: k for k, v in PF_SHARED["A"].items()}, "M": {v: k for k, v in PF_SHARED["M"].items()}}
+    for r in range(2):
+        p.lines.append(f"core {r}")
+        p.buf(f"PFMASK_r{r}", 4 * int(np.prod(shA[6])))
+        p.buf(f"PFSEL_r{r}", 4 * int(np.prod(shA[10])))
+        for b in range(NB):
+            p.buf(f"X{b}_r{r}", RB)
+            p.buf(f"CS{b}_r{r}", 4 * 128 * 256)
+        for l in range(L):
+            for i, s_ in enumerate(shA):
+                if i in (0, 2):
+                    continue
+                nb_ = 4 * int(np.prod(s_))
+                if i in pfi["A"]:
+                    p.view(f"A{l}_r{r}_{i}", f"L{l}_r{r}_{pfi['A'][i]}", 0, nb_)
+                elif i == 6:
+                    p.view(f"A{l}_r{r}_6", f"PFMASK_r{r}", 0, nb_)
+                elif i == 10:
+                    p.view(f"A{l}_r{r}_10", f"PFSEL_r{r}", 0, nb_)
+                else:
+                    p.buf(f"A{l}_r{r}_{i}", nb_)
+            for i in mi:
+                nb_ = 4 * int(np.prod(shM[i]))
+                p.view(f"M{l}_r{r}_{i}", f"L{l}_r{r}_{pfi['M'][i]}", 0, nb_)
+            for pi_, di in ((11, 3), (12, 4), (13, 12), (14, 20)):       # decode cache row views (row b of the decode cache)
+                rb = p.sizes[f"L{l}_r{r}_{di}"] // B
+                assert rb == 4 * int(np.prod(shA[pi_])), (l, pi_, rb)
+                for b in range(B):
+                    p.view(f"CR{l}_r{r}_{di}_b{b}", f"L{l}_r{r}_{di}", b * rb, rb)
+        for g in range(ng):
+            p.buf(f"YG{g}_r{r}", RB)
+    for b in range(NB):
+        p.lines.append(f"mark pb{b}")
+        for g in range(ng):
+            l0 = g * K
+            p.lines.append("par on")
+            for r in range(2):
+                p.lines.append(f"core {r}")
+                ins = [f"X{b}_r{r}" if g == 0 else f"YG{g - 1}_r{r}"]
+                for l in range(l0, l0 + K):
+                    ins += [f"CS{b}_r{r}" if i == 2 else f"A{l}_r{r}_{i}" for i in range(1, len(shA))]
+                    ins += [f"M{l}_r{r}_{i}" for i in mi]
+                p.step(neffs[b], [f"input{i}={x}" for i, x in enumerate(ins)], [f"output0=YG{g}_r{r}"])
+            p.lines.append("par off")
+    p.lines.append(f"mark pb{NB}")
+    for b in range(B):
+        p.lines.append(f"mark cp{b}a")
+        for r in range(2):
+            p.lines.append(f"core {r}")
+            for l in range(L):
+                for pi_, di in ((11, 3), (12, 4), (13, 12), (14, 20)):
+                    p.copy(f"A{l}_r{r}_{pi_}", f"CR{l}_r{r}_{di}_b{b}")
+        p.lines.append(f"mark cp{b}b")
 
 
 def head_cfg(B, dbglog=False):
@@ -152,7 +246,7 @@ def pf_plan(root: Path, L, K, S, NB):
     return p
 
 
-def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False, dapp=False, head=False, dbglog=False):
+def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False, dapp=False, head=False, dbglog=False, serve=False):
     ship = work / "ship"
     if ship.exists():
         shutil.rmtree(ship)
@@ -160,6 +254,8 @@ def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False, dapp=F
     dec_plan(ship / "dec", L, K, B, S)
     if dapp:           # device append: one more decode plan (position-as-data DMA destinations)
         dec_plan(ship / "decd", L, K, B, S, dapp=True)
+    if serve:          # ONE plan: prefill + decode + head sharing the weight buffers (no process restart between them)
+        dec_plan(ship / "serve", L, K, B, S, dapp=True, head=True, dbglog=dbglog, serve=True, NB=NB)
     if head:           # device append + device head (final norm, fp8 lm_head, argmax per core shard)
         dec_plan(ship / "dech", L, K, B, S, dapp=True, head=True, dbglog=dbglog)
     if not st:
@@ -258,10 +354,11 @@ if __name__ == "__main__":
     pf0 = "--pf0" in a
     dapp = "--dapp" in a
     head = "--head" in a
+    serve = "--serve" in a
     dbglog = "--dbglog" in a
-    a = [x for x in a if x not in ("--st", "--pf0", "--dapp", "--head", "--dbglog")]
+    a = [x for x in a if x not in ("--st", "--pf0", "--dapp", "--head", "--dbglog", "--serve")]
     if a[0] == "build":
-        ship = build(Path(a[1]), st=st, pf0=pf0, dapp=dapp, head=head, dbglog=dbglog, **kw)
+        ship = build(Path(a[1]), st=st, pf0=pf0, dapp=dapp, head=head, dbglog=dbglog, serve=serve, **kw)
         print("built", ship, sorted(p.name for p in (ship / "dec").glob("*.neff")))
     elif a[0] == "run":
         run(Path(a[1]), Path(a[2]).read_text())

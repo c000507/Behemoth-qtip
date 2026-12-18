@@ -213,6 +213,7 @@ class Rows:
     def __init__(self, d, c, L, B, S, head):
         self.d, self.c, self.L, self.B, self.S, self.head = d, c, L, B, S, head
         self.npast = [0] * B
+        self.si = None            # set by the job when the plan has the SI_r per-step input buffers
 
     def load_caches(self, dirs, npast):
         d, S = self.d, self.S
@@ -242,10 +243,17 @@ class Rows:
                 mk[b, :self.npast[b]] = 0.0
                 mk[b, S - 1] = 0.0
         items = []
-        for r in range(TPn):
-            items += [(f"L0_r{r}_0", x, 0), (f"C_r{r}_2", cs, 0), (f"C_r{r}_21", mk, 0)]
-            if c.dapp:
-                items += [(f"C_r{r}_22", append_offsets(self.npast, B, S), 0)]
+        if self.si:
+            blob = np.zeros(self.si["bytes"], np.uint8)
+            for i, a in ((0, x), (2, cs), (21, mk), (22, append_offsets(self.npast, B, S))):
+                a = np.ascontiguousarray(a)
+                blob[self.si[i]:self.si[i] + a.nbytes] = a.view(np.uint8).reshape(-1)
+            items = [(f"SI_r{r}", blob, 0) for r in range(TPn)]
+        else:
+            for r in range(TPn):
+                items += [(f"L0_r{r}_0", x, 0), (f"C_r{r}_2", cs, 0), (f"C_r{r}_21", mk, 0)]
+                if c.dapp:
+                    items += [(f"C_r{r}_22", append_offsets(self.npast, B, S), 0)]
         d.wmany(items)
         return time.time() - t0
 
@@ -336,7 +344,7 @@ def generate_dev(rows: Rows, hd, ngen, y0, force=None, verify=None):
     Returns tokens [B][ngen], per-step timing dicts, flip records."""
     d, B, L = rows.d, rows.B, rows.L
     for r in range(TPn):
-        d.w(f"Y{L - 1}_r{r}", np.asarray(y0, np.float32))
+        d.w(f"Y{L - 1}_{r}", np.asarray(y0, np.float32))
     d.run("d1", "h1")
     tok, _ = hd.read_tokens()
     toks = [[] for _ in range(B)]
@@ -360,7 +368,7 @@ def generate_dev(rows: Rows, hd, ngen, y0, force=None, verify=None):
         for b in range(B):
             rows.npast[b] += 1
         if verify is not None:
-            Y = d.rmany([(f"Y{L - 1}_r0", 0, 4 * B * rp.H)])[0].view(np.float32).reshape(B, rp.H).copy()
+            Y = d.rmany([(f"Y{L - 1}_0", 0, 4 * B * rp.H)])[0].view(np.float32).reshape(B, rp.H).copy()
             ref = verify.logits(Y)
             flips.append([(int(np.argmax(ref[b])), int(tok[b]), float(np.sort(ref[b])[-1] - np.sort(ref[b])[-2])) for b in range(B)])
         steps.append(tm)
@@ -431,40 +439,18 @@ def run_decode(job):
     S, L, B = job["S"], job["L"], job["B"]
     dhead = job.get("dhead", False)
     c = dec_cfg(B, S, job.get("dapp", False) or dhead)
-    head = Head(lm=(not dhead) or job.get("verify", False))
+    head = Head(lm=(not dhead) or job.get("verify", False) or any(j_.get("mode") == "host" for j_ in job["jobs"]))
     d = Daemon(Path(job["plan"]), OUT / "daemon_dec.log")
     log("daemon ready (NEFFs loaded)")
     t0 = time.time()
     stream_dec_weights(d, c, L, B)
     log(f"weights streamed {time.time() - t0:.1f} s")
     rows = Rows(d, c, L, B, S, head)
+    si_f = Path(job["plan"]).parent / "si.json"
+    if si_f.exists():
+        rows.si = {(k if k == "bytes" else int(k)): v for k, v in json.loads(si_f.read_text()).items()}
     pf = Path(job["pfdir"])
-    if dhead:
-        import loop_head as lh
-        hd = lh.HeadDev(d, B)
-        log("head weights to device %.1f s" % hd.load())
-        for jb in job["jobs"]:
-            names = jb["rows"]
-            meta = [json.loads((pf / nm / "meta.json").read_text()) for nm in names]
-            tcache = rows.load_caches([pf / nm for nm in names], [m["n"] for m in meta])
-            y0 = np.stack([np.fromfile(pf / nm / "y_last", np.float32) for nm in names])
-            force = [json.loads((Path(job["tokdir"]) / f"{jb['force'][b]}.json").read_text())[:job["ngen"]] for b in range(B)] \
-                if jb.get("force") else None
-            t0 = time.time()
-            toks, steps, flips = generate_dev(rows, hd, job["ngen"], y0, force, verify=head if job.get("verify") else None)
-            wall = time.time() - t0
-            od = OUT / jb["name"]
-            od.mkdir(parents=True, exist_ok=True)
-            keys = ("in", "dev", "rd", "step")
-            agg = {k: float(np.mean([s_[k] for s_ in steps[1:]])) for k in keys}        # drop the first step (warm-up)
-            (od / "result.json").write_text(json.dumps({"rows": names, "tokens": toks, "force": jb.get("force"), "steps": steps,
-                                                        "mean": agg, "wall": wall, "cache_load_s": tcache, "flips": flips}))
-            nfl = sum(1 for st in flips for (a, b_, g) in st if a != b_)
-            log(f"job {jb['name']}: {wall:.1f} s wall, mean step " + " ".join(f"{k} {v * 1e3:.2f} ms" for k, v in agg.items())
-                + (f"; device vs host f32 head argmax: {nfl} flips of {sum(len(st) for st in flips)}" if flips else ""))
-        d.close()
-        return
-    for jb in job["jobs"]:
+    def host_job(jb):
         names = jb["rows"]
         meta = [json.loads((pf / nm / "meta.json").read_text()) for nm in names]
         tcache = rows.load_caches([pf / nm for nm in names], [m["n"] for m in meta])
@@ -485,6 +471,37 @@ def run_decode(job):
         (od / "result.json").write_text(json.dumps({"rows": names, "tokens": toks, "force": jb.get("force"), "steps": steps,
                                                     "mean": agg, "wall": wall, "cache_load_s": tcache}))
         log(f"job {jb['name']}: {wall:.1f} s wall, mean step " + " ".join(f"{k} {v * 1e3:.1f} ms" for k, v in agg.items()))
+    if dhead:
+        import loop_head as lh
+        hd = lh.HeadDev(d, B)
+        log("head weights to device %.1f s" % hd.load())
+        for jb in job["jobs"]:
+            if jb.get("mode") == "host":
+                host_job(jb)
+                continue
+            names = jb["rows"]
+            meta = [json.loads((pf / nm / "meta.json").read_text()) for nm in names]
+            tcache = rows.load_caches([pf / nm for nm in names], [m["n"] for m in meta])
+            y0 = np.stack([np.fromfile(pf / nm / "y_last", np.float32) for nm in names])
+            force = [json.loads((Path(job["tokdir"]) / f"{jb['force'][b]}.json").read_text())[:job["ngen"]] for b in range(B)] \
+                if jb.get("force") else None
+            t0 = time.time()
+            toks, steps, flips = generate_dev(rows, hd, job["ngen"], y0, force, verify=head if job.get("verify") else None)
+            wall = time.time() - t0
+            od = OUT / jb["name"]
+            od.mkdir(parents=True, exist_ok=True)
+            keys = ("in", "dev", "rd", "step")
+            agg = {k: float(np.mean([s_[k] for s_ in steps[1:]])) for k in keys}        # drop the first step (warm-up)
+            (od / "result.json").write_text(json.dumps({"rows": names, "tokens": toks, "force": jb.get("force"), "steps": steps,
+                                                        "mean": agg, "wall": wall, "cache_load_s": tcache, "flips": flips}))
+            nfl = sum(1 for st in flips for (a, b_, g) in st if a != b_)
+            log(f"job {jb['name']}: {wall:.1f} s wall, mean step " + " ".join(f"{k} {v * 1e3:.2f} ms" for k, v in agg.items())
+                + (f"; device vs host f32 head argmax: {nfl} flips of {sum(len(st) for st in flips)}" if flips else ""))
+        d.close()
+        return
+    if not dhead:
+        for jb in job["jobs"]:
+            host_job(jb)
     d.close()
 
 
