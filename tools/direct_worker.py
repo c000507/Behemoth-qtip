@@ -59,6 +59,7 @@ class Worker:
         self.lf = open(self.lpath, "r+b")
         self.lmap = mmap.mmap(self.lf.fileno(), nb)
         self.lview = np.frombuffer(self.lmap, np.float32).reshape(B, vocab)
+        self.gaplog = None          # --gaplog FILE: top-5 (id, logit) of every logits-path sample, for near-tie analysis
 
     def ready(self):
         return {"ready": True, "B": self.B, "S": self.S, "vocab": self.V, "eos": self.eos, "logits_file": self.lpath,
@@ -108,6 +109,11 @@ class Worker:
             out.append(tok)
             if want_logits:
                 self.lview[i, :] = lrow
+                if self.gaplog:
+                    top = np.argpartition(-lrow, 5)[:5]
+                    top = top[np.argsort(-lrow[top])]
+                    self.gaplog.write(json.dumps({"row": r, "pos": int(s.npast[r]), "tok": int(tok), "top": [[int(t), float(lrow[t])] for t in top]}) + "\n")
+                    self.gaplog.flush()
         ms["total"] = (time.time() - t0) * 1e3
         return {"ok": True, "tokens": out, "ms": ms}
 
@@ -141,6 +147,7 @@ def main():
     ap.add_argument("--NB", type=int, default=16)
     ap.add_argument("--vocab", type=int, default=131072)
     ap.add_argument("--model-dir", default="/home/ubuntu/work/b18/model")
+    ap.add_argument("--gaplog", default="", help="append top-5 logits of every logits-path sample (JSON lines)")
     ap.add_argument("--step-ms", type=float, default=0.0, help="fake: simulated device time per decode step")
     ap.add_argument("--fake-fail-after", type=int, default=0, help="fake: die with a fatal error at this step (restart tests)")
     ap.add_argument("--fake-fail-marker", default="", help="fake: fail only if this file does not exist yet (created at the failure)")
@@ -154,6 +161,8 @@ def main():
         lb.log = elog                   # lb.log prints to stdout: stdout is the protocol channel
         sess = ds.DirectSession(a.plan, a.B, a.S, a.L, a.K, a.NB, Path(a.plan).parent, log=elog)
     w = Worker(sess, a.B, a.S, a.vocab, eos)
+    if a.gaplog:
+        w.gaplog = open(a.gaplog, "a")
     print(json.dumps(w.ready()), flush=True)
     steps = 0
     for line in sys.stdin:

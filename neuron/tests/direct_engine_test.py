@@ -94,10 +94,10 @@ out, _ = run(sreq)   # sampling requests: the engine must not take device tokens
 verify("temperature > 0 requests with device argmax default (engine falls back to logits)", sreq, out)
 
 # cancellation: request 1 is cancelled after 3 tokens; 9 requests on 2 rows still all finish (rows are freed and reused)
-creq = [dict(r) for r in mixed(9, 30)]
+creq = [dict(r) for r in mixed(9, 40)]
 creq[1]["cancel_after"] = 3
 creq[4]["cancel_after"] = 1
-out, _ = run(creq, B=2)
+out, _ = run(creq, B=2, extra="--step-ms 15")      # slow steps: the CLI polls every 20 ms, a cancel must land while the request runs
 verify("cancellation on 2 rows with 9 requests (the others exact)", creq, out, skip=(1, 4))
 check(out["requests"][1]["finish"] == "cancelled" and out["requests"][4]["finish"] == "cancelled", "cancelled requests report cancelled")
 
