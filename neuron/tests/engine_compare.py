@@ -21,7 +21,27 @@ def load(d):
     return out
 
 
+def self_check(d):
+    """prompts that appear several times in ONE run (alone / in different batches / in different rows) must give identical streams"""
+    out = load(d)
+    bad = n = 0
+    for key, rs in out.items():
+        if len(rs) < 2:
+            continue
+        n += 1
+        ref = rs[0]["gen"]
+        for r in rs[1:]:
+            m = min(len(ref), len(r["gen"]))
+            dv = next((i for i in range(m) if ref[i] != r["gen"][i]), None)
+            if dv is not None or len(ref) != len(r["gen"]):
+                bad += 1
+                print(f"MISMATCH prompt_tokens {r['prompt_tokens']}: {rs[0]['file']} vs {r['file']} diverge at {dv} (lengths {len(ref)} {len(r['gen'])})")
+    print(f"repeated prompts: {n}, mismatching repeats: {bad}")
+
+
 def main():
+    if sys.argv[1] == "--self":
+        return self_check(sys.argv[2])
     ref, new = load(sys.argv[1]), load(sys.argv[2])
     same = tot = 0
     rows = []

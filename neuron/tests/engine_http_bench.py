@@ -95,10 +95,12 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default="model")
     ap.add_argument("--salt", type=int, default=0, help="shifts the text slices (distinct prompts per invocation: no prefix-cache hits)")
+    ap.add_argument("--only", default="", help="send only these request indices (same prompts as in the full set, e.g. to test row independence)")
     ap.add_argument("--cpt", type=float, default=3.3, help="characters per token of the corpus")
     a = ap.parse_args()
     corpus = texts(a.text_dir)
     lens = [int(x) for x in a.lens.split(",")]
+    only = {int(x) for x in a.only.split(",") if x}
     cancels = {int(x.split(":")[0]): int(x.split(":")[1]) for x in a.cancel.split(",") if x}
     results = []
     m0 = get(a.url, "/metrics")
@@ -106,6 +108,9 @@ def main():
         res = [None] * a.conc
         th = []
         for i in range(a.conc):
+            if only and i not in only:
+                res[i] = {"i": i, "skipped": True, "chunks": 0, "ttft": None, "t_last": None, "t_start": 0}
+                continue
             body = {"model": a.model, "stream": True, "temperature": 0, "max_tokens": a.max_tokens,
                     "stream_options": {"include_usage": True},
                     "messages": [{"role": "user", "content": make_prompt(corpus, i, lens[i % len(lens)], a.cpt, rd + a.salt)}]}
@@ -117,6 +122,7 @@ def main():
             t.join()
         wall = time.time() - t0
         toks = 0
+        res = [r for r in res if not r.get("skipped")]
         for r in res:
             n = (r.get("usage") or {}).get("completion_tokens", r["chunks"])
             r["completion_tokens"] = n
