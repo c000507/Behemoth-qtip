@@ -100,6 +100,10 @@ class Cfg(bs.Cfg):
         self.M = M
         self.TP = qr.tpad(M, self.RT)
         self.kv8, self.CH = kv8, CH
+        # pmask (kv8 only): one more input per layer, a per-row key mask [M, S] f32 (0 = valid, +PMASK_BIG = masked) added to
+        # the scaled scores of every chunk. With POS = S - 1 the new token is always appended at the last slot (always
+        # valid); keys [n_past, S - 2] are masked, so a row's real length is data, not part of the NEFF.
+        self.pmask = False
         self.NSLOT = KV8_SLOTS
         self.alias = False        # all-reduce results in place (arA = Po, arB = dn), h1 / y in the residual tile xT
         self.b16 = set()          # bf16 transients: 'gu' (MLP g/u/th tiles), 'rms' (xn/hn), 'o' (attention output tiles)
@@ -107,8 +111,11 @@ class Cfg(bs.Cfg):
         assert CH % 128 == 0
 
 
+PMASK_BIG = 1.0e9
+
+
 def nin(c):
-    return NIN + (1 if c.kv8 else 0)
+    return NIN + (1 if c.kv8 else 0) + (1 if c.kv8 and c.pmask else 0)
 
 
 def layout(c: Cfg, slot_bytes, nslots):
@@ -139,6 +146,8 @@ def layout(c: Cfg, slot_bytes, nslots):
               ("o0", 128), ("o1", 128), ("on", 128), ("mc0", 1), ("mc1", 1), ("mc2", 1), ("nb0", 1), ("nb1", 1),
               ("al0", 1), ("al1", 1), ("lc0", 1), ("lc1", 1), ("l0", 1), ("l1", 1), ("rl", 1), ("qm", 32 * M), ("kvabs", 256), ("amax", 2), ("ksc", 2), ("kinv", 2), ("nsk", 1), ("k8r", 32),
               ("v8r", 32)]
+        if c.pmask:
+            ex += [(f"mk{s_}", c.CH) for s_ in range(c.NSLOT)]
     for name, size in (("sc", 1), ("xT", KT * M), ("sq", 0 if c.alias else KT * M), ("xs", M), ("ms", M), ("r1", M),
                        ("xn", KT * M // (2 if "rms" in c.b16 else 1)), ("hn", KT * M // (2 if "rms" in c.b16 else 1)), ("cs", 2 * c.TP), ("PT", NTq * M), ("PTr", 0 if c.alias else RT * M), ("t1", 0 if c.alias else RT * M),
                        ("t2", 0 if c.alias else RT * M), ("rq", RT * M), ("KT", 1 if c.kv8 else NKV * c.S), ("qb", NQ),
@@ -471,6 +480,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
 
     def attn8(l, d_rope):
         Kix, Vix, SKix, SVix = hx(l, 3), hx(l, 4), hx(l, 12), hx(l, 20)
+        Mix = hx(l, 21) if c.pmask else None
         if l == 0:
             k8["ib"] = actx(ID, L["ib"], NQ, n.F_COPY, nch=NQ, out_dt=BF16, wait=(n.SEM_IDENT, 16))
         # ---- the new token's k / v: transpose to rows (partition = (head j, row b)), per-row absmax/224, fp8
@@ -544,6 +554,9 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                                  (PSd, 0, 128, 1), NTL * 512)))
             it.append((qc, n.dma(qc, n.hbm(SVix, bi * 128 * NTL * NKV * 4), (NTL * NKV * 4, 0, 128, 1),
                                  n.sbuf(L[f"svs{s_}"]), (PSd, 0, 128, 1), NTL * NKV * 4)))
+            if c.pmask:       # the row's key mask for this chunk, broadcast to the NQ head partitions
+                it.append((qc, n.dma(qc, n.hbm(Mix, (b * S + t0) * 4), (0, 0, NQ, 1), n.sbuf(L[f"mk{s_}"]),
+                                     (PSd, 0, NQ, 1), 4 * nk_)))
             for q_, x_ in it:
                 k8["cnt"][q_] += 16
                 P.pool_items += x_
@@ -583,6 +596,9 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             y = L[f"sks{s_}"]
             vdir(ttx(B[sb], flat(nk_), y, flat(nk_), y, flat(nk_), n.ALU_MUL, nch=NQ), (n.SEM_PE, cS))
             bk.read(sb, n.SEM_DVE, ve.n)
+            if c.pmask:       # y = -(score) + BIG for masked keys (the PE waited for this chunk's loads above)
+                mk = L[f"mk{s_}"]
+                ve.op(ttx(y, flat(nk_), mk, flat(nk_), y, flat(nk_), n.ALU_ADD, nch=NQ))
             sh3 = (NQ, NKV, ntc)
             ve.op(ttx(L[f"svs{s_}"], ((0, 1, NKV), sh3), L["sel"], ((1, NQ, 0), sh3), L[f"svm{p_}"],
                       ((1, NQ, NG), sh3), n.ALU_MUL))
@@ -914,6 +930,8 @@ def in_shapes(c: Cfg, layers=1):
     if c.kv8:
         sh[3], sh[4], sh[12] = (M * NKV * D, S // 4), (M * S, NKV * D // 4), (M * NKV, S)
         sh.append((M * S, NKV))
+        if c.pmask:
+            sh.append((M, S))
     assert len(sh) == nin(c)
     return sh[:1] + sh[1:] * layers
 

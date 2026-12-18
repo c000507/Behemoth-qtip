@@ -34,6 +34,17 @@
 //                                  (default 127.0.0.1:62128) and
 //                                  NEURON_RT_VISIBLE_CORES=0-(N-1) before nrt_init
 //   env NAME VALUE                 setenv before nrt_init (e.g. NEURON_RT_* knobs)
+//   mark NAME                      name the position between the previous and the next step
+//   serve                          after loading and binding, do not run the chain: read commands from
+//                                  stdin (one per line, one reply line "OK ..." / "ERR ..." each):
+//                                    w VIEW OFF PATH         write the file PATH into VIEW at byte OFF
+//                                    r VIEW OFF BYTES PATH   read BYTES at OFF of VIEW into the file PATH
+//                                    z VIEW                  zero VIEW
+//                                    run MARK1 MARK2         execute the steps between the two marks
+//                                                            (par groups must not straddle them); reply = us
+//                                    q                       quit
+//                                  Used by the autoregressive loop (tools/loop_tp.py): weights are written
+//                                  once, then every token is one or a few `run` + small `w` / `r` commands.
 //
 // Semantics: the chain runs once (warm), outputs are read, then the chain
 // is re-run N times for timing. Steps must therefore be idempotent (no
@@ -53,6 +64,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -137,6 +149,8 @@ int main(int argc, char** argv) {
     std::vector<Step> steps;
     std::vector<std::string> outs;
     long iters = 20, bench = 0;
+    bool serve = false;
+    std::map<std::string, size_t> marks;
     int cur_core = 0, cur_group = -1, ngroups = 0, cur_cc = 0;
 
     std::ifstream pf(plan);
@@ -206,6 +220,12 @@ int main(int argc, char** argv) {
             }
             s.src = s.ldst[0];
             steps.push_back(std::move(s));
+        } else if (kw == "mark") {
+            std::string m;
+            ls >> m;
+            marks[m] = steps.size();
+        } else if (kw == "serve") {
+            serve = true;
         } else if (kw == "env") {
             // handled by the pre-scan
         } else if (kw == "ccload") {
@@ -451,11 +471,11 @@ int main(int argc, char** argv) {
         });
         w->th.detach();      // failure paths return from main without joining
     }
-    auto run_once = [&](bool timed) -> int {
-        for (size_t si = 0; si < steps.size();) {
+    auto run_range = [&](bool timed, size_t lo, size_t hi) -> int {
+        for (size_t si = lo; si < hi;) {
             size_t sj = si + 1;
             if (steps[si].group >= 0)
-                while (sj < steps.size() && steps[sj].group == steps[si].group) ++sj;
+                while (sj < hi && steps[sj].group == steps[si].group) ++sj;
             std::vector<NRT_STATUS> sts(sj - si, NRT_SUCCESS);
             std::vector<double> dur(sj - si, 0);
             auto work = [&](size_t k) {
@@ -495,6 +515,61 @@ int main(int argc, char** argv) {
         }
         return 0;
     };
+    auto run_once = [&](bool timed) -> int { return run_range(timed, 0, steps.size()); };
+
+    if (serve) {
+        std::string cl;
+        std::string fbuf;
+        auto reply = [&](const std::string& m) { std::printf("%s\n", m.c_str()); std::fflush(stdout); };
+        std::printf("READY\n");
+        std::fflush(stdout);
+        while (std::getline(std::cin, cl)) {
+            std::stringstream cs(cl);
+            std::string cmd;
+            cs >> cmd;
+            if (cmd == "q") { reply("OK bye"); return 0; }
+            if (cmd == "w") {
+                std::string v, path; size_t off;
+                cs >> v >> off >> path;
+                if (!views.count(v)) { reply("ERR no view " + v); continue; }
+                std::string d;
+                try { d = slurp(path); } catch (std::exception& e) { reply(std::string("ERR ") + e.what()); continue; }
+                if (off + d.size() > views[v].bytes) { reply("ERR write out of range " + v); continue; }
+                NRT_STATUS st = nrt_tensor_write(views[v].t, d.data(), off, d.size());
+                reply(st == NRT_SUCCESS ? "OK" : "ERR write status " + std::to_string(int(st)));
+            } else if (cmd == "r") {
+                std::string v, path; size_t off, nb;
+                cs >> v >> off >> nb >> path;
+                if (!views.count(v)) { reply("ERR no view " + v); continue; }
+                if (off + nb > views[v].bytes) { reply("ERR read out of range " + v); continue; }
+                fbuf.resize(nb);
+                NRT_STATUS st = nrt_tensor_read(views[v].t, fbuf.data(), off, nb);
+                if (st != NRT_SUCCESS) { reply("ERR read status " + std::to_string(int(st))); continue; }
+                std::ofstream(path, std::ios::binary).write(fbuf.data(), nb);
+                reply("OK");
+            } else if (cmd == "z") {
+                std::string v;
+                cs >> v;
+                if (!views.count(v)) { reply("ERR no view " + v); continue; }
+                NRT_STATUS st = nrt_tensor_memset(views[v].t, 0, 0, views[v].bytes);
+                reply(st == NRT_SUCCESS ? "OK" : "ERR memset status " + std::to_string(int(st)));
+            } else if (cmd == "run") {
+                std::string a, b;
+                cs >> a >> b;
+                if (!marks.count(a) || !marks.count(b) || marks[a] > marks[b]) { reply("ERR bad marks"); continue; }
+                auto t0 = std::chrono::steady_clock::now();
+                int rc = run_range(false, marks[a], marks[b]);
+                double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                char bb[64];
+                std::snprintf(bb, sizeof bb, "OK %.1f", us);
+                reply(rc ? "ERR exec" : bb);
+                if (rc) return 2;
+            } else {
+                reply("ERR unknown command");
+            }
+        }
+        return 0;
+    }
 
     if (run_once(false)) return 2;
     for (auto& v : outs) {

@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Autoregressive loop on the direct path (Devstral 24B fp8, trn1.2xlarge, TP2): plan builders and box launcher.
+
+  python3 tools/loop_tp.py build WORK [--L 40 --K 5 --B 2 --S 2048 --NB 16]
+        -> WORK/ship/{dec,pf}/ (NEFFs + serve plans), the box modules and tools/loop_box.py
+  python3 tools/loop_tp.py run WORK SCRIPT.sh [--timeout S]
+        ship WORK/ship + extra files to the box, run SCRIPT.sh there (cwd = shipped dir, in the background),
+        poll its log, fetch WORK/out/ (small files only: the job script decides what lands in out/)
+
+Design (docs/neuron-loop.md): position is data. Every decode graph is built for POS = S - 1 and takes a per-row key
+mask input; the host moves the freshly written slot S-1 to slot n_past after each step. One decode NEFF per
+(B, S, K), one prefill NEFF per 128-row block offset.
+"""
+import base64
+import json
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import uuid
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import batch_stream as bt  # noqa: E402
+import neffchain_run as nr  # noqa: E402
+import prefill_stream as ps  # noqa: E402
+import real_layer as rl  # noqa: E402
+from direct_plan import ChainPlan  # noqa: E402
+
+TOOLS = Path(__file__).resolve().parent
+MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
+                                      "prefill_kv8.py", "loop_box.py", "loop_ref.py", "loop_tok.py", "loop_ana.py"))))
+
+
+def dec_plan(root: Path, L, K, B, S, name="ld"):
+    c = bt.Cfg(B, kv8=True, CH=512, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
+    c.pmask = True
+    p = ChainPlan(root)
+    key = f"{name}{B}k{K}s{S}"
+    neff = p.neffs._get(key, lambda d: bt.emit(d, c, name=key, layers=K))
+    sh = bt.in_shapes(c)
+    SHR = (2, 21)
+    RB = 4 * B * c.H
+    p.lines += ["serve", "ccload 2"]
+    for r in range(2):
+        p.lines.append(f"core {r}")
+        for i in SHR:
+            p.buf(f"C_r{r}_{i}", 4 * int(np.prod(sh[i])))
+        for l in range(L):
+            for i, s_ in enumerate(sh):
+                if i in SHR or (i == 0 and l > 0):
+                    continue
+                p.buf(f"L{l}_r{r}_{i}", 4 * int(np.prod(s_)))
+            p.buf(f"Y{l}_{r}", RB)
+    gsz = [K] * (L // K) + ([L % K] if L % K else [])
+    p.lines.append("mark d0")
+    l0 = 0
+    for g, kg in enumerate(gsz):
+        p.lines.append("par on")
+        for r in range(2):
+            p.lines.append(f"core {r}")
+            ins = [f"L0_r{r}_0" if g == 0 else f"Y{l0 - 1}_{r}"] + \
+                [f"C_r{r}_{i}" if i in SHR else f"L{l}_r{r}_{i}" for l in range(l0, l0 + kg) for i in range(1, len(sh))]
+            p.step(neff, [f"input{i}={nm}" for i, nm in enumerate(ins)], [f"output0=Y{l0 + kg - 1}_{r}"])
+        p.lines.append("par off")
+        l0 += kg
+    p.lines.append("mark d1")
+    (p.root / "plan.txt").write_text("\n".join(p.lines) + "\n")
+    return p
+
+
+def pf_plan(root: Path, L, K, S, NB):
+    p = ChainPlan(root)
+    cs_ = {b: ps.Cfg(T0=128 * b, kv8=True, S=S) for b in range(NB)}
+    neffs = {b: p.neffs._get(f"pf8c{b}k{K}s{S}", lambda d, b=b: ps.emit_layers(d, cs_[b], K, f"pf8c{b}k{K}s{S}"))
+             for b in range(NB)}
+    na, shA = ps.attn_inputs(cs_[0])
+    nm_, shM = ps.mlp_inputs(cs_[0])
+    RB = 4 * 128 * cs_[0].H
+    mi = [i for i, x in enumerate(nm_) if i > 0 and x != "ones"]
+    p.lines += ["serve", "ccload 2"]
+    ng = L // K
+    for r in range(2):
+        p.lines.append(f"core {r}")
+        for b in range(NB):
+            p.buf(f"X{b}_r{r}", RB)
+            p.buf(f"CS{b}_r{r}", 4 * 128 * 256)
+        for l in range(L):
+            for i, s_ in enumerate(shA):
+                if i in (0, 2):
+                    continue
+                p.buf(f"A{l}_r{r}_{i}", 4 * int(np.prod(s_)))
+            for i in mi:
+                p.buf(f"M{l}_r{r}_{i}", 4 * int(np.prod(shM[i])))
+        for g in range(ng):
+            p.buf(f"YG{g}_r{r}", RB)
+    for b in range(NB):
+        p.lines.append(f"mark pb{b}")
+        for g in range(ng):
+            l0 = g * K
+            p.lines.append("par on")
+            for r in range(2):
+                p.lines.append(f"core {r}")
+                ins = [f"X{b}_r{r}" if g == 0 else f"YG{g - 1}_r{r}"]
+                for l in range(l0, l0 + K):
+                    ins += [f"CS{b}_r{r}" if i == 2 else f"A{l}_r{r}_{i}" for i in range(1, len(shA))]
+                    ins += [f"M{l}_r{r}_{i}" for i in mi]
+                p.step(neffs[b], [f"input{i}={x}" for i, x in enumerate(ins)], [f"output0=YG{g}_r{r}"])
+            p.lines.append("par off")
+    p.lines.append(f"mark pb{NB}")
+    (p.root / "plan.txt").write_text("\n".join(p.lines) + "\n")
+    return p
+
+
+def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False):
+    ship = work / "ship"
+    if ship.exists():
+        shutil.rmtree(ship)
+    ship.mkdir(parents=True)
+    dec_plan(ship / "dec", L, K, B, S)
+    if not st:
+        pf_plan(ship / "pf", L, K, S, NB)
+    for m in MODS:
+        if (TOOLS / m).exists():
+            shutil.copy(TOOLS / m, ship / m)
+    for m in rl.MODULES:
+        shutil.copy(TOOLS / m, ship / m)
+    return ship
+
+
+def run(work: Path, script: str, extra=(), timeout=3600, poll=20):
+    """ship WORK/ship (+ extra files {name: path}) and run `script` (bash, cwd = the shipped dir) in the background."""
+    ship = work / "ship"
+    rid = time.strftime("%H%M%S") + "_" + uuid.uuid4().hex[:6]
+    for nm, pth in dict(extra).items():
+        shutil.copy(pth, ship / nm)
+    (ship / "job.sh").write_text(script)
+    tgz = work / f".ship_{rid}.tgz"
+    with tarfile.open(tgz, "w:gz") as tf:
+        tf.add(ship, arcname="ship")
+        tf.add(nr.SRC, arcname="neffchain.cpp")
+    subprocess.run([nr.AWS, "s3", "cp", "--quiet", str(tgz), f"s3://{nr.BUCKET}/{nr.PREFIX}/{rid}.tgz"], check=True)
+    tgz.unlink()
+    url = nr.presign_put(f"{nr.PREFIX}/{rid}.out.tgz")
+    url_b64 = base64.b64encode(url.encode()).decode()
+    boot = f"""#!/bin/bash
+set -u
+unset NEURON_LOGICAL_NC_CONFIG
+export PATH=$PATH:/usr/local/bin:/opt/aws/neuron/bin
+D=/home/ubuntu/work/loop/{rid}
+mkdir -p $D && cd $D
+ok=0
+for t in 1 2 3 4 5; do aws s3 cp --quiet s3://{nr.BUCKET}/{nr.PREFIX}/{rid}.tgz in.tgz && tar xzf in.tgz && ok=1 && break; sleep 2; done
+[ $ok = 1 ] || {{ echo "FETCH FAIL"; exit 1; }}
+mkdir -p {nr.BOXDIR}
+if [ ! -x {nr.BOXDIR}/neffchain ] || ! cmp -s neffchain.cpp {nr.BOXDIR}/neffchain.cpp; then
+  cp neffchain.cpp {nr.BOXDIR}/neffchain.cpp
+  g++ -std=c++20 -O2 -I/opt/aws/neuron/include -o {nr.BOXDIR}/neffchain {nr.BOXDIR}/neffchain.cpp -L/opt/aws/neuron/lib -lnrt -pthread -Wl,-rpath,/opt/aws/neuron/lib 2>&1 | tail -20
+fi
+cd ship
+export LOOP_OUT=$D/out
+mkdir -p $LOOP_OUT
+nohup bash -c 'timeout {timeout} bash job.sh > ../job.log 2>&1; echo "rc=$?" > ../done' > /dev/null 2>&1 &
+echo started $D
+echo {url_b64} > $D/url.b64
+"""
+    status, so, se = nr.ssm(boot, 300)
+    print(f"[start {status}] {so.strip()[-300:]}", se.strip()[-500:])
+    D = f"/home/ubuntu/work/loop/{rid}"
+    t0 = time.time()
+    last = ""
+    while time.time() - t0 < timeout + 300:
+        time.sleep(poll)
+        st_, so, _ = nr.ssm(f"cat {D}/done 2>/dev/null; tail -n 12 {D}/job.log 2>/dev/null | cut -c1-300", 60)
+        if so != last:
+            print(so.rstrip()[-1800:], flush=True)
+            last = so
+        if "rc=" in so.split("\n")[0] or so.startswith("rc="):
+            break
+    pack = f"""cd {D}; tar czf res.tgz out job.log 2>/dev/null; U=$(cat url.b64 | base64 -d); curl -sS -X PUT -T res.tgz "$U" > /dev/null && echo PUT_OK; ls -la res.tgz"""
+    status, so, _ = nr.ssm(pack, 300)
+    print(so)
+    res = work / f".res_{rid}.tgz"
+    for _ in range(10):
+        r = subprocess.run([nr.AWS, "s3", "cp", "--quiet", f"s3://{nr.BUCKET}/{nr.PREFIX}/{rid}.out.tgz", str(res)])
+        if r.returncode == 0:
+            break
+        time.sleep(3)
+    out = work / f"out_{rid}"
+    out.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(res) as tf:
+        tf.extractall(out, filter="data")
+    res.unlink()
+    print("results in", out)
+    return out, D
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    kw = {}
+    for k_ in ("L", "K", "B", "S", "NB"):
+        if f"--{k_}" in a:
+            i = a.index(f"--{k_}")
+            kw[k_] = int(a[i + 1])
+            del a[i:i + 2]
+    st = "--st" in a
+    a = [x for x in a if x != "--st"]
+    if a[0] == "build":
+        ship = build(Path(a[1]), st=st, **kw)
+        print("built", ship, sorted(p.name for p in (ship / "dec").glob("*.neff")))
+    elif a[0] == "run":
+        run(Path(a[1]), Path(a[2]).read_text())
