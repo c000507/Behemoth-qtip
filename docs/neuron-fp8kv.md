@@ -509,3 +509,17 @@ worse on A). D is the one open item: current logits error 29e-2 against 9e-2 wit
 row of the same position equally off (28e-2), so the error sits in the prefill K / V of that prompt, not in decode; the gap
 between top-1 and top-2 is large there (0.63), so the ranking survives (top-10 9/10). One prompt in four is not enough to call it a
 regression or rule it out; mean logits rel-L2 current 13.1e-2 (8.1e-2 without D) vs pre 8.9e-2. Not investigated further.
+
+## 11. Decode B=4 at 32k context (kv8, streamed attention, `batch_tp.py ... 4 40 2 4 --kv8 --b16=gu,rms,o --alias --ctx=32768`)
+
+- The graph builds and runs at K=2 (20 graphs per step, CH=512, 64 chunks per row); no larger key chunks or graph split were
+  needed. K=1 was not tried. PE instructions stay under the 65,536 per-stream cap at K=2 (estimate from the 16k B=16 figure of
+  ~34k per layer: ~17k per layer plus fixed cost at B=4).
+- Step 110.39 ms avg (min 109.97), 2,760 us per layer, 36.2 tok/s aggregate, 9.1 tok/s per stream.
+- Attention per row per layer, taking ~51 ms as the non-attention step at B=4 (B=2 at ctx 128 is 50.69 ms; B=4 short context not
+  measured here): ~370 us at 32k, vs 175 us at 16k (B=2) and 333 us at 16k (B=16): roughly 2x per doubling of context, i.e.
+  ~47 GB/s of cache per core, the B=16 rate and half the B=2 rate (fewer chunk slots at B=4 with the alias layout; not verified).
+- KV pool: 4 x 32,768 = 131,072 tokens x 42,240 B/token/core = 5.54 GB per core against 5.56 GiB (5.97 GB) free: fits with ~0.4 GB spare.
+  The run itself shares one cache per rank across layers (timing only), so the full 40-layer pool was NOT allocated in this run.
+- Accuracy not checked (the f64 reference is for 128 tokens and the cache is tiled; rel-L2 vs it printed ~1.2-1.6 = meaningless).
+  Output finiteness / row equality were not inspected.
