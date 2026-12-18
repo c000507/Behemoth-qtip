@@ -96,6 +96,8 @@ def main():
     ap.add_argument("--model", default="model")
     ap.add_argument("--salt", type=int, default=0, help="shifts the text slices (distinct prompts per invocation: no prefix-cache hits)")
     ap.add_argument("--only", default="", help="send only these request indices (same prompts as in the full set, e.g. to test row independence)")
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--cpt", type=float, default=3.3, help="characters per token of the corpus")
     a = ap.parse_args()
     corpus = texts(a.text_dir)
@@ -111,7 +113,7 @@ def main():
             if only and i not in only:
                 res[i] = {"i": i, "skipped": True, "chunks": 0, "ttft": None, "t_last": None, "t_start": 0}
                 continue
-            body = {"model": a.model, "stream": True, "temperature": 0, "max_tokens": a.max_tokens,
+            body = {"model": a.model, "stream": True, "temperature": a.temperature, "top_p": a.top_p, "max_tokens": a.max_tokens,
                     "stream_options": {"include_usage": True},
                     "messages": [{"role": "user", "content": make_prompt(corpus, i, lens[i % len(lens)], a.cpt, rd + a.salt)}]}
             th.append(threading.Thread(target=one, args=(a.url, body, i, res, cancels.get(i))))
