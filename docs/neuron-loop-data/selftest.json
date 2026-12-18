@@ -1,0 +1,1 @@
+{"0": {"y_rel_l2": 0.02772938664408076, "logits_rel_l2": 0.02658819779753685, "top1_eq": true, "top10": 10, "finite": true}, "1": {"y_rel_l2": 0.03385733985641265, "logits_rel_l2": 0.026523416861891747, "top1_eq": true, "top10": 9, "finite": true}, "rerun_bitwise_equal": true}

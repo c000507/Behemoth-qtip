@@ -83,6 +83,7 @@ class Daemon:
         path = self.tmp()
         np.ascontiguousarray(arr).tofile(path)
         self.cmd(f"w {view} {off} {path}")
+        path.unlink()
 
     def wmany(self, items):          # [(view, arr, off)] pipelined
         paths = []
@@ -93,6 +94,8 @@ class Daemon:
             self.send(f"w {view} {off} {path}")
         for _ in items:
             self.recv()
+        for path in paths:
+            path.unlink()
 
     def rmany(self, items):          # [(view, off, nbytes)] -> list of u8 arrays
         paths = []
@@ -102,7 +105,10 @@ class Daemon:
             self.send(f"r {view} {off} {nb} {path}")
         for _ in items:
             self.recv()
-        return [np.fromfile(p, np.uint8) for p in paths]
+        res = [np.fromfile(p, np.uint8) for p in paths]
+        for p in paths:
+            p.unlink()
+        return res
 
     def z(self, view):
         self.cmd(f"z {view}")
@@ -456,14 +462,14 @@ def run_prefill(job):
         y.tofile(od / "y_last")
         ylast.tofile(od / "y_block")
         rd = []
-        for l in range(L):
+        for l in range(L if job.get("save_cache", True) else 0):
             for r in range(TPn):
                 rd += [(f"A{l}_r{r}_{i}", 0, sz) for (_, i), sz in zip(Ky, (4 * 128 * S, 512 * S, 4 * 4 * S, 16 * S))]
         got = []
         for q in range(0, len(rd), 128):
             got += d.rmany(rd[q:q + 128])
         k = 0
-        for l in range(L):
+        for l in range(L if job.get("save_cache", True) else 0):
             for r in range(TPn):
                 for nm, _ in Ky:
                     got[k].tofile(od / f"{nm}{l}_{r}")

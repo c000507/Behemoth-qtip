@@ -1,0 +1,22 @@
+metric                           wiki_a     wiki_b    code_py   code_cpp
+free_logits_rel_l2_max           0.3852     0.4712     0.4561      1.081
+free_logits_rel_l2_mean         0.09787     0.1215     0.1277     0.1677
+free_top1_dev_vs_ref             0.9844     0.8906          1     0.9531
+ppl_D_under_dev                   2.004      2.331      1.086      1.369
+ppl_D_under_ref                   1.964      2.258      1.067      1.376
+ppl_E_under_dev                   2.019      3.209      1.086      1.271
+ppl_E_under_ref                   1.936      2.881      1.067      1.255
+prefix_D_E                           27          2         64         14
+prefix_D_R                           27          4         64         14
+prefix_E_R                           64          2         64         64
+same_tokens_D_E                      62          2         64         16
+tf_logits_rel_l2_first          0.03117    0.06697     0.1436      0.407
+tf_logits_rel_l2_max             0.3852     0.3425     0.4561     0.7645
+tf_logits_rel_l2_mean           0.08951      0.107     0.1277     0.1475
+tf_top1_dev_vs_E                 0.9844     0.8438          1     0.9844
+tf_top1_dev_vs_refE              0.9844      0.875          1     0.9844
+tf_top1_ref_vs_E                      1     0.9531          1          1
+wiki_a disagree steps [27] ref gaps [0.344]
+wiki_b disagree steps [6, 9, 30, 36, 39, 40, 42, 46] ref gaps [0.262, 0.036, 0.267, 0.166, 0.063, 0.01, 0.255, 0.224]
+code_py disagree steps [] ref gaps []
+code_cpp disagree steps [14] ref gaps [0.133]

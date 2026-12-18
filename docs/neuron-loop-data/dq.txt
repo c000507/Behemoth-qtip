@@ -1,0 +1,10 @@
+dq1        wiki_a     logits rel-L2 3.117e-02 top1 == top5 5/5 ref gap 0.843
+dq1        wiki_b     logits rel-L2 6.697e-02 top1 == top5 5/5 ref gap 0.346
+dq1        code_py    logits rel-L2 1.436e-01 top1 == top5 5/5 ref gap 8.907
+dq1        code_cpp   logits rel-L2 4.070e-01 top1 == top5 4/5 ref gap 7.351
+dq0        wiki_a     logits rel-L2 8.302e-02 top1 == top5 5/5 ref gap 0.843
+dq0        wiki_b     logits rel-L2 5.539e-02 top1 == top5 5/5 ref gap 0.346
+dq0        code_py    logits rel-L2 2.583e-01 top1 == top5 5/5 ref gap 8.907
+dq0        code_cpp   logits rel-L2 9.551e-02 top1 == top5 4/5 ref gap 7.351
+dq0        randD      logits rel-L2 1.334e-01 top1 == top5 4/5 ref gap 0.144
+dq1r       randD      logits rel-L2 1.509e-01 top1 == top5 5/5 ref gap 0.144

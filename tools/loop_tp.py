@@ -32,7 +32,7 @@ from direct_plan import ChainPlan  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
 MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
-                                      "prefill_kv8.py", "loop_box.py", "loop_ref.py", "loop_tok.py", "loop_ana.py"))))
+                                      "prefill_kv8.py", "loop_box.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
 
 
 def dec_plan(root: Path, L, K, B, S, name="ld"):
@@ -115,7 +115,7 @@ def pf_plan(root: Path, L, K, S, NB):
     return p
 
 
-def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False):
+def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False):
     ship = work / "ship"
     if ship.exists():
         shutil.rmtree(ship)
@@ -123,6 +123,13 @@ def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False):
     dec_plan(ship / "dec", L, K, B, S)
     if not st:
         pf_plan(ship / "pf", L, K, S, NB)
+        if pf0:         # PF_DQ=0: plain kv8 attention in the prefill (the bisect of the handoff prompt-D error)
+            import os
+            os.environ["PF_DQ"] = "0"
+            try:
+                pf_plan(ship / "pf0", L, K, S, NB)
+            finally:
+                del os.environ["PF_DQ"]
     for m in MODS:
         if (TOOLS / m).exists():
             shutil.copy(TOOLS / m, ship / m)
@@ -207,9 +214,10 @@ if __name__ == "__main__":
             kw[k_] = int(a[i + 1])
             del a[i:i + 2]
     st = "--st" in a
-    a = [x for x in a if x != "--st"]
+    pf0 = "--pf0" in a
+    a = [x for x in a if x not in ("--st", "--pf0")]
     if a[0] == "build":
-        ship = build(Path(a[1]), st=st, **kw)
+        ship = build(Path(a[1]), st=st, pf0=pf0, **kw)
         print("built", ship, sorted(p.name for p in (ship / "dec").glob("*.neff")))
     elif a[0] == "run":
         run(Path(a[1]), Path(a[2]).read_text())
