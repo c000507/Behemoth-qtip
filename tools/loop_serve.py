@@ -79,10 +79,17 @@ def run_serve(job):
                 f"cache copy to row {b}: {t_cp * 1e3:.0f} ms")
         t_pf = time.time() - t_req
         t0 = time.time()
-        toks, steps, flips = lb.generate_dev(rows, hd, jb.get("ngen", job["ngen"]), y0, None, verify=head if jb.get("verify") else None)
+        ylog = [] if jb.get("ylog") else None
+        force = None
+        if jb.get("force"):            # teacher forcing: per row the tokens fed at step j (j < ngen - 1)
+            force = [list(json.loads((tokdir / f"{fn}.json").read_text())) for fn in jb["force"]]
+        toks, steps, flips = lb.generate_dev(rows, hd, jb.get("ngen", job["ngen"]), y0, force, verify=head if jb.get("verify") else None,
+                                             ylog=ylog)
         wall = time.time() - t0
         od = lb.OUT / jb["name"]
         od.mkdir(parents=True, exist_ok=True)
+        if ylog is not None:
+            np.save(od / "y.npy", np.stack(ylog, 1))          # [B, ngen, H] f32
         keys = ("in", "dev", "rd", "step")
         agg = {k: float(np.mean([s_[k] for s_ in steps[1:]])) for k in keys}
         (od / "result.json").write_text(json.dumps({"rows": names, "tokens": toks, "steps": steps, "mean": agg, "wall": wall,

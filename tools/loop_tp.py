@@ -34,7 +34,7 @@ from direct_plan import ChainPlan  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
 MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
-                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
+                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_soak.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
 
 
 def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False, serve=False, NB=16):

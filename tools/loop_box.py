@@ -337,10 +337,12 @@ class Rows:
         return {"append_read": t_read, "append": time.time() - t0}
 
 
-def generate_dev(rows: Rows, hd, ngen, y0, force=None, verify=None):
+def generate_dev(rows: Rows, hd, ngen, y0, force=None, verify=None, ylog=None):
     """No host head: layers + head graph per step (`run d0 h1`), the host only embeds the returned token ids.
     y0 [B, H]: last-prompt-token hidden states (first token through the device head too). verify: the host f32
     Head -> per step the host argmax / top-2 gap of the same hidden state (read back, not on the timed path).
+    ylog: list; if given, the hidden state that produced each returned token (y0, then the read-back Y of every step) is
+    appended ([B, H] f32 each, ngen entries) - for the accuracy evaluation (tools/loop_eval.py), off the timed path.
     Returns tokens [B][ngen], per-step timing dicts, flip records."""
     d, B, L = rows.d, rows.B, rows.L
     for r in range(TPn):
@@ -349,6 +351,8 @@ def generate_dev(rows: Rows, hd, ngen, y0, force=None, verify=None):
     tok, _ = hd.read_tokens()
     toks = [[] for _ in range(B)]
     steps, flips = [], []
+    if ylog is not None:
+        ylog.append(np.asarray(y0, np.float32).copy())
     if verify is not None:
         ref = verify.logits(y0)
         flips.append([(int(np.argmax(ref[b])), int(tok[b]), float(np.sort(ref[b])[-1] - np.sort(ref[b])[-2])) for b in range(B)])
@@ -367,6 +371,8 @@ def generate_dev(rows: Rows, hd, ngen, y0, force=None, verify=None):
         tm["step"] = time.time() - t_all
         for b in range(B):
             rows.npast[b] += 1
+        if ylog is not None:
+            ylog.append(d.rmany([(f"Y{L - 1}_0", 0, 4 * B * rp.H)])[0].view(np.float32).reshape(B, rp.H).copy())
         if verify is not None:
             Y = d.rmany([(f"Y{L - 1}_0", 0, 4 * B * rp.H)])[0].view(np.float32).reshape(B, rp.H).copy()
             ref = verify.logits(Y)

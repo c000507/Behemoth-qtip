@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""bf16-checkpoint reference for the loop evaluation (host side, CPU torch, layer-streamed; runs on a big-RAM host, e.g. .229).
+
+Weights: the Devstral-Small-2507 bf16 safetensors (HF layout, e.g. unsloth/Devstral-Small-2507). Compute is fp32 everywhere
+(activations, attention probabilities, KV): this is the highest-fidelity forward of the CHECKPOINT; an HF bf16 forward adds its
+own bf16 activation rounding on top, which is noise, not signal. Two weight variants run in the same pass (weights loaded once
+per layer, two independent activation streams):
+  bf16 : the checkpoint weights as they are
+  fp8  : the weights re-quantised exactly like the engine's prepared shards (verified on the box against
+         /home/ubuntu/work/b18/prepared layer 0: per output channel scale = bf16(max|w| / 224), codes = E4M3FN(bf16(w / scale)),
+         99.98 % of the codes equal, the rest ties), dequantised back to fp32.
+  => (bf16 vs fp8) = the weight-quantisation floor; (fp8 vs device) = what our kernels add on top (fp8 activations, fp8 KV, ...).
+
+usage: loop_ref16.py MODELDIR JOB.json OUTDIR [--L 40] [--threads 32] [--variants bf16,fp8]
+  JOB.json: {"prompts": {name: [ids]}, "conts": {name: {label: [63 ids]}}}
+  for every (prompt, label) the sequence prompt + cont[:63] is run with teacher forcing and the FINAL-NORMED hidden states of the
+  64 positions n-1 .. n+62 (the ones that predict cont[0..63]... i.e. position j predicts the token after prompt + cont[:j])
+  are saved to OUTDIR/<variant>/<name>__<label>.npy ([64, 5120] f32). Logits = hidden @ lm_head^T (loop_eval_ana.py).
+"""
+import json
+import struct
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+H, NQ, NKV, D, EPS, THETA = 5120, 32, 8, 128, 1e-5, 1e9
+G = NQ // NKV
+
+
+class Ckpt:
+    def __init__(self, d):
+        self.d = Path(d)
+        self.idx = json.loads((self.d / "model.safetensors.index.json").read_text())["weight_map"]
+        self.hdr = {}
+        self.mm = {}
+
+    def _open(self, shard):
+        if shard not in self.hdr:
+            p = self.d / shard
+            with open(p, "rb") as f:
+                n = struct.unpack("<Q", f.read(8))[0]
+                self.hdr[shard] = (json.loads(f.read(n)), 8 + n)
+            self.mm[shard] = np.memmap(p, dtype=np.uint8, mode="r")
+        return self.hdr[shard]
+
+    def get(self, name):
+        shard = self.idx[name]
+        hdr, base = self._open(shard)
+        e = hdr[name]
+        a, b = e["data_offsets"]
+        assert e["dtype"] == "BF16", e["dtype"]
+        u = np.frombuffer(self.mm[shard][base + a:base + b], dtype=np.int16).reshape(e["shape"])
+        return torch.from_numpy(u.copy()).view(torch.bfloat16).to(torch.float32)
+
+
+def rms(x, g):
+    return x * torch.rsqrt((x * x).mean(-1, keepdim=True) + EPS) * g
+
+
+def rope_tab(pos):
+    inv = 1.0 / (THETA ** (torch.arange(0, D, 2, dtype=torch.float64) / D))
+    ang = torch.as_tensor(pos, dtype=torch.float64)[:, None] * inv[None, :]
+    c, s = torch.cos(ang).float(), torch.sin(ang).float()
+    return torch.cat([c, c], -1), torch.cat([s, s], -1)
+
+
+def rot(x, cs):                                      # x [T, heads, D] (HF rotate_half convention)
+    c, s = cs
+    x1, x2 = x[..., :D // 2], x[..., D // 2:]
+    return x * c[:, None, :] + torch.cat([-x2, x1], -1) * s[:, None, :]
+
+
+def quant8(w):                                      # w [out, in] fp32 -> fp8-quantised, dequantised fp32
+    bf = lambda t: t.to(torch.bfloat16).to(torch.float32)
+    s = bf(w.abs().amax(1) / 224.0)
+    q = bf(w / s[:, None]).to(torch.float8_e4m3fn).to(torch.float32)
+    return q * s[:, None]
+
+
+def attend(q, k, v, qpos0):
+    """q [Tq, NQ, D], k / v [Tk, NKV, D] (keys at positions 0..Tk-1), queries at qpos0..; causal; fp32."""
+    Tq, Tk = q.shape[0], k.shape[0]
+    kk = k.repeat_interleave(G, 1).permute(1, 0, 2)
+    vv = v.repeat_interleave(G, 1).permute(1, 0, 2)
+    m = torch.arange(Tk)[None, :] <= (qpos0 + torch.arange(Tq))[:, None]
+    o = F.scaled_dot_product_attention(q.permute(1, 0, 2), kk, vv, attn_mask=m)
+    return o.permute(1, 0, 2).reshape(Tq, NQ * D)
+
+
+def layer(W, Hp, Hcs):
+    def qkv(x, pos):
+        xn = rms(x, W["g1"])
+        cs = rope_tab(pos)
+        return (rot((xn @ W["q"].T).view(-1, NQ, D), cs), rot((xn @ W["k"].T).view(-1, NKV, D), cs),
+                (xn @ W["v"].T).view(-1, NKV, D))
+
+    def fin(x, a):
+        h1 = x + a @ W["o"].T
+        hn = rms(h1, W["g2"])
+        return h1 + (F.silu(hn @ W["g"].T) * (hn @ W["u"].T)) @ W["d"].T
+
+    n = Hp.shape[0]
+    q, k, v = qkv(Hp, torch.arange(n))
+    outp = fin(Hp, attend(q, k, v, 0))
+    outc = []
+    for Hc in Hcs:
+        m = Hc.shape[0]
+        qc, kc, vc = qkv(Hc, n + torch.arange(m))
+        outc.append(fin(Hc, attend(qc, torch.cat([k, kc]), torch.cat([v, vc]), n)))
+    return outp, outc
+
+
+def main():
+    a = sys.argv[1:]
+    L, thr, variants = 40, 32, ["bf16", "fp8"]
+    for opt in ("--L", "--threads", "--variants"):
+        if opt in a:
+            i = a.index(opt)
+            val = a[i + 1]
+            del a[i:i + 2]
+            if opt == "--L":
+                L = int(val)
+            elif opt == "--threads":
+                thr = int(val)
+            else:
+                variants = val.split(",")
+    torch.set_num_threads(thr)
+    ck = Ckpt(a[0])
+    job = json.loads(Path(a[1]).read_text())
+    out = Path(a[2])
+    emb = ck.get("model.embed_tokens.weight")
+    st = {}
+    for v in variants:
+        (out / v).mkdir(parents=True, exist_ok=True)
+        for nm, ids in job["prompts"].items():
+            labs = list(job["conts"][nm])
+            st[(v, nm)] = (emb[torch.as_tensor(ids)], {lb: emb[torch.as_tensor(job["conts"][nm][lb])] for lb in labs})
+    del emb
+    t00 = time.time()
+    for l in range(L):
+        t0 = time.time()
+        P = f"model.layers.{l}."
+        raw = {k: ck.get(P + n_) for k, n_ in (("q", "self_attn.q_proj.weight"), ("k", "self_attn.k_proj.weight"),
+                                                ("v", "self_attn.v_proj.weight"), ("o", "self_attn.o_proj.weight"),
+                                                ("g", "mlp.gate_proj.weight"), ("u", "mlp.up_proj.weight"),
+                                                ("d", "mlp.down_proj.weight"))}
+        g1, g2 = ck.get(P + "input_layernorm.weight"), ck.get(P + "post_attention_layernorm.weight")
+        for v in variants:
+            W = {k: (quant8(t) if v == "fp8" else t) for k, t in raw.items()}
+            W["g1"], W["g2"] = g1, g2
+            with torch.no_grad():
+                for nm in job["prompts"]:
+                    Hp, hc = st[(v, nm)]
+                    labs = list(hc)
+                    op, oc = layer(W, Hp, [hc[lb] for lb in labs])
+                    st[(v, nm)] = (op, dict(zip(labs, oc)))
+            del W
+        del raw
+        print(f"layer {l}: {time.time() - t0:.1f} s (total {time.time() - t00:.0f} s)", flush=True)
+    normf = ck.get("model.norm.weight")
+    for (v, nm), (Hp, hc) in st.items():
+        for lb, Hcx in hc.items():
+            rows = torch.cat([Hp[-1:], Hcx])                  # 64 rows: after prompt + cont[:j], j = 0..63
+            np.save(out / v / f"{nm}__{lb}.npy", rms(rows, normf).numpy())
+    print(f"done {time.time() - t00:.0f} s", flush=True)
+
+
+if __name__ == "__main__":
+    main()
