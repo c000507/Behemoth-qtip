@@ -94,6 +94,7 @@ def main():
     ap.add_argument("--cancel", default="", help="i:n,... cancel request i after n content chunks")
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default="model")
+    ap.add_argument("--salt", type=int, default=0, help="shifts the text slices (distinct prompts per invocation: no prefix-cache hits)")
     ap.add_argument("--cpt", type=float, default=3.3, help="characters per token of the corpus")
     a = ap.parse_args()
     corpus = texts(a.text_dir)
@@ -107,7 +108,7 @@ def main():
         for i in range(a.conc):
             body = {"model": a.model, "stream": True, "temperature": 0, "max_tokens": a.max_tokens,
                     "stream_options": {"include_usage": True},
-                    "messages": [{"role": "user", "content": make_prompt(corpus, i, lens[i % len(lens)], a.cpt, rd)}]}
+                    "messages": [{"role": "user", "content": make_prompt(corpus, i, lens[i % len(lens)], a.cpt, rd + a.salt)}]}
             th.append(threading.Thread(target=one, args=(a.url, body, i, res, cancels.get(i))))
         t0 = time.time()
         for t in th:
