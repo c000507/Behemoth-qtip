@@ -488,3 +488,24 @@ the norm weight into the next weights offline would save ~15-20 us per rms; not 
   and block at 1.8 ns / element for two-input ops) are no longer hidden by double buffering: DVE becomes the limit.
 - A cheaper route to the same overlap is per-block software pipelining of A's MLP against B's attention (the two are independent
   within a layer once A's K / V are written), which needs the same SB headroom. Not attempted.
+
+### 10.5 Prefill -> decode handoff over four prompts (tools/handoff_tp.py, PF_SEED / PF_S, B=2 decode after a chained prefill)
+
+Decode-after-prefill logits vs the f64 reference. "current" = `PF_DQ=1` (dequantised K / V attention, this branch); "pre" = `PF_DQ=0`
+(plain kv8 attention, the section 7 path, matches ad8189a). Logs: `<P>_dq{0,1}.hand.log` of the validation session.
+
+| prompt | seed / pos | current logits rel-L2 / top-10 | pre logits rel-L2 / top-10 | current y rel-L2 | pre y rel-L2 |
+|---|---|---|---|---|---|
+| A | 4000 / 2047 | 9.71e-2 / 10 of 10 | 4.15e-2 / 10 of 10 | 8.16e-2 | 6.78e-2 |
+| B | 4000 / 1023 | 5.09e-2 / 9 of 10 | 11.4e-2 / 7 of 10 | 6.05e-2 | 6.93e-2 |
+| C | 4001 / 2047 | 8.42e-2 / 8 of 10 | 10.45e-2 / 8 of 10 | 11.1e-2 | 13.9e-2 |
+| D | 4002 / 1535 | 29.1e-2 / 9 of 10 | 9.26e-2 / 10 of 10 | 8.58e-2 | 8.13e-2 |
+
+(The D row was first reported with the two columns swapped; the logs say `D_dq1` = 29.1e-2, `D_dq0` = 9.26e-2.)
+Top-1 agreement is the same in both builds on every prompt (5/5 on A-C, 4/5 on D in both). The hidden state y is as good as before
+(6-11e-2 against f64 in both builds) on all four prompts, and the decode row matches the prefill row of the same position
+(3.7-9.5e-2 logits). Reading: on A, B and C the two builds differ by prompt noise in both directions (current better on B and C,
+worse on A). D is the one open item: current logits error 29e-2 against 9e-2 with an unchanged y error (8.6e-2) and the prefill
+row of the same position equally off (28e-2), so the error sits in the prefill K / V of that prompt, not in decode; the gap
+between top-1 and top-2 is large there (0.63), so the ranking survives (top-10 9/10). One prompt in four is not enough to call it a
+regression or rule it out; mean logits rel-L2 current 13.1e-2 (8.1e-2 without D) vs pre 8.9e-2. Not investigated further.
