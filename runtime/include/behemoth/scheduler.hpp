@@ -68,6 +68,9 @@ struct SchedulerPolicy {
     size_t prefill_interval = 1;
     size_t max_requests = 256;
     size_t max_queued = 1024;
+    // Requests that may hold KV pages at once (0: unlimited). A queued request that holds none is not started while that many
+    // are running: backends with a fixed number of sequence slots (the direct-NEFF rows) cannot start a request without one.
+    size_t max_running = 0;
 };
 struct CapacityError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -94,6 +97,8 @@ class Scheduler {
     }
     uint64_t submit(std::span<const int> prompt, size_t max_new, SamplingOptions = {});
     void cancel(uint64_t id);
+    // After a failed step whose results are lost: every in-flight request is no longer in flight (the caller then cancels them).
+    void abort_inflight();
     ScheduledBatch schedule();
     void complete(const ScheduledRequest &, int sampled_token = -1, bool eos = false);
     // Speculative decoding support. reserve: make the request's page table cover `tokens` tokens (so draft

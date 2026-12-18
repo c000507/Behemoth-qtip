@@ -1596,7 +1596,9 @@ struct NeuronModel::Impl {
 };
 
 NeuronModel::NeuronModel(const ModelOptions &o) {
-    if (is_glm_prepared(o.model))
+    if (is_direct_requested())
+        backend_ = make_direct_backend(o);
+    else if (is_glm_prepared(o.model))
         backend_ = make_glm_backend(o);
     else if (is_qwen35_prepared(o.model))
         backend_ = make_qwen35_backend(o);
@@ -1642,11 +1644,14 @@ int NeuronModel::max_context() const {
 }
 std::span<const float> NeuronModel::forward(const InferenceBatch &b, bool want_argmax) {
     if (backend_)
-        return backend_->forward(b);
+        return backend_->forward(b, want_argmax);
     return impl_->forward(b, want_argmax);
 }
 bool NeuronModel::device_argmax_used() const { return !backend_ && impl_->device_argmax_used(); }
-int NeuronModel::device_token(size_t logits_row) const { return backend_ ? -1 : impl_->device_token(logits_row); }
+int NeuronModel::device_token(size_t logits_row) const { return backend_ ? backend_->device_token(logits_row) : impl_->device_token(logits_row); }
+bool NeuronModel::device_argmax_default() const { return backend_ && backend_->device_argmax_default(); }
+int NeuronModel::max_sequences() const { return backend_ ? backend_->max_sequences() : 0; }
+bool NeuronModel::recover(const std::string &why) { return backend_ && backend_->recover(why); }
 int NeuronModel::mtp_max_drafts() const { return backend_ ? backend_->mtp_max_drafts() : 0; }
 int NeuronModel::mtp_max_drafts(int requests, int pages) const { return backend_ ? backend_->mtp_max_drafts(requests, pages) : 0; }
 std::vector<int> NeuronModel::mtp_draft(std::span<const int> pages, int position, std::span<const int> next, int want) {

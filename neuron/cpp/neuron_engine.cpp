@@ -108,6 +108,7 @@ struct Engine::Impl {
     mutable std::mutex mutex;
     std::condition_variable cv;
     bool stop = false, failed = false;
+    uint64_t backend_restarts = 0;
     std::map<uint64_t, GenerationCallback> callbacks;
     std::map<uint64_t, std::mt19937_64> rng;
     std::set<uint64_t> cancellations;
@@ -210,6 +211,11 @@ struct Engine::Impl {
         return v ? std::atoi(v) : fallback;
     }
 
+    static SchedulerPolicy scheduler_policy(SchedulerPolicy p, const neuron::NeuronModel &m) {
+        if (const int n = m.max_sequences(); n > 0) // a backend with a fixed number of sequence slots
+            p.max_running = p.max_running ? std::min(p.max_running, size_t(n)) : size_t(n);
+        return p;
+    }
     static neuron::ModelOptions neuron_options(const RuntimeOptions &o) {
         neuron::ModelOptions m;
         m.model = o.model;
@@ -228,7 +234,7 @@ struct Engine::Impl {
         return m;
     }
     explicit Impl(const RuntimeOptions &o)
-        : model(neuron_options(o)), scheduler(model.cache_pages(), o.token_budget, o.prefill_chunk, o.scheduler, model.vocab()),
+        : model(neuron_options(o)), scheduler(model.cache_pages(), o.token_budget, o.prefill_chunk, scheduler_policy(o.scheduler, model), model.vocab()),
           eos(model.eos().begin(), model.eos().end()), max_context(size_t(model.max_context())) {
         max_rows = model.max_decode_rows();
         spec_tokens = std::min(env_int("BEHEMOTH_NEURON_SPEC_TOKENS", 7), max_rows - 1);
@@ -834,10 +840,9 @@ struct Engine::Impl {
                 // Device argmax fast path: every sampled row must be unconstrained greedy (the drafts are verified by
                 // greedy comparison, so they qualify); the head graph then returns per-row (max, argmax) and the host
                 // only merges the two ranks' candidates.
-                bool greedy_step = false; // default OFF (docs); BEHEMOTH_NEURON_DEVICE_ARGMAX=1 enables
+                bool greedy_step = model.device_argmax_default(); // default OFF for the Llama graphs (docs); BEHEMOTH_NEURON_DEVICE_ARGMAX=1 enables
                 if (const char *da = std::getenv("BEHEMOTH_NEURON_DEVICE_ARGMAX"))
-                    if (da[0] == '1')
-                        greedy_step = true;
+                    greedy_step = da[0] == '1';
                 for (size_t i = 0; i < step.requests.size(); ++i) {
                     if (!step.requests[i].sample)
                         continue;
@@ -1054,6 +1059,34 @@ struct Engine::Impl {
                     if (scheduler.request(request.id).done)
                         forget(request.id);
             } catch (const std::exception &error) {
+                // a backend that can restart itself (direct-NEFF worker): fail the requests of this engine (their device state is
+                // gone) and carry on with a clean backend; otherwise fatal
+                std::cerr << "engine step failed: " << error.what() << std::endl;
+                bool recovered = false;
+                try {
+                    recovered = model.recover(error.what());
+                } catch (const std::exception &again) {
+                    std::cerr << "backend restart failed: " << again.what() << std::endl;
+                }
+                if (recovered) {
+                    std::vector<std::pair<GenerationCallback, GenerationEvent>> errors;
+                    {
+                        std::lock_guard lock(mutex);
+                        scheduler.abort_inflight();
+                        std::vector<uint64_t> ids;
+                        for (const auto &[id, cb] : callbacks)
+                            ids.push_back(id);
+                        for (const uint64_t id : ids) {
+                            if (!scheduler.request(id).done)
+                                scheduler.cancel(id);
+                            errors.push_back({callbacks.at(id), {id, -1, true, "error", error.what()}});
+                            forget(id);
+                        }
+                        ++backend_restarts;
+                    }
+                    deliver(errors);
+                    continue;
+                }
                 // fatal: /health turns 503 and the orchestrator replaces the server, so say why
                 std::cerr << "engine step failed, engine stopped: " << error.what() << std::endl;
                 std::vector<std::pair<GenerationCallback, GenerationEvent>> errors;
@@ -1157,6 +1190,7 @@ nlohmann::json Engine::metrics() const {
             {"itl_ms_p50", percentile(impl_->itl, .5)},
             {"itl_ms_p95", percentile(impl_->itl, .95)},
             {"last_step", impl_->last_profile},
+            {"backend_restarts", impl_->backend_restarts},
             {"structured_output", {{"requests", impl_->constrained_requests},
                                    {"tokens", impl_->constrained_tokens.load()},
                                    {"mask_fallbacks", impl_->constraint_fallbacks.load()},

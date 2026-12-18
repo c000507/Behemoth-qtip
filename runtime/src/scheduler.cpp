@@ -95,6 +95,12 @@ void Scheduler::cancel(uint64_t id) {
     r.done = true;
     r.reason = "cancelled";
 }
+void Scheduler::abort_inflight() {
+    for (auto &[id, r] : requests_) {
+        (void)id;
+        r.inflight = false;
+    }
+}
 void Scheduler::erase(uint64_t id) {
     auto &r = requests_.at(id);
     if (!r.done || r.inflight || r.restoring)
@@ -156,10 +162,19 @@ ScheduledBatch Scheduler::schedule() {
         }
     } else
         steps_since_prefill_ = policy_.prefill_interval; // next mixed step may prefill at once
+    size_t running = 0; // requests holding pages (a retained finished one is retired by the engine before the next schedule())
+    if (policy_.max_running)
+        for (const auto &[id, r] : requests_) {
+            (void)id;
+            running += size_t(!r.done && !r.pages.empty());
+        }
     auto append = [&](uint64_t id, bool is_decode) {
         auto &r = requests_.at(id);
         if (r.done || r.inflight || batch.tokens == token_budget_ ||
             batch.requests.size() >= policy_.max_requests)
+            return;
+        const bool starts = policy_.max_running && r.pages.empty();
+        if (starts && running >= policy_.max_running)
             return;
         size_t count = std::min({r.history.size() - r.cached, token_budget_ - batch.tokens,
                                  is_decode ? size_t(1) : std::min(chunk_, prefill_cap - prefill_tokens)});
@@ -203,6 +218,7 @@ ScheduledBatch Scheduler::schedule() {
             if (victim->first == id)
                 return;
         }
+        running += size_t(starts);
         batch.requests.push_back({id, r.cached, count, r.cached + count == r.history.size()});
         batch.tokens += count;
         if (!is_decode)

@@ -7,6 +7,8 @@
 #   prefix_state_test    the prefix cache of recurrent models (state snapshots) on the fake model in recurrent mode (runs it)
 #   glm_model_test       the GLM-5.3 runtime (glm_model.cpp itself) on a host-only fake Neuron runtime (fake_nrt/): launch
 #                        plan, residual ping-pong, page tables, KDA slots / spill / restore / drop, buckets, head rows (runs it)
+#   direct_engine_test   the direct-NEFF backend (direct_model.cpp + tools/direct_worker.py --fake) behind the real engine:
+#                        row allocation, chunked prompts, greedy device tokens vs the logits path, cancellation, leaks, restart (runs it)
 #   neuron_server_fake   the HTTP server (runtime/src/server.cpp + llama_text.cpp) on the fake model, for curl tests
 #                        against a real tokenizer:  BEHEMOTH_NEURON_NEFF_DIR=/tmp neuron_server_fake --model DIR
 #   structured_bench     mask exactness and per-token constraint cost on a checkpoint's BPE vocabulary:
@@ -24,7 +26,7 @@ TEXT="$R/src/reasoning.cpp $R/src/protocol.cpp $R/src/gbnf.cpp $R/src/json_schem
 FLAGS="-std=c++20 -O2 -fopenmp -pthread -Wall -I$R/include -I$ROOT/third_party -I$ROOT/glm53/include -DBOOST_ERROR_CODE_HEADER_ONLY"
 for f in $CORE $TEXT "$ROOT/neuron/cpp/neuron_engine.cpp" "$ROOT/neuron/cpp/fake_model.cpp" "$ROOT/neuron/cpp/neuron_engine_test.cpp" "$ROOT/neuron/cpp/prefix_state_test.cpp" "$ROOT/neuron/cpp/inkling_tools_test.cpp" \
          "$R/src/server.cpp" "$R/src/sorted_layout.cpp" "$R/src/reference_block.cpp" "$ROOT/glm53/src/tokenizer.cpp" \
-         "$ROOT/glm53/src/config.cpp" "$ROOT/neuron/cpp/llama_text.cpp" "$R/tools/structured_bench.cpp"; do
+         "$ROOT/glm53/src/config.cpp" "$ROOT/neuron/cpp/llama_text.cpp" "$R/tools/structured_bench.cpp" "$ROOT/neuron/cpp/direct_model.cpp" "$ROOT/neuron/cpp/direct_only_model.cpp" "$ROOT/neuron/cpp/neuron_engine_cli.cpp"; do
   g++ $FLAGS -c "$f" -o "$OUT/srv/$(basename "$f" .cpp).o" &
 done
 # glm_model.cpp against the fake runtime headers (fake_nrt/nrt/nrt.h), in its own object directory
@@ -41,11 +43,14 @@ g++ $FLAGS $O/inkling_tools_test.o $LIB -o "$OUT/inkling_tools_test"
 g++ $FLAGS "$OUT/glm/glm_model_test.o" "$OUT/glm/glm_model.o" "$OUT/glm/fake_nrt.o" -o "$OUT/glm_model_test"
 g++ $FLAGS $O/server.o $O/sorted_layout.o $O/reference_block.o $O/tokenizer.o $O/config.o $O/llama_text.o \
     $O/neuron_engine.o $O/fake_model.o $LIB -lpcre2-8 -o "$OUT/neuron_server_fake"
+# the direct-NEFF backend (direct_model.cpp) behind the real engine, driven by tools/direct_worker.py --fake (no libnrt)
+g++ $FLAGS $O/neuron_engine_cli.o $O/neuron_engine.o $O/direct_model.o $O/direct_only_model.o $LIB -o "$OUT/neuron_engine_cli_direct"
 g++ $FLAGS $O/structured_bench.o $O/tokenizer.o $O/config.o $O/llama_text.o $LIB -lpcre2-8 -o "$OUT/structured_bench"
 echo built "$OUT/neuron_engine_test" "$OUT/neuron_server_fake" "$OUT/structured_bench"
 "$OUT/neuron_engine_test"
 "$OUT/prefix_state_test"
 "$OUT/inkling_tools_test"
 "$OUT/glm_model_test"
+python3 "$ROOT/neuron/tests/direct_engine_test.py" "$OUT/neuron_engine_cli_direct"
 "$ROOT/neuron/cpp/request_metrics_test.sh" "$OUT"
 "$ROOT/neuron/cpp/qwen_tools_test.sh" "$OUT"

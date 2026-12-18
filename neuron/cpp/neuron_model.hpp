@@ -38,6 +38,18 @@ class Backend {
     virtual int max_context() const = 0;
     virtual std::span<const float> forward(const behemoth::InferenceBatch &) = 0;
     virtual nlohmann::json last_profile() const = 0;
+    // Device-side greedy sampling (direct-NEFF backend, direct_model.cpp): when want_argmax the backend may return no logits and
+    // answer device_token(sampled row) >= 0 instead (the engine passes it only for steps whose sampled rows are all unconstrained
+    // greedy). Default: no device tokens.
+    virtual std::span<const float> forward(const behemoth::InferenceBatch &b, bool want_argmax) { (void)want_argmax; return forward(b); }
+    virtual int device_token(size_t) const { return -1; }
+    virtual bool device_argmax_default() const { return false; } // the engine asks for device tokens without BEHEMOTH_NEURON_DEVICE_ARGMAX=1
+    // Concurrent sequences the backend can hold (0: unlimited, the page pool is the limit). The scheduler then starts no more
+    // requests than that (SchedulerPolicy::max_running).
+    virtual int max_sequences() const { return 0; }
+    // After a forward() threw: restart the backend cleanly (all sequences are lost; the engine fails the in-flight requests and
+    // goes on). false: not recoverable, the engine stops (/health 503) as before.
+    virtual bool recover(const std::string &) { return false; }
     // MTP speculative decoding (qwen35_model.cpp): 0 / {} for backends without it
     virtual int mtp_max_drafts() const { return 0; }
     virtual int mtp_max_drafts(int, int) const { return 0; } // per request, in a step of n decode requests at a page count
@@ -65,6 +77,9 @@ std::unique_ptr<Backend> make_qwen35_backend(const ModelOptions &);
 // options.model is an Inkling 2 Mini prepared directory (prepared.json written by neuron/inkling_prepare.py): inkling_model.cpp.
 bool is_inkling_prepared(const std::filesystem::path &);
 std::unique_ptr<Backend> make_inkling_backend(const ModelOptions &);
+// BEHEMOTH_NEURON_DIRECT_CMD set: the direct-NEFF decode / prefill path (tools/direct_worker.py) as a backend: direct_model.cpp.
+bool is_direct_requested();
+std::unique_ptr<Backend> make_direct_backend(const ModelOptions &);
 
 class NeuronModel {
     struct Impl;
@@ -90,6 +105,9 @@ class NeuronModel {
     std::span<const float> forward(const behemoth::InferenceBatch &, bool want_argmax = false);
     bool device_argmax_used() const;
     int device_token(size_t logits_row) const;
+    bool device_argmax_default() const; // Backend::device_argmax_default
+    int max_sequences() const;          // Backend::max_sequences (0: unlimited)
+    bool recover(const std::string &why); // Backend::recover
     nlohmann::json last_profile() const;
     // MTP speculative decoding by the checkpoint's own draft head (Qwen3.5; docs/neuron-qwen397-mtp.md): the largest number of
     // drafts a verify step takes (0: none), and after the sampling of a step that was one decode request at `position` whose

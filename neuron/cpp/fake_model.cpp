@@ -103,6 +103,9 @@ void NeuronModel::kv_restore(std::span<const int> host, std::span<const int> dev
         std::memcpy(impl_->kv.data() + size_t(device[i]) * 16, arena + size_t(host[i]) * kv_page_bytes(), kv_page_bytes());
 }
 
+bool NeuronModel::device_argmax_default() const { return false; }
+int NeuronModel::max_sequences() const { return 0; }
+bool NeuronModel::recover(const std::string &) { return false; }
 bool NeuronModel::device_argmax_used() const { return false; }
 int NeuronModel::device_token(size_t) const { return -1; }
 int NeuronModel::mtp_max_drafts() const { return 0; }

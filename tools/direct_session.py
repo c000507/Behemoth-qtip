@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Direct-NEFF serving session: the row / request-level operations the engine adapter needs, on top of the combined
+prefill + decode + head plan (tools/loop_tp.py `build --serve`, docs/neuron-engine-integration.md).
+
+  DirectSession  real device (box only): one neffchain daemon, ONE weight copy, B decode rows of S slots each.
+  FakeSession    host-only stand-in with the same interface (deterministic tokens from the row's token history); used to test
+                 the worker protocol, the C++ backend and the engine without a device.
+
+Row model (all state is per row b in 0..B-1; the C++ backend owns the row <-> request mapping):
+  prefill(row, tokens)   whole prompt of a request into its row: chained 128-row blocks, device cache copy into the row,
+                         npast[row] = len(tokens), hidden state of the last prompt token kept for head()
+  head(rows, logits)     first token of freshly prefilled rows: device head on their last-token hidden states
+  decode(feeds, logits)  one step for ALL rows; feeds = {row: token fed at position npast[row]}; only those rows advance. Rows
+                         not in feeds run a dummy token: the device appends at slot npast (its own row), which the next real
+                         step of that row overwrites before the mask admits it, so an idle row is unaffected.
+  free(row)              npast[row] = 0 (the cache bytes stay; the next prefill copies over the whole row)
+Both head and decode return ([token per requested row], logits [n, V] f32 or None).
+"""
+import time
+from pathlib import Path
+
+import numpy as np
+
+TPn = 2
+
+
+class SessionError(RuntimeError):
+    pass
+
+
+class FakeSession:
+    """Deterministic fake: the token after a row's history h is mix(h) % vocab (a function of the WHOLE row history, so a
+    row mix-up, a wrong position or a missed append changes the stream). logits: peaked at that token."""
+
+    def __init__(self, B=4, S=2048, vocab=131072, eos=(2,), **_):
+        self.B, self.S, self.V, self.eos = B, S, vocab, list(eos)
+        self.hist = [None] * B
+        self.npast = [0] * B
+        self.step_ms = 0.0
+
+    @staticmethod
+    def mix(hist):
+        h = 1469598103934665603
+        for t in hist:
+            h = ((h ^ (int(t) + 1)) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+            h ^= h >> 29
+        return h
+
+    def nxt(self, row):
+        return int(self.mix(self.hist[row]) % (self.V - 3)) + 3          # never a special id (0..2)
+
+    def _out(self, rows, logits):
+        toks = [self.nxt(r) for r in rows]
+        lg = None
+        if logits:
+            lg = np.zeros((len(rows), self.V), np.float32)
+            for i, r in enumerate(rows):
+                rng = np.random.default_rng(self.mix(self.hist[r]) & 0xFFFFFFFF)
+                lg[i] = rng.random(self.V, dtype=np.float32)
+                lg[i, toks[i]] = 4.0
+        return toks, lg
+
+    def prefill(self, row, tokens):
+        if not 0 < len(tokens) < self.S:
+            raise SessionError("prompt length")
+        self.hist[row] = list(tokens)
+        self.npast[row] = len(tokens)
+        return {"prefill_dev": 0.0, "host_in": 0.0, "copy": 0.0}
+
+    def head(self, rows, logits=False):
+        return self._out(rows, logits)
+
+    def decode(self, feeds, logits=False):
+        if self.step_ms:
+            time.sleep(self.step_ms / 1e3)
+        for r, t in feeds.items():
+            if self.hist[r] is None or len(self.hist[r]) != self.npast[r]:
+                raise SessionError(f"decode on row {r} without a prefilled history")
+            self.hist[r].append(int(t))
+            self.npast[r] += 1
+        rows = list(feeds)
+        return self._out(rows, logits)
+
+    def free(self, row):
+        self.hist[row] = None
+        self.npast[row] = 0
+
+    def close(self):
+        pass
+
+
+class DirectSession:
+    def __init__(self, plan, B, S, L, K, NB, workdir, log=print):
+        import loop_box as lb
+        import loop_head as lh
+        import prefill_kv8 as k8m
+        import prefill_prep as pp
+        import prefill_stream as ps
+        import real_prep as rp
+        import json
+        self.lb, self.rp, self.log = lb, rp, log
+        self.B, self.S, self.L, self.K, self.NB = B, S, L, K, NB
+        self.V = 2 * lh.NV
+        c = lb.dec_cfg(B, S, True)
+        self.head_emb = lb.Head(lm=False)
+        lb.OUT.mkdir(parents=True, exist_ok=True)
+        self.d = lb.Daemon(Path(plan), lb.OUT / "daemon_serve.log")
+        log("daemon ready (prefill + decode + head NEFFs loaded)")
+        t0 = time.time()
+        lb.stream_dec_weights(self.d, c, L, B)
+        log(f"weights streamed {time.time() - t0:.1f} s")
+        for r in range(TPn):
+            self.d.w(f"PFMASK_r{r}", k8m.causal_mask_q())
+            self.d.w(f"PFSEL_r{r}", k8m.sel8_const(lb.NKV))
+        for b in range(NB):
+            cs = ps.rope_cs(pp.cfg(128 * b))
+            self.d.wmany([(f"CS{b}_r{r}", cs, 0) for r in range(TPn)])
+        self.hd = lh.HeadDev(self.d, B)
+        log("head weights to device %.1f s" % self.hd.load())
+        self.rows = lb.Rows(self.d, c, L, B, S, self.head_emb)
+        si_f = Path(plan).parent / "si.json"
+        self.rows.si = {(k if k == "bytes" else int(k)): v for k, v in json.loads(si_f.read_text()).items()}
+        self.has_logits_head = "mark h2" in Path(plan).read_text()
+        self.y0 = np.zeros((B, rp.H), np.float32)
+        self.npast = self.rows.npast
+        self.ng = L // K
+        self.H = rp.H
+
+    # -- prompt -> row
+    def prefill(self, row, tokens):
+        lb, rp, d = self.lb, self.rp, self.d
+        n = len(tokens)
+        nb = -(-n // 128)
+        if not (0 < n < self.S and nb <= self.NB):
+            raise SessionError(f"prompt of {n} tokens does not fit (S={self.S}, NB={self.NB})")
+        padded = np.zeros(nb * 128, np.int64)
+        padded[:n] = tokens
+        t0 = time.time()
+        emb = self.head_emb.embed(padded)
+        d.wmany([(f"X{bb}_r{r}", emb[128 * bb:128 * bb + 128], 0) for bb in range(nb) for r in range(TPn)])
+        t_in = time.time() - t0
+        us = d.run("pb0", f"pb{nb}")
+        ylast = d.rmany([(f"YG{self.ng - 1}_r0", 0, 4 * 128 * self.H)])[0].view(np.float32).reshape(128, self.H)
+        self.y0[row] = ylast[(n - 1) % 128]
+        t0 = time.time()
+        d.run(f"cp{row}a", f"cp{row}b")
+        self.npast[row] = n
+        return {"prefill_dev": us / 1e6, "host_in": t_in, "copy": time.time() - t0}
+
+    def _read(self, rows, logits):
+        toks, _ = self.hd.read_tokens()
+        lg = None
+        if logits:
+            full = self.hd.read_logits()
+            lg = full[list(rows)]
+        return [int(toks[r]) for r in rows], lg
+
+    def head(self, rows, logits=False):
+        """device head over the stored last-prompt-token hidden states y0 of `rows`."""
+        for r in range(TPn):
+            self.d.w(f"Y{self.L - 1}_{r}", self.y0)
+        self.d.run("d1", "h2" if logits else "h1")
+        return self._read(rows, logits)
+
+    def decode(self, feeds, logits=False):
+        rows_, B = self.rows, self.B
+        feed = [0] * B
+        for r, t in feeds.items():
+            feed[r] = int(t)
+        for r in feeds:
+            if self.npast[r] + 1 >= self.S:
+                raise SessionError(f"row {r} is full (npast {self.npast[r]}, S {self.S})")
+        rows_.write_inputs(feed)
+        self.d.run("d0", "h2" if logits else "h1")
+        out = self._read(list(feeds), logits)
+        for r in feeds:
+            self.npast[r] += 1
+        return out
+
+    def free(self, row):
+        self.npast[row] = 0
+
+    def close(self):
+        self.d.close()
