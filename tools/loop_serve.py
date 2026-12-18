@@ -56,7 +56,7 @@ def run_serve(job):
             toks = json.loads((tokdir / f"{nm}.json").read_text())
             n = len(toks)
             nb = -(-n // 128)
-            assert nb <= NB and n + job["ngen"] + 1 < S, (nm, n)
+            assert nb <= NB and n + jb.get("ngen", job["ngen"]) + 1 < S, (nm, n)
             padded = np.zeros(nb * 128, np.int64)
             padded[:n] = toks
             padded[n:] = toks[-1]
@@ -79,7 +79,7 @@ def run_serve(job):
                 f"cache copy to row {b}: {t_cp * 1e3:.0f} ms")
         t_pf = time.time() - t_req
         t0 = time.time()
-        toks, steps, flips = lb.generate_dev(rows, hd, job["ngen"], y0, None, verify=head if jb.get("verify") else None)
+        toks, steps, flips = lb.generate_dev(rows, hd, jb.get("ngen", job["ngen"]), y0, None, verify=head if jb.get("verify") else None)
         wall = time.time() - t0
         od = lb.OUT / jb["name"]
         od.mkdir(parents=True, exist_ok=True)

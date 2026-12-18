@@ -1,8 +1,11 @@
 # Autoregressive loop on the direct NEFF path (Devstral 24B fp8, trn1.2xlarge, TP2)
 
-Branch `neff-loop` (off `neff-prefill256b` a110a88). Session 2026-12-18, box i-0adbefb8af607c610. Every number below is
-tagged MEASURED (device or box CPU, this session) or ESTIMATED. Raw logs live only on the box
-(`/home/ubuntu/work/loopdata`, `/home/ubuntu/work/loop/<run>/`); the metrics files are copied into this doc.
+Branch `neff-loop` (off `neff-prefill256b` a110a88), sections 1-7; branch `neff-devloop` (off `neff-loop`), sections 8-13
+(the host is gone from the per-token path: device KV append, device head, one process for prefill + decode + head).
+Session 2026-12-18, box i-0adbefb8af607c610. Every number below is tagged MEASURED (device or box CPU, this session) or
+ESTIMATED. Raw logs live only on the box (`/home/ubuntu/work/loopdata`, `/home/ubuntu/work/loop/<run>/`); the metrics files
+are copied into this doc. Sections 4 and 6 describe the loop AS BUILT on `neff-loop` (host head + host append); section 13
+says what of section 6 is now closed.
 
 ## 1. What was built
 
@@ -145,7 +148,7 @@ S-1), cost ~negligible, but needs address-from-data (see 6).
 - Reference run (CPU, 1176 s for 9 sequences) is the f32 re-implementation of `real_prep.forward_seq`; it was cross-checked
   only through the independent engine (R vs E top-1 0.95-1.00), not against HF.
 
-## 6. Still missing for serving
+## 6. Still missing for serving (as of branch neff-loop; items 1-3 are closed on neff-devloop, see section 13)
 
 1. Device-side append (or indexed DMA) instead of the host read-modify-write: 0.3 s/step today. Position-as-data was solved by
    masking, but the append address is still an immediate in the NEFF; the host copy is the stand-in.
@@ -172,3 +175,157 @@ S-1), cost ~negligible, but needs address-from-data (see 6).
   self-test (an ACT use moved right behind its producer must be detected). Not covered: PE/ACT -> DVE data hazards, PSUM banks,
   DMA semaphores, the `vdir` direct waits' correctness beyond DVE-order (dropping a vdir wait is mostly NOT detected, 3 of 40
   mutations in decode, 0 of 40 in prefill, because those waits order cross-engine data, not DVE order).
+
+
+## 8. Device KV append (branch neff-devloop) - MEASURED
+
+**Mechanism.** The destination of a `PSEUDO_DMA_DIRECT2D` can be "table entry + byte offset in a Pool register"
+(destination marker byte `0x28` = ADDR_TBL | OFFSET_REG; low 32 bits = register number, bits 32.. = table index). The register is loaded by
+Pool `op206` (PSEUDO_TENSOR_LOAD: register <- the u32 at an SB address, partition 0). Found by compiling jax `dynamic_update_slice`
+(row write and a strided 1-byte column write) with neuronx-cc on the box (offline oracle only; the emitter is ours) and decoding
+the Pool stream; reproduced and device-verified with `tools/dynappend_probe.py` (K^T column at a data-dependent `tt`, 512 B V row
+at `tok * 512` through a register ALU op `op168`; exact, rest of the tensor untouched, at three different positions).
+In `batch_stream` (`Cfg.dapp`, needs `pmask`) the per-step input `aoff` ([1, 4 * B] u32 byte offsets: K | V | SK | SV per row, computed by
+the host in microseconds) is DMA'd to SB once per layer, and per row and layer 4 DMAs (K^T column over the 4 kv heads, V row,
+SK, SV) write the new token's fp8 codes / scales at the row's real slot `n_past` (one Pool register reload before each). The mask is
+now valid for keys `0..n_past`; the "always append at slot S-1" special case and the 295 ms host read-modify-write are gone.
+The default (non-`dapp`) streams are byte-identical (stream hashes).
+
+Device rules found:
+- no bound check (byte 39 of the DMA = 0): an out-of-range offset is an out-of-bounds write, so the host must keep `n_past < S`.
+  With the oracle's bound-check byte (`0x80 | reg`) our container fails to load ("Failed to add dst bound check for pseudo dma
+  direct 2d (scalar DGE)"); not pursued. The `op218` extension the compiler emits after the DMA is not needed when the check is off.
+- an `op218` slot is 64 bytes in the stream (32 B instruction + 32 B pad); writing it as 32 B shifts every later Pool instruction
+  and gives `NRT_EXEC_HW_ERR_DMA_ABORT` (1203) or 1004 (my first two failed runs).
+- registers 60..63 work; the register value is consumed in Pool program order, so one register per array is reloaded before each DMA.
+- cost: one K = 5 graph, zero weights, 30 runs: 6.51 ms (host-append graph) vs 6.40 ms (device append) - no measurable cost.
+
+Verification against the host-append path (2 rows, 4 real prompts, positions 224 / 704 / 1312 / 1952; step 1 of each job):
+
+| compared | result |
+|---|---|
+| the new token's K column, V row, SK, SV at slot `n_past`, layer 0, both ranks | **bitwise equal** (all 4 arrays x 2 ranks x 2 jobs) |
+| same at layer 1 | equal for the wiki_b / code_cpp job, differs (36-234 of 1024 bytes) for wiki_a / code_py |
+| same at layers 20 / 39 | differ (20-50 % of the bytes) |
+| tokens, mix_ac (wiki_a + code_py rows), 24 steps | 24 / 24 equal, both rows |
+| tokens, 4 prompts x 64 (dapp + host head vs the old host-append + host head) | exact-match prefix 64 / 9 / 64 / 14 (wiki_a / wiki_b / code_py / code_cpp) |
+
+Reading: the address arithmetic is exact (layer 0 depends only on the embedding, so its cache entry must be bitwise equal and is). From
+layer 1 on, the attention sums the same keys in a different order (the new token sits in its natural chunk position instead of the
+last slot), which changes f32 rounding at the 1e-7 level; fp8 requantisation of activations then amplifies it (a flipped code is 6 % of
+a value), so deeper-layer cache entries and then logits differ at the 1e-2 level (same size as the host-vs-device noise measured in
+section 3). The two token streams are therefore NOT bitwise comparable; the divergences (wiki_b step 9, code_cpp step 14) are the same
+near-tie prompts that already diverged from the engine in section 3 (their reference gaps are 0.01-0.3). Bitwise equal streams are only
+expected when `n_past = S - 1` (same address, same order). Rows stay independent: B = 2 / 4 / 8 give the same tokens for every row (section 10).
+
+## 9. Device head (branch neff-devloop) - MEASURED
+
+`Cfg.head` (`tools/batch_stream.py`, `emit_head`): a separate graph per core, fed with the last layer's output `Y` (the all-reduced
+hidden state, identical on both cores): final rms norm (gain tile) -> fp8 quantisation -> lm_head shard (65,536 vocab rows of this core,
+fp8 `[5120, 65536]` = 335.5 MB/core + 0.26 MB column scales, weights-moving through the same SB ring, 22 column groups of 3072) ->
+logits `acc * act_scale * ws[col]` with the rows on partitions -> per group max and the index of the maximum, combined over the groups
+on the DVE. Argmax without a compare ALU op (IS_EQ & co. are stubs on the DVE): `max(1 + 2^30 * (y - max), 0)` is exactly 1 at the
+maximum and 0 one f32 ulp below, times the 1-based column index, max-reduced (ties: highest index). Output per core: (max logit,
+1-based shard index) per row; the host compares the two cores' maxima (2 reads of 16 B) and adds the vocab offset. The embedding lookup of
+the returned token stays on the host. lm_head weights: bf16 from the engine's safetensors quantised on the box
+(`tools/loop_head.py prep`, per vocab row scale max|w| / 224, E4M3 codes, 10 s).
+
+Accuracy against the host f32 head over the bf16 weights (`loop_head.py test`, `generate_dev(verify=)`):
+
+| test | result |
+|---|---|
+| 4 real last-prompt hidden states + 6 scaled / noised variants (20 row-cases), full logits read back | device argmax == host argmax == argmax of the read-back device logits, 20 / 20; logits rel-L2 vs host 1.6e-2 .. 5.0e-2 |
+| free-running generation, 4 prompts x 64 steps (+ first token), host head applied to the SAME device hidden state at every step (rows are duplicates, counted once) | 1 flip in 260 decisions: wiki_b step 7, host top-2 gap 0.013 logits (device picked the runner-up); 0 flips for wiki_a / code_py / code_cpp |
+| free-running generation, 192 / 192 / 192 / 90 steps (wiki_a / wiki_b / code_py / code_cpp; the same check on the device hidden state at every step; 666 decisions, 2 duplicate rows counted once) | **4 flips in 666 decisions (0.6 %)**: wiki_b steps 7 and 118, code_py step 165, code_cpp step 68; host top-2 gaps 0.013 / 0.027 / 0.0085 / 0.0105 logits (in each flip the device picked the host's runner-up). 0 flips in the 657 decisions with a host gap >= 0.027; of the 9 decisions with gap < 0.05, 4 flipped |
+
+So a flip needs a near-tie below 0.03 logits (fp8 weights and activations: the logits error of the head is ~2-5 % of the norm, sections above). After a flip the
+stream continues from the device's token (a different, equally plausible continuation); the greedy stream of the device head is therefore NOT guaranteed
+token-identical to a host f32 head on long generations, but identical in 99.4 % of decisions and always where the model is not within ~0.03 logits of a tie.
+
+Timing (device only, 35 runs per session, B = 2 / 4 / 8): head 1.42 / 1.46 / 1.43 ms (weights stream 335 MB per core in ~1.3 ms; launch ~0.1 ms). The
+old host head was 197 ms per step.
+
+## 10. End-to-end step and comparison with the engine (MEASURED, same box session, no soak)
+
+Setup: S = 2048 capacity per NEFF (every step attends all 2048 slots, masked), prompts 224 / 704 / 1312 / 1952 tokens, 64 greedy tokens, caches
+produced by the device prefill in the same process (section 11). One `run d0 h1` = 8 launches of K = 5 layers (both cores in parallel,
+in-graph all-reduce, device append) + 1 head launch. "step" = wall time of one decode step as seen by the host: write the step inputs
+(embedding rows, rope tables, key masks, append offsets: ONE 108 KB buffer per core, 2 transfers), run, read the two 16 B results.
+
+| B (streams) | host in | layers (d0->d1) | head | run d0->h1 | read | **step** | per stream | tokens/s per stream | aggregate tokens/s |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | 0.90 ms | 51.24 ms | 1.42 ms | 52.84 ms | 0.20 ms | **54.0 ms** | 27.0 ms | 18.5 | 37.0 |
+| 4 | 1.52 ms | 54.55 ms | 1.46 ms | 56.28 ms | 0.26 ms | **58.1 ms** | 14.5 ms | 17.2 | 68.8 |
+| 8 | 2.76 ms | 60.98 ms | 1.43 ms | 62.67 ms | 0.21 ms | **65.7 ms** | 8.2 ms | 15.2 | 121.8 |
+
+Engine, same session, same prompts, `BEHEMOTH_NEURON_SPEC_TOKENS=0`, greedy (its own timers; includes its device head, sampling, scheduler):
+
+| | B = 1 (sequential) | 4 requests concurrent |
+|---|---|---|
+| decode step | itl p50 56.9 ms (p95 57.6), layers 39.3 + head 14.5 (13.3 of it = queued layer drain) | itl p50 69.5 ms (p95 191 ms, prefill interleaved) |
+| tokens/s per stream | 17.6 | ~14.4 (4 / 69.5 ms) |
+| aggregate | 17.6 | ~57.6 |
+| TTFT (224 / 704 / 1312 / 1952) | 172 / 361 / 723 / 965 ms | 271 / 1078 / 2338 / 2749 ms |
+| direct path TTFT, prefill device only | 132 / 400 / 741 / 1090 ms (+ 11 ms cache copy + 32-253 ms host embedding/transfer of the prompt) | |
+
+So per stream the direct path at B = 2 runs 18.5 tokens/s vs the engine's 17.6 at B = 1 (1.05x), and at B = 4 17.2 vs the engine's ~14.4 with 4 concurrent
+requests (58.1 ms vs 69.5 ms per step of 4 streams; aggregate 68.8 vs ~57.6 tokens/s, 1.2x); at B = 8 there is no engine number. What each includes:
+ours = device layers + device append + device head + all host work of a step (embedding gather on the host, 2 writes, 1 run, 2 reads); greedy only,
+no scheduler, fixed S = 2048 context, no EOS / stop handling. The engine = everything (paged KV, sampling, scheduler, speculation off). The honest
+comparison is therefore "same device work, no serving logic"; the engine's B = 1 step has a 13.3 ms head drain (engine `head_read_ms` 13.3 of `head_ms` 14.5 = draining the queued layer launches, AGENTS item 53).
+Not measured: B = 1 on the direct path (the B = 2 graph is nearly the same speed: 52.9 vs engine 56.9 ms/step), B = 16, a context other than 2048.
+
+Batch invariance (MEASURED): every row of the B = 4 (4 different prompts) and B = 8 (the same 4 prompts twice) runs produced the same 64 tokens as
+the corresponding duplicated-prompt B = 2 run (12 of 12 rows).
+
+Where the time goes at B = 2 (MEASURED): device 52.84 (layers 51.24 incl. the device append + head 1.42 + a few us of launch gap) + host 1.1 = 54.0. The host part is
+2 `w` commands (file round trip through /dev/shm, 0.9 ms) + 2 `r` commands (0.2 ms); it grows with B because the key mask is `B x 2048` f32.
+
+## 11. One process for prefill + decode + head - MEASURED
+
+Why the earlier flow needed a restart: the prefill and decode graphs were launched from two plans, each with its own buffers for the weights
+(11.1 GB per core: per layer wcat 15.7 + wo 10.5 + wg/wu/wd 3 x 83.9 MB = 277.9 MB, x 40), and 2 x 11.1 GB does not fit a NeuronCore's 16 GB HBM.
+But the two graph families take byte-identical weight tensors (plain row-major fp8 [K, N] + [128, n] f32 scale tiles; wcat, wo, wg, wu, wd,
+wsq, wso, wsg, wsu, wsd, gw1, gw2, ones, rope rotation), so there was never a reason for two copies. `loop_tp.py --serve` builds ONE plan:
+the decode buffers `L{l}_r{r}_{i}` are the only weight storage and the prefill inputs are `view`s of them; own buffers exist only for the
+prefill block activations (16 x 2.6 MB), the one-row prefill cache (2.1 MB/layer), the causal mask and the sel8 constant. A prompt is prefilled
+(chained 128-row blocks, 16 prefill NEFFs, K = 5), its fp8 cache is copied device -> device into row b of the decode cache (`copy` steps over
+views, 160 x 4 small copies, **11 ms per row**), the first token comes from the device head (the hidden state of the last prompt token is
+written to the head's input), then all rows decode with the device head. 16 prefill + 1 decode + 1 head NEFFs coexist (collective NEFFs load
+in lockstep, the head is a plain NEFF after `ccload off`). Weight streaming into the single copy: 113 s, once per process (same as before).
+
+| prompt (tokens) | prefill device (steady state, ms) | first call in the process (ms) | engine TTFT (ms) | cache copy |
+|---|---|---|---|---|
+| 224 | 132 | 195 | 172 | 11 ms |
+| 704 | 400 | 427 | 361 | 11 ms |
+| 1312 | 741 | 777 | 723 | 11 ms |
+| 1952 | 1090 | 1141 | 965 | 11-12 ms |
+
+Prefill rows are padded to 128. Device prefill time / engine TTFT = 0.77 / 1.11 / 1.02 / 1.13 at the steady-state numbers (the engine's TTFT includes its own host
+work, ours does not: add 32 / 96 / 176 / 252 ms for the host embedding + transfer of the padded prompt, which goes through /dev/shm files and was not optimised,
+and ~11 ms for the cache copy). The first request of a process is slower (the first executions of each of the 16 NEFFs).
+
+## 12. What failed / was wrong in this stage
+
+- First `dynappend_probe` runs: DMA_ABORT / 1004 from a 32-byte `op218` slot (alignment, above), then a load failure from the oracle's bound-check byte (left off).
+- The first device-append timing looked 10 ms slower per step (62.9 vs 52.6 ms) with a 52-77 ms jitter: host-side contention (numpy / OpenBLAS threads of the 197 ms
+  host head keep spinning into the next `run`, which the old 0.3 s host append used to hide); gone once the head is on the device (zero-weight bench: no cost; end-to-end B = 2: 52.9 ms).
+- `generate_dev` first used `Y39_r0` instead of `Y39_0` (plan buffer names) and died at the first head read: fixed.
+- Not solved: bitwise comparison of token streams between the host-append and device-append paths (reordered attention sums; section 8), the bound-checked DMA form.
+
+## 13. What still stands between this and serving (updated from section 6)
+
+Closed: (1) device append, (2) device head for greedy decoding, (3) prefill/decode restart (one process, one weight copy).
+Open:
+1. Sampling beyond greedy (top-k / top-p / temperature need logits or a device top-k; the head graph has the logits in SB per 3072-column group).
+   The `dbglog` build writes the full logits (B x 65,536 x 4 B per core = 512 KB at B = 2) for checks, not for production.
+2. Prefill and decode are sequential: a prefill blocks all decoding (100-1100 ms). Chunked / interleaved prefill, request admission and eviction (`mark` /
+   `run` granularity is a graph, the rows of a decode batch are fixed per NEFF: B is a build parameter; a finished row has to be refilled by a prefill + cache copy).
+3. S = 2048 is a NEFF constant: every step attends all 2048 slots (the cost is small at 2k: the earlier kv8 measurements give 50.69 ms at S = 128 vs 52.06 ms
+   at S = 2048, B = 2), longer contexts need other NEFF sets (each S its own build; earlier measurements 8k 57.5, 16k 64.7 ms at B = 2); the weights are shared,
+   so only NEFFs and caches multiply.
+4. Host path: embedding gather and the per-step input writes still go through files (0.9-2.8 ms per step, 1.7 % - 4 %); an on-device embedding
+   (jnp.take-style pool-indirect gather exists in `gather_synth.py`) plus a persistent position counter on the device would make the loop device-resident.
+5. Accuracy: the device head's single flip (gap 0.013 in 260 decisions) is inside the noise measured in section 3; a bf16 HF reference, hundreds of prompts, and a soak run (10^5 steps) are still missing.
+   The DMA has no bound check: a wrong `n_past` writes outside the row.
+6. Not integrated with the engine scheduler (a `Backend` behind `neuron_engine.cpp`).
