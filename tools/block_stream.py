@@ -783,7 +783,8 @@ def in_shapes(c: Cfg, fp8=False, gdev=False, combine=False, layers=1):
 def emit(outdir, c: Cfg, name="blockstream", fp8=False, dbg=(), gdev=False, **kw):
     # kw may carry attn / mlp / rows / ring settings
     streams, sp_dma, _ = build(c, fp8=fp8, dbg=dbg, gdev=gdev, **kw)
-    assert max(len(v) for v in streams.values()) // 64 <= 65536, "engine stream > 65536 instructions"
+    import stream_check
+    stream_check.assert_caps(streams, f"block_stream {name}")
     combine = kw.get("combine", False)
     nl = kw.get("layers", 1)
     outs = [(M, c.H)] + [(M, 2 * c.NKV * 128)] * nl + ([(M, c.H)] if combine else []) + \

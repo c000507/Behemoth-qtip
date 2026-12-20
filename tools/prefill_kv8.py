@@ -57,6 +57,8 @@ def causal_mask_q():
     return np.where(s > q, 30000.0, 0.0).astype(np.float32)
 
 
+LOAD_AFTER_VQ = True        # False: the pre-2026-12-21 streams (next chunk load not ordered behind the V dequant)
+
 # ------------------------------------------------------------------------------------------ regions
 SRC_ITEMS = ("kcur8", "vcur8", "ksc", "skrow")       # cache-write DMA sources: must outlive the attention phase
 
@@ -318,6 +320,7 @@ class K8:
             bk.claim(sb)
             if i == 0:
                 P.pe_wait(n.SEM_ACT, a_qb)
+                P.pe_wait(n.SEM_DVE, d_k8)        # the first chunk's K codes (kcur8) are written by the DVE (stream_check)
             if h == j * G:
                 P.pe_wait(n.SEM_ACT, a_skb)
             self.lwx(L["qb"] + 2 * M * h, M, 128, BF16, 2)
@@ -463,6 +466,11 @@ class K8:
             if ci["kind"] == "hbm" and j == NKV - 1:
                 nxt = ci["g"] + nsl
                 if nxt < len(hb):
+                    if self.vqact and LOAD_AFTER_VQ:
+                        # the V dequant ACT ops above still read this slot's vs / svs: the next load (which overwrites
+                        # them) must also be behind them, not only behind the K dequant on the DVE (a Pool wait slot;
+                        # found by tools/stream_check.py, the old order was only safe by timing)
+                        P.pool_items += n.slot(164, wait=(n.SEM_ACT, a_vq[g]))
                     load(hb[nxt], (n.SEM_DVE, ve.n))
 
         def S_Ad(i):
@@ -626,6 +634,11 @@ class K8:
             if ci["kind"] == "hbm" and j == NKV - 1:
                 nxt = ci["g"] + nsl
                 if nxt < len(hb):
+                    if self.vqact and LOAD_AFTER_VQ:
+                        # the V dequant ACT ops above still read this slot's vs / svs: the next load (which overwrites
+                        # them) must also be behind them, not only behind the K dequant on the DVE (a Pool wait slot;
+                        # found by tools/stream_check.py, the old order was only safe by timing)
+                        P.pool_items += n.slot(164, wait=(n.SEM_ACT, a_vq[g]))
                     load(hb[nxt], (n.SEM_DVE, ve.n))
 
         def S_Ad(i):

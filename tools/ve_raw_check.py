@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Static regression check for the DVE read-after-write rule.
+"""Static race / hazard regression check of every hand-scheduled engine stream (entry point; `tools/guards.py` runs it).
+
+Part 1 (legacy, below): the DVE read-after-write rule on the class-A emitters and block builders.
+Part 2 (`full_check`): tools/stream_check.py - a happens-before proof over PE / ACT / DVE / Pool / DMA queues for ~30
+configs of batch_stream, prefill_stream / prefill_kv8, the head and the device-append graphs: cross-engine data races,
+PSUM bank collisions (1004), DMA semaphore accounting, deadlocks, instruction / DMA caps; then a mutation test that
+drops cross-engine waits one at a time (--mutate-all: every one; --no-mutate: skip).
+
+--- Part 1: the DVE read-after-write rule.
 
 Device finding (2026-12-16, qkv_rope_synth): the DVE engine does not
 interlock read-after-write between its own instructions; an op can read an
@@ -14,7 +22,7 @@ on any unguarded RAW pair. Decoded operand layouts: op65 (src0 @16, src1
 @32, dst @48), op67 (src @16, dst @48), op66/op72 (src @12, dst @44, DVE
 pattern nums at +10), op73 memset (dst @44).
 
-usage: python3 tools/ve_raw_check.py        (exit 0 = clean)
+usage: python3 tools/ve_raw_check.py [--no-mutate | --mutate-all]       (exit 0 = clean)
 """
 import struct
 import sys
@@ -281,8 +289,103 @@ def main():
         ok = len(check_act(mut)) > 0
         print(f"self-test: ACT use moved behind its producer is {'detected' if ok else 'NOT DETECTED'}")
         fail |= not ok
+    fail |= full_check(sys.argv[1:])
     print("VE RAW CHECK FAIL" if fail else "VE RAW CHECK PASS")
     return 1 if fail else 0
+
+
+def check_configs():
+    """every config of the golden-hash set plus shapes that are only checked (long context, big batch, K = 8, the
+    non-default PF_DQ=0 prefill): name -> stream builder."""
+    import os
+    import stream_hashes as sh
+    import prefill_stream as ps
+    cfgs = dict(sh.CONFIGS)
+    cfgs.update({
+        "batch kv8 B32 S128 K1 alias b16 ar16": sh.dec(32, 128, 1, alias=True, b16={"gu", "rms", "o"}, ar16=True),
+        "batch kv8 B4 S8192 K1 pmask dapp": sh.dec(4, 8192, 1, pmask=True, dapp=True),
+        "batch kv8 B2 S2048 K8 pmask dapp": sh.dec(2, 2048, 8, pmask=True, dapp=True),
+        "batch kv8 B8 S2048 K5 pmask dapp": sh.dec(8, 2048, 5, pmask=True, dapp=True),
+        "batch kv8 B4 S512 K2 dapp gin16 d": sh.dec(4, 512, 2, pmask=True, dapp=True, gin16={"d"}),
+        "batch kv8 B16 S2048 K1 alias gin16": sh.dec(16, 2048, 1, pmask=True, dapp=True, alias=True, gin16={"q", "o", "h", "d"}),
+        "batch kv8 B4 S2048 K2 dapp check": sh.dec(4, 2048, 2, pmask=True, dapp=True, dapp_guard="check"),
+        "head B2 lm16": sh.head(2, gin16={"lm"}),
+        "prefill kv8 T0=640 K5 S2048": sh.pf(640, 5, 2048),
+        "prefill kv8 T0=8064 K2 S8192": sh.pf(8064, 2, 8192),
+    })
+
+    def pf_dq0(T0):
+        def f():
+            old = os.environ.get("PF_DQ")
+            os.environ["PF_DQ"] = "0"
+            try:
+                return ps.build_layers(ps.Cfg(T0=T0, kv8=True, S=2048), 2)[0]
+            finally:
+                if old is None:
+                    del os.environ["PF_DQ"]
+                else:
+                    os.environ["PF_DQ"] = old
+        return f
+    cfgs["prefill kv8 T0=0 K2 S2048 PF_DQ=0"] = pf_dq0(0)
+    cfgs["prefill kv8 T0=1920 K2 S2048 PF_DQ=0"] = pf_dq0(1920)
+    return cfgs
+
+
+# drop-one-wait mutation: (config, sample size) of the default run; --mutate-all = every cross-engine wait of these
+MUTATE = (("batch kv8 B2 S512 K2 pmask", 40), ("batch kv8 B8 S512 K2 pmask dapp", 40), ("head B2", 40),
+          ("prefill kv8 T0=640 K1 S2048", 40), ("prefill kv8 T0=0 K1 S2048", 20))
+
+
+def full_check(argv=()):
+    """tools/stream_check.py over every serving builder: cross-engine data races (PE / ACT / DVE / Pool / DMA), PSUM bank
+    collisions, DMA semaphore accounting, deadlocks, caps; then the mutation test (drop one cross-engine wait at a time:
+    the checker must flag it unless the wait is redundant = every instruction's clock is unchanged without it)."""
+    import time
+    import stream_check as sc
+    import stream_hashes as sh
+    fail = False
+    cfgs = check_configs()
+    built = {}
+    for name, f in cfgs.items():
+        t0 = time.time()
+        try:
+            st = built[name] = f()
+        except Exception as e:  # noqa: BLE001
+            print(f"{name:42s} BUILD FAIL {e!r}"[:200])
+            fail = True
+            continue
+        g = sc.Graph(st).clocks()
+        errs = g.check()
+        cnt = {k: len(v) // 64 for k, v in st.items()}
+        print(f"{name:42s} happens-before {'OK' if not errs else 'FAIL'}  PE {cnt['PE0.bin']:6d} ACT {cnt['Activation0.bin']:5d} "
+              f"DVE {cnt['DVE0.bin']:5d} Pool {cnt['Pool0.bin']:5d} instr, {g.ncarriers} carriers ({time.time() - t0:.1f} s)")
+        for k, x in errs[:8]:
+            print("   ", k, x)
+        fail |= bool(errs)
+    if "--no-mutate" in argv:
+        return fail
+    tot = det = red = 0
+    for name, ns in MUTATE:
+        st = built.get(name) or (sh.pf(int(name.split("T0=")[1].split()[0]), 1, 2048)() if name.startswith("prefill") else None)
+        if st is None:
+            continue
+        t0 = time.time()
+        r = sc.mutate(st, sample=None if "--mutate-all" in argv else ns)
+        nr = r["total"] - r["redundant"]
+        print(f"mutation {name:34s} {r['total']:5d} cross-engine waits dropped: {r['redundant']:4d} redundant, "
+              f"{r['detected']:4d} / {nr} of the rest detected, {len(r['missed'])} slack ({time.time() - t0:.0f} s)")
+        for s_ in r["missed"][:10 if "--mutate-all" not in argv else 1000]:
+            print("    slack (no modelled data dependency needs it)", s_)
+        tot, det, red = tot + r["total"], det + r["detected"], red + r["redundant"]
+    # "slack" = the clocks change but no pair of instructions that share bytes becomes unordered: the wait orders more
+    # than any data dependency needs (e.g. the head's "all consumers of the row buffer" wait where one consumer reads
+    # it), or it guards something the model does not contain (KV8_WAIT_FIRST: status 1204 without it, cause unknown).
+    # The run fails if the checker goes blind (detection below 90 % of the non-redundant waits).
+    print(f"mutation total: {det} / {tot - red} non-redundant dropped waits detected ({red} redundant of {tot})")
+    if tot - red and det < 0.9 * (tot - red):
+        print("mutation detection below 90 %: the checker lost coverage")
+        fail = True
+    return fail
 
 
 if __name__ == "__main__":

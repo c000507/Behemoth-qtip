@@ -512,7 +512,8 @@ def _finish_pool(X, c, names, sh, idx, consts, outs, out_dmas, a_end, dbg, load_
 
 def emit(outdir, c: Cfg, kind, name, dbg=()):
     streams, sp_dma, info = (build_attn if kind == "attn" else build_mlp)(c, dbg)
-    assert max(len(v) for v in streams.values()) // 64 <= 65536
+    import stream_check
+    stream_check.assert_caps(streams, "prefill_stream")
     outs = info["outs"] + ([(128, sum(nf for _, nf in dbg))] if dbg else [])
     nb = 4 * 128 * c.KT * M
     ccd = {"vvars": [(f"{name}_cc{i}", i * ((nb + 4095) // 4096 * 4096), nb) for i in range(2)], "groups": [[0, 1]]}
@@ -907,7 +908,8 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
 
 def emit_layers(outdir, c: Cfg, K, name, dbg=(), mlp=True):
     streams, sp_dma, info = build_layers(c, K, dbg, mlp=mlp)
-    assert max(len(v) for v in streams.values()) // 64 <= 65536, {k: len(v) // 64 for k, v in streams.items()}
+    import stream_check
+    stream_check.assert_caps(streams, "prefill_stream")
     outs = info["outs"] + ([(128, sum(nf for _, nf in dbg))] if dbg else [])
     nb = 4 * 128 * c.KT * M
     ccd = {"vvars": [(f"{name}_cc{i}", (i % 4) * ((nb + 4095) // 4096 * 4096), nb) for i in range(4 * K)],
