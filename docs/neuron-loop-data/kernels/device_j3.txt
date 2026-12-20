@@ -1,0 +1,104 @@
++ export NEFFCHAIN=/home/ubuntu/work/nd_direct_k/neffchain
++ NEFFCHAIN=/home/ubuntu/work/nd_direct_k/neffchain
+FUZZ none PASS  (20 in-range cases, L=10 B=4 S=2048, 80 cache tensors with canaries, 19 s)
+ok   [clamp] OUT-OF-RANGE n_past = S in row 0: coverage 63360/63360
+ok   [clamp] OUT-OF-RANGE n_past = S in row 3: coverage 63360/63360
+ok   [clamp] OUT-OF-RANGE S + 1      in row 0: coverage 63360/63360
+ok   [clamp] OUT-OF-RANGE S + 1      in row 3: coverage 63360/63360
+ok   [clamp] OUT-OF-RANGE 2 S        in row 0: coverage 63360/63360
+ok   [clamp] OUT-OF-RANGE 2 S        in row 3: coverage 63360/63360
+ok   [clamp] OUT-OF-RANGE 10^6       in row 0: coverage 63360/63360
+ok   [clamp] OUT-OF-RANGE 10^6       in row 3: coverage 63360/63360
+ok   [clamp] OUT-OF-RANGE -1         in row 0: coverage 63360/63360
+ok   [clamp] OUT-OF-RANGE -1         in row 3: coverage 63360/63360
+ok   [clamp] GARBAGE offsets 0xFFFFFFFF in row 3: coverage 63360/63360
+ok   [clamp] GARBAGE offsets 0x7FFFFFFF in row 3: coverage 63360/63360
+ok   [clamp] GARBAGE offsets row 0 offsets in the last row in row 3: coverage 63360/63360
+FUZZ clamp PASS  (20 in-range cases, L=10 B=4 S=2048, 80 cache tensors with canaries, 29 s)
+ok   [check] OUT-OF-RANGE n_past = S in row 0: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check]   recovery step after the failed run: coverage 84480/84480
+ok   [check] OUT-OF-RANGE n_past = S in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check]   recovery step after the failed run: coverage 84480/84480
+ok   [check] OUT-OF-RANGE S + 1      in row 0: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check]   recovery step after the failed run: coverage 84480/84480
+ok   [check] OUT-OF-RANGE S + 1      in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check]   recovery step after the failed run: coverage 84480/84480
+ok   [check] OUT-OF-RANGE 2 S        in row 0: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check]   recovery step after the failed run: coverage 84480/84480
+ok   [check] OUT-OF-RANGE 2 S        in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check]   recovery step after the failed run: coverage 84480/84480
+ok   [check] OUT-OF-RANGE 10^6       in row 0: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check]   recovery step after the failed run: coverage 84480/84480
+ok   [check] OUT-OF-RANGE 10^6       in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check]   recovery step after the failed run: coverage 84480/84480
+ok   [check] OUT-OF-RANGE -1         in row 0: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check]   recovery step after the failed run: coverage 84480/84480
+FAIL [check] OUT-OF-RANGE -1         in row 3: exec error = None; coverage 0/0; L0_r0_12 SK: 12 bytes outside the allowed slots, first at 106492 (row 3); L0_r1_12 SK: 12 bytes outside the allowed slots, first at 106492 (row 3); L1_r0_12 SK: 12 bytes outside the allowed slots, first at 106492 (row 3)
+ok   [check]   recovery step after the failed run: coverage 84480/84480
+ok   [check] GARBAGE offsets 0xFFFFFFFF in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] GARBAGE offsets 0x7FFFFFFF in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] GARBAGE offsets row 0 offsets in the last row in row 3: exec error = None; coverage 0/0
+FUZZ check FAIL  (20 in-range cases, L=10 B=4 S=2048, 80 cache tensors with canaries, 44 s)
+BENCH b2_none d0->d1: mean 59.49 ms  min 51.14  max 105.66 p50 51.25  p10 51.18  p90 81.59 (n=60)
+BENCH b2_clamp d0->d1: mean 52.65 ms  min 51.11  max 66.17 p50 51.40  p10 51.23  p90 55.64 (n=60)
+BENCH b2_check d0->d1: mean 57.95 ms  min 51.07  max 86.64 p50 51.75  p10 51.16  p90 75.61 (n=60)
+BENCH b2_none d0->d1: mean 55.64 ms  min 51.11  max 94.44 p50 51.31  p10 51.19  p90 67.77 (n=60)
+BENCH b2_clamp d0->d1: mean 58.02 ms  min 51.33  max 104.99 p50 51.49  p10 51.40  p90 78.61 (n=60)
+BENCH b2_check d0->d1: mean 60.96 ms  min 51.36  max 109.47 p50 52.15  p10 51.44  p90 86.25 (n=60)
+BENCH b8_none d0->d1: mean 67.58 ms  min 60.83  max 121.70 p50 60.99  p10 60.91  p90 86.47 (n=60)
+BENCH b8_clamp d0->d1: mean 62.52 ms  min 60.96  max 76.96 p50 61.04  p10 60.99  p90 66.59 (n=60)
+BENCH b8_check d0->d1: mean 65.05 ms  min 60.88  max 106.93 p50 61.03  p10 60.95  p90 74.67 (n=60)
+BENCH b8_none d0->d1: mean 64.03 ms  min 60.96  max 105.38 p50 61.03  p10 60.99  p90 71.16 (n=60)
+BENCH b8_clamp d0->d1: mean 61.57 ms  min 60.91  max 68.30 p50 61.01  p10 60.95  p90 62.57 (n=60)
+BENCH b8_check d0->d1: mean 66.41 ms  min 61.08  max 119.05 p50 61.25  p10 61.19  p90 81.76 (n=60)
+WD load 7.6 s, run 61.73 ms, hash twice equal: True (OK a31e272015f12c43)
+WD hash of 40 KB device tensor: 0.079 ms per call
+WD FAIL: no watchdog error
+MEM plan_base: start rss 116.5 MB inuse 166.9 MB mmap 259.7 MB arena 180.5 MB
+MEM plan_base: phase 0 1000 reps  14.51 ms/rep  per rep: rss +1.500 KB  inuse +0.004 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_base: phase 1 1000 reps  14.47 ms/rep  per rep: rss +1.500 KB  inuse +0.001 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_base: phase 2 1000 reps  14.47 ms/rep  per rep: rss +1.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_base: phase 3 1000 reps  14.46 ms/rep  per rep: rss +1.500 KB  inuse -0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_base: TOTAL 4000 reps per rep: rss +1.500 KB inuse +0.001 KB; after malloc_trim: rss 122.4 -> 110.2 MB
+MEM plan_trace0: start rss 116.4 MB inuse 166.9 MB mmap 259.7 MB arena 180.5 MB
+MEM plan_trace0: phase 0 1000 reps  14.87 ms/rep  per rep: rss +1.500 KB  inuse +0.011 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_trace0: phase 1 1000 reps  14.48 ms/rep  per rep: rss +1.500 KB  inuse +0.001 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_trace0: phase 2 1000 reps  14.44 ms/rep  per rep: rss +1.500 KB  inuse +0.001 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_trace0: phase 3 1000 reps  14.45 ms/rep  per rep: rss +1.500 KB  inuse -0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_trace0: TOTAL 4000 reps per rep: rss +1.500 KB inuse +0.003 KB; after malloc_trim: rss 122.2 -> 110.1 MB
+MEM plan_memlog0: start rss 116.3 MB inuse 166.9 MB mmap 192.6 MB arena 180.5 MB
+MEM plan_memlog0: phase 0 1000 reps  14.77 ms/rep  per rep: rss +0.000 KB  inuse +0.006 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog0: phase 1 1000 reps  14.45 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog0: phase 2 1000 reps  14.45 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog0: phase 3 1000 reps  14.43 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog0: TOTAL 4000 reps per rep: rss +0.000 KB inuse +0.001 KB; after malloc_trim: rss 116.3 -> 104.1 MB
+MEM plan_iocache0: start rss 116.5 MB inuse 166.9 MB mmap 259.7 MB arena 180.5 MB
+MEM plan_iocache0: phase 0 1000 reps  15.20 ms/rep  per rep: rss +1.500 KB  inuse +0.005 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_iocache0: phase 1 1000 reps  14.44 ms/rep  per rep: rss +1.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_iocache0: phase 2 1000 reps  14.43 ms/rep  per rep: rss +1.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_iocache0: phase 3 1000 reps  14.43 ms/rep  per rep: rss +1.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_iocache0: TOTAL 4000 reps per rep: rss +1.500 KB inuse +0.001 KB; after malloc_trim: rss 122.4 -> 110.2 MB
+MEM plan_memmet0: start rss 116.5 MB inuse 166.9 MB mmap 259.7 MB arena 180.5 MB
+MEM plan_memmet0: phase 0 1000 reps  14.91 ms/rep  per rep: rss +1.500 KB  inuse +0.007 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memmet0: phase 1 1000 reps  14.44 ms/rep  per rep: rss +1.500 KB  inuse +0.001 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memmet0: phase 2 1000 reps  14.45 ms/rep  per rep: rss +1.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memmet0: phase 3 1000 reps  14.45 ms/rep  per rep: rss +1.500 KB  inuse -0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memmet0: TOTAL 4000 reps per rep: rss +1.500 KB inuse +0.002 KB; after malloc_trim: rss 122.4 -> 110.2 MB
+MEM plan_logerr: start rss 116.5 MB inuse 166.9 MB mmap 259.7 MB arena 180.5 MB
+MEM plan_logerr: phase 0 1000 reps  15.11 ms/rep  per rep: rss +1.500 KB  inuse +0.006 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_logerr: phase 1 1000 reps  14.45 ms/rep  per rep: rss +1.500 KB  inuse +0.002 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_logerr: phase 2 1000 reps  14.44 ms/rep  per rep: rss +1.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_logerr: phase 3 1000 reps  14.46 ms/rep  per rep: rss +1.500 KB  inuse -0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_logerr: TOTAL 4000 reps per rep: rss +1.500 KB inuse +0.002 KB; after malloc_trim: rss 122.4 -> 110.2 MB
+MEM plan_coalesce0: start rss 116.5 MB inuse 166.9 MB mmap 259.7 MB arena 180.5 MB
+MEM plan_coalesce0: phase 0 1000 reps  15.02 ms/rep  per rep: rss +1.500 KB  inuse +0.008 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_coalesce0: phase 1 1000 reps  14.47 ms/rep  per rep: rss +1.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_coalesce0: phase 2 1000 reps  14.42 ms/rep  per rep: rss +1.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_coalesce0: phase 3 1000 reps  14.44 ms/rep  per rep: rss +1.500 KB  inuse -0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_coalesce0: TOTAL 4000 reps per rep: rss +1.500 KB inuse +0.002 KB; after malloc_trim: rss 122.4 -> 110.2 MB
+MEM plan_insp0: start rss 116.5 MB inuse 166.9 MB mmap 259.7 MB arena 180.5 MB
+MEM plan_insp0: phase 0 1000 reps  14.82 ms/rep  per rep: rss +1.500 KB  inuse +0.006 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_insp0: phase 1 1000 reps  14.46 ms/rep  per rep: rss +1.500 KB  inuse +0.001 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_insp0: phase 2 1000 reps  14.44 ms/rep  per rep: rss +1.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_insp0: phase 3 1000 reps  14.42 ms/rep  per rep: rss +1.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_insp0: TOTAL 4000 reps per rep: rss +1.500 KB inuse +0.002 KB; after malloc_trim: rss 122.4 -> 110.2 MB

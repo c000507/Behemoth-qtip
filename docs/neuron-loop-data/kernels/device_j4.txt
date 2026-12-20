@@ -1,0 +1,36 @@
++ export NEFFCHAIN=/home/ubuntu/work/nd_direct_k/neffchain
++ NEFFCHAIN=/home/ubuntu/work/nd_direct_k/neffchain
++ grep 'CHECK\|CHAIN\|FAIL'
+CHECK iters=25 outs=2 mismatches=0
+CHAIN OK
+WD load 10.3 s, run 66.65 ms, hash twice equal: True (OK a31e272015f12c43)
+WD hash of 40 KB device tensor: 0.080 ms per call
+WD watchdog fired: daemon: ERR watchdog run exceeded 5 ms (7 ms so far)
+WD daemon exit code 3
+WD restart after the watchdog kill: daemon ready in 11.3 s, run 62.01 ms: clean
++ grep 'FUZZ\|FAIL'
+FUZZ clamp PASS  (20 in-range cases, L=10 B=4 S=2048, 80 cache tensors with canaries, 30 s)
+BENCH b2k5 d0->d1: mean 51.90 ms  min 51.06  max 58.61 p50 51.24  p10 51.14  p90 53.85 (n=60)
+BENCH b2k10x d0->d1: mean 55.35 ms  min 50.77  max 90.73 p50 50.89  p10 50.79  p90 69.53 (n=60)
+BENCH b2k20x d0->d1: mean 50.59 ms  min 50.47  max 50.72 p50 50.59  p10 50.53  p90 50.66 (n=60)
+BENCH b2gall d0->d1: mean 59.22 ms  min 50.31  max 107.39 p50 50.80  p10 50.38  p90 82.29 (n=60)
+BENCH b2k5 d0->d1: mean 52.74 ms  min 51.13  max 69.25 p50 51.31  p10 51.19  p90 56.60 (n=60)
+BENCH b2k10x d0->d1: mean 57.00 ms  min 50.81  max 105.63 p50 51.10  p10 50.84  p90 70.72 (n=60)
+BENCH b2k20x d0->d1: mean 61.33 ms  min 50.59  max 129.54 p50 50.99  p10 50.65  p90 91.23 (n=60)
+BENCH b2gall d0->d1: mean 50.39 ms  min 50.30  max 50.50 p50 50.38  p10 50.34  p90 50.46 (n=60)
++ grep 'job \|BENCH\|rror\|ERR'
+23:17:55 job acc_base: prefill+copy 6.20 s, decode 4.14 s, mean step in 2.65 ms dev 62.54 ms rd 0.19 ms step 65.43 ms
+23:18:26 job flip_base: prefill+copy 6.03 s, decode 25.73 s, mean step in 3.89 ms dev 67.25 ms rd 0.30 ms step 71.62 ms; flips vs host f32 head 4/720
+23:18:29 BENCH B=8 layers (d0->d1): mean 61.08 ms  min 60.92  max 61.46
+23:18:29 BENCH B=8 head (d1->h1): mean 1.44 ms  min 1.44  max 1.46
+23:18:31 BENCH B=8 layers+head (d0->h1): mean 62.70 ms  min 62.52  max 62.88
++ grep 'job \|BENCH\|rror\|ERR'
+23:20:46 job acc_gall: prefill+copy 6.20 s, decode 4.08 s, mean step in 2.67 ms dev 61.54 ms rd 0.20 ms step 64.46 ms
+23:21:17 job flip_gall: prefill+copy 6.01 s, decode 25.66 s, mean step in 3.78 ms dev 65.99 ms rd 0.30 ms step 70.26 ms; flips vs host f32 head 4/720
+23:21:20 BENCH B=8 layers (d0->d1): mean 59.75 ms  min 59.62  max 59.91
+23:21:20 BENCH B=8 head (d1->h1): mean 1.44 ms  min 1.43  max 1.45
+23:21:22 BENCH B=8 layers+head (d0->h1): mean 61.38 ms  min 61.22  max 61.55
+ACC base     y sha 32df953bb6ad4784  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.1297 p50 0.0999 p95 0.3359 max 1.111  KL 0.01196  top-1 96.9 %  (n=512)
+ACC gall     y sha 630ea8f53dd4f942  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0997 p50 0.0741 p95 0.2583 max 0.701  KL 0.00766  top-1 97.3 %  (n=512)
+FLIPS base: device head vs host f32 head on the same hidden state: 2 / 360 decisions; flipped gaps [0.013, 0.01]; duplicate rows identical tokens: True
+FLIPS gall: device head vs host f32 head on the same hidden state: 2 / 360 decisions; flipped gaps [0.016, 0.114]; duplicate rows identical tokens: True

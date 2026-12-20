@@ -499,3 +499,273 @@ request does not depend on which row it occupies, on its neighbours or on when i
 (canary, 9 x 100 steps x 5120 floats hashed), and for token streams up to 1,849 tokens. What the soak does NOT show: 10^5 steps
 (this is 1.4 x 10^4), host memory flatness (+4-7 KB per step inside libnrt, see above), EOS / stop handling, sampling,
 concurrent use with the other agent's process on the same cores (the lock serialises runs).
+
+## 16. Static safety net for the hand-scheduled streams (branch neff-kernels) - MEASURED (CPU), findings device-checked
+
+**What it is.** `tools/stream_check.py` decodes the emitted engine streams (bytes only, nothing of the builder) and proves a
+happens-before order for every pair of instructions that touch the same bytes. `tools/ve_raw_check.py` runs it over ~30 configs
+(`batch_stream` kv8 / f32 / pmask / dapp / alias / B = 2..32 / K = 1..8 / S up to 8192, `prefill_stream` + `prefill_kv8` at
+T0 = 0 / 640 / 1920 / 2048 / 8064, PF_DQ = 0 and 1, the head graph, the new gin16 and append-guard builds), `tools/guards.py` is the
+one command that runs everything (section 16.5).
+
+Model (the device rules of AGENTS items 62-72 as code):
+- threads: PE, ACT, DVE, Pool in stream order, plus one queue thread per asynchronous completion semaphore (every
+  `PSEUDO_DMA_DIRECT2D`, every collective, the identity load).
+- own order: PE and the synchronous Pool ops are serial; an ACT instruction can overtake only the instruction right before it
+  (the 2026-12-17 scale_ptr bug); the DVE has no implicit order at all. Completion is in order within a thread.
+- clocks: per instruction and thread "how many leading ops of that thread are known complete when this one starts", built from the
+  waits. A wait on PE / ACT / DVE / Pool progress (+1 per signalling op) gives everything that op knew. A wait `(q, 16 k)` on a
+  DMA queue semaphore gives "the first k DMAs of q are complete" **only if DMA k + 1 of that queue is causally after some
+  instruction that waits for exactly 16 k** - otherwise the 16 separate +1s of an in-flight DMA can satisfy the wait early (the
+  KV-slot bug of AGENTS item 66); such a wait is reported (`dma-accounting`) and gives nothing.
+- memory: SB as per-partition byte ranges (access patterns expanded exactly, strides and broadcasts included), PSUM, the HBM tables
+  that some DMA of the graph writes (in-place KV caches, outputs; a register-addressed append counts as "anywhere in the table"),
+  collective scratch.
+
+Rules: `race` (read/write or write/write of the same bytes on two threads with no order proven either way: PE/ACT -> DVE,
+DVE -> PE, engine <-> DMA, KV append <-> KV chunk load, layer l+1's input DMAs <-> layer l's readers), `psum-bank` (the same at
+bank granularity for PE writes: status 1004 even when the bytes differ), `dve-raw` / `act-raw`, `dma-accounting` (also wait values
+that are not a multiple of 16), `deadlock` (a wait for a count the semaphore never reaches, or a wait cycle: the launch would hang),
+`caps` (65,536 instructions per stream, DIRECT2D count0 x count1 <= 8,192, semaphores shared between a queue and an engine).
+Pure ordering carriers (an op whose only effect is a write of <= 8 bytes that nothing but other carriers reads: VeChain's `ext`
+word, the head's `hz` self-copies) are recognised automatically; their operand values are don't-care.
+A whole K = 5, 40-layer-equivalent graph (52k PE + 3.5k DVE + 3.3k ACT + 1.1k Pool instructions) checks in 1.3 s.
+`tools/stream_check_test.py`: 26 hand-made streams, every rule fires on its bug pattern and is silent on the fix.
+
+### 16.1 Mutation test: drop one cross-engine wait at a time
+
+| | waits dropped | redundant (another wait already implies it: every instruction's clock is unchanged) | detected | not detected |
+|---|---|---|---|---|
+| old checker (section 7) | 40 + 40 sampled | - | **3 / 40 decode, 0 / 40 prefill** | 77 |
+| decode kv8 B = 2 S = 512 K = 2 pmask (ALL waits) | 1,043 | 268 | **774 / 775** | 1 |
+| decode kv8 B = 8 S = 512 K = 2 pmask dapp (ALL) | 1,493 | 380 | **1,112 / 1,113** | 1 |
+| head B = 2 (ALL) | 589 | 125 | **443 / 464** | 21 |
+| prefill kv8 T0 = 640 K = 1 (ALL) | 1,892 | 582 | **1,309 / 1,310** | 1 |
+| prefill kv8 T0 = 0 K = 1 (ALL) | 1,458 | 389 | **1,068 / 1,069** | 1 |
+| **total** | **6,475** | 1,744 (27 %) | **4,706 / 4,731 = 99.5 %** | 25 |
+
+The 25 undetected ones are "slack": the clocks change, but no two instructions that share bytes become unordered. 20 are the head
+graph's "all consumers of the row buffer are done" waits (ACT carrier before each PSUM -> rowbuf copy): they wait for the whole
+group's DVE chain (10 ops) where exactly one op reads the row buffer, and that op is also ordered through the PE. The other 5 are one
+wait each that orders more than any data dependency needs (e.g. the first DVE carrier of the head behind the constant DMAs, whose
+readers also wait through the PE). None hides a race in the model. Known limit: a wait that guards something outside the model is
+"slack" too - `KV8_WAIT_FIRST` (status 1204 without it, cause unknown, section 2.2 of the review) is the example; the checker cannot
+say such a wait is unnecessary. The default run samples 40 waits per config (30 s) and fails below 90 % detection;
+`python3 tools/ve_raw_check.py --mutate-all` reproduces the table (16 min).
+
+### 16.2 What the checker found in the committed builders
+
+| finding | where | status |
+|---|---|---|
+| **KV chunk reload not ordered behind the V dequant** (real, latent): in the dequantised prefill attention (PF_DQ = 1, the serving default) the next chunk load into a slot waited only for the DVE's K dequant; the ACT's V dequant ops of the last kv head (4 ops, 128 partitions x 128 codes each, reading the slot's `vs` / `svs`) were not waited for. The V and SV DMAs of the reload could overwrite codes the ACT still reads. Only prompts beyond 2 HBM chunks (T0 >= 1,536 at S = 2048) reach it; safe so far by timing (the K DMA, 262 KB, goes first on the same queue) | `prefill_kv8.py` `prep_dq` | fixed: a Pool wait slot (op164) on the last V dequant before the reload (`LOAD_AFTER_VQ`); Pool stream of T0 > 0 graphs changed (2 golden hashes), device result bitwise equal (section 16.3) |
+| PE reads the first chunk's K codes without waiting for the DVE that writes them | `prefill_kv8.py` non-default `PF_DQ=0` path | fixed (one `pe_wait`); PF_DQ = 0 is a bisect build, not re-run on the device |
+| unordered write/write on the head's dummy word `hz` (ACT and DVE carriers) | head graph | benign by construction (values never read): recognised as carriers, stream unchanged |
+| decode (`batch_stream`), all variants | | **no finding**: every one of 1,043 + 1,493 waits is either needed (dropping it is flagged) or implied by another |
+
+### 16.3 Instruction cap, DMA element cap
+
+- Every emitter now raises `stream_check.StreamCapError` with the numbers (`batch_stream ldd2k10s2048: engine stream over the
+  65536-instruction cap: PE0.bin 76336 (+10800); all streams: {...}`) instead of a bare assert; `NEFF_ALLOW_OVER_CAP=1` lets a
+  graph through for experiments.
+- **Over the cap on the device (MEASURED): the 65,536 limit is not real.** Decode B = 2, S = 2048: K = 10 = 76,336 PE
+  instructions and K = 20 = 152,671 load without a warning and run. K = 10 on real weights (B = 8, 90,262 PE instructions, serve
+  plan, 8 rows x 64 teacher-forced steps): the last-layer hidden states are **bitwise equal** to the K = 5 build (sha256 of
+  [8, 64, 5120] f32 identical). Timing, zero-weight bench, 2 x 60 runs (p10 ms per 40 layers): K = 4 51.4-51.6 (10 launches),
+  K = 5 51.14 / 51.19 (8), K = 8 50.93-50.99 (5), K = 10 50.79 / 50.84 (4), K = 20 50.53 / 50.65 (2): about 0.09 ms per saved
+  launch, **-1.1 % at K = 20**. (A first 10-run sample of K = 10 right after the load measured 59.8 ms; the first executions of a
+  big graph are slow, it does not persist.) The build error stays the default because only K = 10 has a real-weight bitwise
+  check and nothing above 152,671 instructions was tried; `NEFF_ALLOW_OVER_CAP=1` is the switch. Consequence for the review's
+  item 9 ("context beyond ~32k does not build"): the per-stream cap was our own assert, the device takes at least 2.3x more.
+- DIRECT2D descriptors: the ring planner's 8,192-element limit (16,384 = sequencer BAD_OPCODE, AGENTS item 63) is checked on every
+  Pool DMA of every config (`caps`), and `tools/guards.py` checks that the ring DMAs cover every weight tensor exactly once.
+
+### 16.4 Device append: host check, device clamp, fuzz (MEASURED on device)
+
+The append DMA (section 8) writes at `table + Pool register`; a wrong offset used to be an unchecked write. Three layers now:
+
+1. **Host**: `loop_box.append_offsets` refuses `n_past` outside `[0, S)` and `check_append_offsets` verifies that every one of the
+   4 x B offsets keeps its write span inside the row's region (`tools/guards.py` also proves, from the emitted streams, that the
+   host offsets address exactly the bytes the static (non-dapp) graph writes at the same position).
+2. **Device clamp (new default, `Cfg.dapp_guard = "clamp"`)**: two Pool register ALU ops (op168) per append DMA,
+   `reg = min(max(reg, first byte of row b), last offset whose write still ends inside row b)`. Register ALU codes
+   device-probed with `tools/dynappend_probe.py` (`REG_EXTRA`): 6 = mul (the compiler's), **4 = add, 8 = max, 9 = min** all work.
+   Whatever the host sends, row b's append can only hit row b's own cache.
+3. **Runtime bound check (`dapp_guard = "check"`, optional)**: why the oracle's bound byte "failed to load" (section 8): byte 39
+   of the DMA is `0x80 | R` where R is a register that RECEIVES the largest valid offset, and the op218 extension's u32 @16 is
+   the size the write must stay below. The earlier probe had put 1024 there (-> `calculate_max_reg_offset: OOB access detected in
+   NEFF ... Access size: 261633, Variable size: 1024`, a LOAD error) and later named the offset register itself as R (then every
+   write lands at the last valid position: the runtime overwrites the offset with the bound). With R != the offset register and
+   size = the end of row b, an offset past the row's end fails the execution: `scatter/gather (indirect memory copy via scalar
+   DGE) out-of-bound access`, NRT status 1006. It bounds only the END (an offset below the row start is not caught).
+
+Fuzz (`tools/fuzz_dapp.py`, zero-weight decode plan L = 10 layers, B = 4, S = 2048: all 80 K / V / SK / SV cache tensors filled with
+0xA5, one step, every byte read back; 172 MB of canaries per case):
+
+| build | in-range: n_past = 0, 1, 127, 128, 511, 512, 513, 1023, 1024, 1535, 1536, 2046, 2047 on all rows, 2 mixed, 5 random | out-of-range in one row (host check bypassed): n_past = S, S + 1, 2 S, 10^6, -1 in row 0 and row 3; offsets 0xFFFFFFFF, 0x7FFFFFFF, another row's offsets |
+|---|---|---|
+| no guard | 20 / 20: the changed bytes are exactly the slot of every row (21,120 bytes per layer and core, 100 % covered), nothing else | not run (it would write outside) |
+| **clamp (default)** | 20 / 20 exact | **13 / 13: every changed byte stays inside the bad row's own region, the other rows' appends are exact** |
+| check | 20 / 20 exact | 11 runs fail with status 1006 before anything outside the rows is written, and the SAME daemon runs the next in-range step exactly (11 / 11 recoveries); the 2 cases whose offset is below the row (n_past = -1 in row 3, row 0's offsets in row 3) are not detected and write into the earlier row |
+
+Cost of the clamp, 40 layers, zero-weight bench, 2 x 60 runs each (p10 / p50 ms): B = 2 none 51.18 / 51.25 and 51.19 / 51.31,
+clamp 51.23 / 51.40 and 51.40 / 51.49 (+0.05 .. +0.2 ms); B = 8 none 60.91 / 60.99 and 60.99 / 61.03, clamp 60.99 / 61.04 and
+60.95 / 61.01 (0); check B = 2 51.16 / 51.75 and 51.44 / 52.15, B = 8 60.95 / 61.03. The clamp is inside the run-to-run spread
+(0.1-0.2 ms), so it is on by default; `LOOP_DAPP_GUARD=none|check` selects the others.
+
+### 16.5 Runtime safety (neffchain, MEASURED)
+
+- **Timed iterations are checked**: chain-mode directive `check` reads the `out` views after every timed iteration (outside the
+  timed window) and compares their fnv1a-64 with the warm run's; mismatches are counted and fail the run (`CHAIN MISMATCH`, exit 3).
+  Device test: 25 iterations of the append probe, `CHECK iters=25 outs=2 mismatches=0`.
+- **Per-step canary**: serve command `hash VIEW OFF BYTES` (device read + fnv1a-64 in the daemon, no file round trip):
+  0.08 ms for a 40 KB hidden state. `SOAK_DEV_HASH=1` makes `loop_soak.py` hash the canary rows this way.
+- **Watchdog**: `wd MS` (set by `loop_box.Daemon` from `LOOP_WD_MS`, default 30 s): a `run` that takes longer prints
+  `ERR watchdog ...` and the daemon exits with code 3. Device test: fired on a 5 ms limit (`run exceeded 5 ms (7 ms so far)`,
+  exit code 3), a fresh daemon on the same cores was ready 11.3 s later and ran clean (plus the weight streaming, 113 s, in a real
+  deployment: the weights live in the daemon's device buffers).
+- **Errors**: a failed `run` now replies `ERR exec status=N step=K`. Default: the daemon exits (code 2) - the supervisor restarts
+  it, the safe choice after 1203 / 1004. `keep 1` keeps it serving: verified for status 1006 (11 induced bound-check failures,
+  each followed by an exact step in the same process). 1203 / 1004 were not induced on purpose (no known way to trigger them
+  without a racy graph); AGENTS item 49's "dirty device needs instance stop/start" case is not covered by any of this.
+- **Host memory**: section 17.4.
+
+### 16.6 One command
+
+`python3 tools/guards.py` (CPU only, ~1.5 min; `--quick` 25 s without the mutation sample): golden stream hashes, the
+happens-before check of ~30 configs + mutation sample, the checker's unit tests, emitter numerics against numpy (append offsets ==
+the static graph's append bytes and the clamp immediates == the row bounds; the weight ring covers every weight tensor exactly
+once; the head's argmax indicator is exact in f32 incl. ties and one-ulp neighbours), and the older class-A gates. Exit 0 = nothing
+changed silently and nothing is provably racy.
+
+## 17. Decode speed: where the 51 ms go, what the levers gave (branch neff-kernels) - MEASURED, one session 2026-12-21
+
+All decode timings: `loop_bench.py` on a serve plan without weights (zero buffers: the same bytes are streamed, the numbers agree
+with the real-weight benches of the same session: B = 8 60.96 vs 60.9), 60 back-to-back runs after 3 warm-ups, device time of
+`run d0 d1` (8 launches of K = 5 layers on both cores). Back-to-back benches have a heavy tail in about half of the runs (p90
+70-90 ms, max 110 ms: the power-throttle / slow mode of `docs/neuron-prefill.md` section 3; the soak of section 15, with 3 ms of
+host work between steps, does not show it), so **p10 / p50 / min** are compared, never the mean.
+
+### 17.1 Profile of one K = 5 graph (neuron-profile, 2-rank capture, rank 0; B = 2, S = 2048, pmask + dapp)
+
+6,294.9 us for 5 layers = 1,259 us per layer (x 40 = 50.4 ms; the loop measures 51.1: 0.09 ms per launch).
+
+| per layer (mean of 5) | wall us | DMA MB | DMA active us | PE active | DVE | ACT | all-reduce | nothing busy |
+|---|---|---|---|---|---|---|---|---|
+| attention half: residual, rms1, q/k/v projection, rope, k/v quantise + append, 8 KV chunks, o projection, all-reduce | 247 | 33.7 | 162 | 128 | 55 | 14 | 4.3 | 24 |
+| MLP half: residual, rms2, gate + up, silu, down, all-reduce | 1,009 | 250.3 | 971 | 876 | 15 | 34 | 8.2 | 11 |
+
+- The weight stream runs on all 16 DMA engines of the software-dynamic queue at **251.8 GB/s while active (259 GB/s inside the
+  MLP half)**: there is no idle queue to add. The "multi-queue ring sweep" lever (review section 4, est. 6-12 %) does not exist:
+  the ring already saturates the DMA engines; a slot count / size sweep would move nothing but the prefetch depth.
+- The MLP half is DMA-bound: 1,009 us against 973 us for its 252.2 MB at 259 GB/s (96 %). The quantise chains in front of gate / up
+  and down are hidden: while the PE waits for them the DMA fills the 4 ring slots (16 MB = 62 us of streaming), and the PE (288 GB/s
+  equivalent) then catches up.
+- The attention half is a dependency chain: 247 us of wall for 26.2 MB of weights that need 101 us of DMA. Timeline of one layer
+  (us after the previous all-reduce): 0-35 residual add + rms1 + quantise xn (PE and DMA idle: the ring is full); 35-97 q/k/v
+  projection at PE speed (the ring refills with o-proj and the first gate chunks); 97-113 tiles, column scales, rope, k/v quantise,
+  the 8 append DMAs; 113-125 the first 3 KV chunk loads (they wait for the appends); then one chunk every 6.7 us (8 chunks);
+  o quantise; o projection; all-reduce at 243. About 85 us per layer with no DMA at all = **6.7 % of the step that only a shorter
+  attention chain or a larger SB prefetch buffer can recover** (the SB holds 24.6 MB, the ring 16.4 MB of it).
+- Bound if the DMA never idled: 1,133 us per layer = 45.3 ms; today 50.4 ms (90 %).
+- All-reduce: median 4.1 us, 10 per graph, 12.5 us per layer including the trigger; overlapping it with anything is worth < 1 %.
+
+### 17.2 Levers (B = 2 and B = 8, S = 2048, 40 layers)
+
+| lever | B = 2 ms (p10 / p50) | B = 8 ms | gain | accuracy | risk / status |
+|---|---|---|---|---|---|
+| baseline (K = 5, fp8 GEMM inputs) | 51.14 / 51.24 | 60.91 / 60.99 | | section 14 | |
+| K = 8 / 10 / 20 layers per graph | 50.93 / 50.79 / 50.53 | K = 10 (real weights): 60.60 vs 60.96 | -0.4 % / -0.7 % / **-1.1 %** | bitwise equal (K = 10 checked on real weights) | above our 65,536-instruction assert (section 16.3); opt-in |
+| bf16 transients only (`LOOP_B16=gu,rms,o`) | 51.13 / 51.20 | - | 0 | section 14.2 item 4: none | - |
+| **bf16 GEMM input, down-proj only** (`LOOP_G16=d`) | 50.99 / 51.2 | 60.44-60.52 / 60.68 | -0.3 % / -0.7 % | better: section 18 | new numerics, opt-in |
+| bf16 GEMM inputs down + gate/up (`d,h`) | 50.74-51.02 / 50.85-51.11 | - | -0.5 % | - | |
+| **bf16 GEMM inputs at all four sites** (`LOOP_G16=q,o,h,d`) | **50.31-50.40 / 50.38-50.78** | **59.65 / 59.76** (real weights 59.88 vs 60.96) | **-1.6 % / -2.0 %** | better: section 18 | new numerics, opt-in, recommended |
+| device append clamp (safety, default on) | +0.05 .. +0.2 | 0 | noise | bitwise | section 16.4 |
+| multi-queue weight ring | - | - | none available | - | see 17.1 |
+| all-reduce overlap, DMA queue balance | - | - | < 1 % possible | - | not built |
+
+The gin16 gain is the two quantise chains of the attention half (xn, o: on the critical chain); the two of the MLP half were
+already hidden behind the ring. K = 20 and gin16 are independent: together about 49.8 ms at B = 2 (-2.7 %), not measured in one build.
+
+### 17.3 Not done in this round (Part A items 2 and 3)
+
+- Prefill PE-idle (~190 us per layer), all-reduce overlap in the prefill, 256-row weight pass: not touched. The profile method
+  (17.1) and `tools/stream_check.py` (which now makes reordering the prefill chains much less risky) are the starting points.
+- Long-context B >= 4 KV streaming, row-group attention: not built. From 17.1 the per-chunk cost is chain latency (one 512-key
+  chunk per row every 6.7 us; about 10 serialised DVE ops per chunk: 4.4 us of DVE), not DMA rate: B = 8 costs +245 us per layer
+  for its 24 extra chunks (10 us each). The levers that follow from that: fewer, larger chunks (CH = 1024: the cache layout changes
+  with it), the per-chunk rescale `o *= alpha` on the ACT instead of the DVE (the prefill does this), the new token as its own SB
+  chunk so the chunk loads stop waiting for the appends (-10..15 us per layer at every B). Estimates, not measurements.
+
+### 17.4 The host-memory "leak" of section 15 is the runtime's debug memory log - MEASURED
+
+`tools/loop_mem.py` (daemon command `mem`: VmRSS + glibc mallinfo2), zero-weight plan L = 10 + head (6 `nrt_execute` per rep),
+4,000 reps per variant:
+
+| runtime knob (plan `env` line) | RSS per rep | malloc in-use per rep | mmap'd total |
+|---|---|---|---|
+| none (default) | **+1.50 KB** (0.25 KB per `nrt_execute`, the section 15 number) | +0.001 KB | 259.7 MB |
+| `NEURON_RT_TRACE_NUM_ENTRIES=0`, `NEURON_RT_IO_RING_CACHE_SIZE=0`, `NEURON_RT_ENABLE_MEMORY_METRICS=0`, `NEURON_RT_LOG_LEVEL=ERROR`, `NEURON_RT_LOG_COALESCING_ENABLED=0`, `NEURON_RT_INSPECT_ENABLE=0` | +1.50 KB each | ~0 | 259.7 MB |
+| **`NEURON_RT_DEBUG_MEMLOG_MAX_SIZE=0`** | **+0.000 KB** | +0.001 KB | **192.6 MB** |
+
+The malloc heap never grows (in-use flat, `malloc_trim` only returns the same 12 MB in every variant): the growth is first-touch
+of a 67 MB mmap'd buffer, libnrt's debug memory log, written at ~0.25 KB per execute. It is a bounded buffer, not a leak in the
+allocator sense; with the log size set to 0 the buffer does not exist and the RSS is flat. `neffchain` now sets
+`NEURON_RT_DEBUG_MEMLOG_MAX_SIZE=0` before `nrt_init` (unless the variable is set or `NEFFCHAIN_KEEP_MEMLOG=1`). No restart cadence
+is needed for memory. Confirmation on the full plan and the plateau of the default: section 17.5.
+
+## 18. bf16 GEMM inputs in the decode graph (`Cfg.gin16`, branch neff-kernels) - MEASURED, one session 2026-12-21
+
+Section 14.4's hypothesis, built: at each projection the stationary operand of the weights-moving GEMM is the bf16 activation
+tile itself (`LW bf16 [128 k, M]` x `MM fp8 weights`, the operand pair the attention already uses for q x K^T and p x V) instead of
+per-row fp8 codes; the PSUM result needs only the column scale (no per-row activation scale on the ACT copy). The whole quantise
+chain of the site disappears (2 abs ops, a max tree over the tiles, PE transpose + ACT, reduce, scale, reciprocal, ACT, PE, ACT,
+multiply, ACT cast: 12 DVE + 2 PE groups + 4 ACT ops). Sites: `q` (xn -> q/k/v), `o` (attention output -> o-proj), `h` (hn -> gate /
+up), `d` (silu(g) u -> down-proj), in the head graph `lm` (normed hidden state -> lm_head). `LOOP_G16=q,o,h,d[,lm]`; the matching bf16
+transients (`b16` rms / o / gu) are switched on automatically. Opt-in: the default streams are byte-identical (golden hashes).
+Static check: `stream_check` clean on B = 2 / 4 / 8 / 16-alias builds and the head.
+
+Accuracy. The bf16 checkpoint and its per-step reference arrays are gone from .229, so the comparison is against the box's f32
+teacher-forced reference over the SAME fp8 weights (`loop_ref.py`, section 2: what our kernels add on top of the weights =
+"device vs ref8" of section 14.1, 0.111 there on 24 prompts). 4 prompts (wiki_a 224, wiki_b 704, code_py 1312, code_cpp 1952
+tokens) x 2 continuations (engine greedy E, device greedy D) x 64 teacher-forced steps = 512 steps, B = 8 serve plan (device prefill
+unchanged = fp8 activations, device append, K = 5), last-layer hidden state read back, bf16 lm_head in f32 on the host:
+
+| decode build | logits rel-L2 mean / p50 / p95 / max | KL(ref || dev) nats | top-1 = ref | layers ms (B = 8, real weights) | step ms end to end |
+|---|---|---|---|---|---|
+| fp8 GEMM inputs (default) | 0.1297 / 0.0999 / 0.336 / 1.11 | 0.01196 | 96.9 % | 60.96 | 65.4-66.2 |
+| gin16 = d (down-proj input only) | 0.1202 / 0.0927 / 0.311 / 0.84 | 0.00866 (-28 %) | 95.9 % | 60.66 | 65.3 |
+| **gin16 = q, o, h, d** | **0.0997 / 0.0741 / 0.258 / 0.70** | **0.00766 (-36 %)** | **97.3 %** | **59.75-59.88 (-2.0 %)** | **64.4-64.5** |
+
+Per prompt (rel-L2, default -> all four sites): wiki_a 0.095 -> 0.061, wiki_b 0.095 / 0.119 -> 0.088 / 0.095, code_py 0.159 -> 0.103,
+code_cpp 0.155 / 0.160 -> 0.147 / 0.140. Top-1 moves by +-5 steps of 512 between builds (near-ties), KL is the stable metric.
+
+Reading:
+- It is free: the step gets 1.6 % (B = 2) to 2.0 % (B = 8) FASTER and the kernel-added error drops by a quarter (rel-L2) to a third
+  (KL). The task's bound was "< 3 % step time for the down-proj input"; the cost is negative for every site.
+- It does not reach the emulation's 0.069 (section 14.3, activations not quantised anywhere): the prompt's KV cache still comes
+  from the prefill graphs, which quantise their GEMM inputs to fp8 (activations are the moving operand there), and the cache of a
+  224-1,952-token prompt dominates what 64 decode steps attend to. The remaining lever is the prefill; not built.
+- Head (`lm`): 2 flips in 360 decisions with the fp8 input and 2 in 360 with the bf16 input (host f32 head on the same hidden
+  state, 4 prompts x 90 free-run steps; flipped gaps 0.010 / 0.013 and 0.016 / 0.114 logits): no measurable change at this sample
+  size; head time 1.42-1.44 ms either way. The head's error is its fp8 weight rows, not the activation.
+- Rows stay independent (there is no per-row scale left to get wrong): the 4 duplicated rows of the free run produced the same 90
+  tokens as their twins in both builds, and the hidden-state hash of the 8 x 64 run reproduced bitwise in a second process
+  (630ea8f53dd4f942 twice; default build 32df953bb6ad4784 three times, including the K = 10 and the old-prefill-stream builds).
+- Not measured: the 24-prompt bf16-checkpoint metrics of section 14 for this build (reference gone), a soak, B = 16 / 32 (build +
+  static check only), long context.
+
+### 17.5 Memory, confirmed on the full plan and to the plateau (MEASURED)
+
+- Full step shape (B = 8, 40 layers + head, 18 `nrt_execute` per rep, zero weights), the new `neffchain` default (log off): RSS
+  119.7 MB at every one of 4 checkpoints over 3,000 reps (**+0.000 KB per step**; section 15 had +4.4 .. +6.8 KB), 62.67 ms per rep
+  (unchanged).
+- The runtime default, head-only reps (2 executes each, `NEFFCHAIN_KEEP_MEMLOG=1`), 240,000 reps: RSS 107.5 MB -> +0.500 KB per rep
+  for 131,000 reps -> **171.4 MB, then flat for the remaining 108,000 reps** (+63.9 MB = the 64 MiB log buffer). So even without
+  the knob the growth is bounded at 64 MiB per process and reached after ~260,000 executes (~14,500 decode steps at B = 8): the
+  soak of section 15 (13,938 steps, +73 MB including the Python-side buffers) stopped just as it levelled off.
+
+### 17.6 Raw data
+
+`docs/neuron-loop-data/kernels/`: `device_j1..j5.txt` (bench, probe, fuzz, watchdog, memory and accuracy lines of the five device
+jobs), `gin16_accuracy_*.json` (per-prompt metrics and hidden-state hashes), `mutation_all.txt` (the full mutation run),
+`profile_decode_b2_k5_s2048.txt` (the `ana.py` summary of the neuron-profile capture).

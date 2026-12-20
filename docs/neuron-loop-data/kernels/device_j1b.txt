@@ -1,0 +1,59 @@
+probe nb rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_nb/log.txt
+CHAIN OK
+probe bk rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_bk/log.txt
+CHAIN OK
+probe bk_edge rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_bk_edge/log.txt
+CHAIN OK
+probe bk_oob rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_bk_oob/log.txt
+CHAIN OK
+probe bv rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_bv/log.txt
+CHAIN OK
+probe bv_edge rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_bv_edge/log.txt
+CHAIN OK
+probe bv_oob rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_bv_oob/log.txt
+CHAIN OK
+probe bv_row rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_bv_row/log.txt
+CHAIN OK
+probe bv_row_oob rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_bv_row_oob/log.txt
+CHAIN OK
+probe bv_flagbd rc=2
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_bv_flagbd/log.txt
+probe vmin rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_vmin/log.txt
+CHAIN OK
+probe vmax rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_vmax/log.txt
+CHAIN OK
+probe vadd rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_vadd/log.txt
+CHAIN OK
+probe kminadd rc=0
++ grep -m3 'ERROR\|FAIL\|CHAIN' /home/ubuntu/work/loop/083738_8adb59/out/probe_kminadd/log.txt
+CHAIN OK
+BENCH b2 d0->d1: mean 59.49 ms  min 51.08  max 109.50 p50 51.19  p10 51.10  p90 80.80 (n=60)
+BENCH b2b16 d0->d1: mean 51.21 ms  min 51.08  max 51.47 p50 51.20  p10 51.13  p90 51.32 (n=60)
+BENCH b2gd d0->d1: mean 51.67 ms  min 50.91  max 56.90 p50 51.24  p10 51.04  p90 53.11 (n=60)
+BENCH b2gdh d0->d1: mean 51.70 ms  min 50.93  max 60.92 p50 51.11  p10 51.02  p90 52.41 (n=60)
+BENCH b2gall d0->d1: mean 58.46 ms  min 50.30  max 109.46 p50 50.78  p10 50.40  p90 78.10 (n=60)
+BENCH b2 d0->d1: mean 62.99 ms  min 51.13  max 111.95 p50 54.02  p10 51.20  p90 87.76 (n=60)
+BENCH b2b16 d0->d1: mean 58.32 ms  min 51.10  max 97.84 p50 51.41  p10 51.19  p90 78.00 (n=60)
+BENCH b2gd d0->d1: mean 58.58 ms  min 50.97  max 117.68 p50 51.17  p10 50.99  p90 80.12 (n=60)
+BENCH b2gdh d0->d1: mean 55.82 ms  min 50.62  max 106.76 p50 50.85  p10 50.74  p90 70.65 (n=60)
+BENCH b2gall d0->d1: mean 51.98 ms  min 50.24  max 65.15 p50 50.41  p10 50.31  p90 57.25 (n=60)
+BENCH b2 d1->h1: mean 1.42 ms  min 1.41  max 1.43 p50 1.42  p10 1.41  p90 1.42 (n=40)
+BENCH b2gall d1->h1: mean 1.42 ms  min 1.41  max 1.43 p50 1.42  p10 1.41  p90 1.42 (n=40)
+BENCH b8 d0->d1: mean 61.05 ms  min 60.89  max 61.39 p50 60.99  p10 60.93  p90 61.24 (n=60)
+BENCH b8gd d0->d1: mean 66.79 ms  min 60.44  max 101.57 p50 60.68  p10 60.52  p90 82.47 (n=60)
+BENCH b8gall d0->d1: mean 64.42 ms  min 59.62  max 111.38 p50 59.76  p10 59.65  p90 76.35 (n=60)
+BENCH b8 d0->d1: mean 61.67 ms  min 60.90  max 70.96 p50 61.18  p10 60.95  p90 62.09 (n=60)
+BENCH b8gd d0->d1: mean 72.77 ms  min 60.45  max 147.28 p50 60.67  p10 60.53  p90 100.34 (n=60)
+BENCH b8gall d0->d1: mean 63.58 ms  min 59.61  max 90.40 p50 59.86  p10 59.66  p90 74.15 (n=60)

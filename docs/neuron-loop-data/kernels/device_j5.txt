@@ -1,0 +1,46 @@
++ export NEFFCHAIN=/home/ubuntu/work/nd_direct_k/neffchain
++ NEFFCHAIN=/home/ubuntu/work/nd_direct_k/neffchain
++ grep 'FUZZ\|FAIL\|OUT-OF\|GARB'
+ok   [check] OUT-OF-RANGE n_past = S in row 0: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] OUT-OF-RANGE n_past = S in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] OUT-OF-RANGE S + 1      in row 0: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] OUT-OF-RANGE S + 1      in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] OUT-OF-RANGE 2 S        in row 0: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] OUT-OF-RANGE 2 S        in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] OUT-OF-RANGE 10^6       in row 0: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] OUT-OF-RANGE 10^6       in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] OUT-OF-RANGE -1         in row 0: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] OUT-OF-RANGE -1         in row 3: exec error = None (offset below the row: NOT detectable by the end-of-row check); coverage 0/0
+ok   [check] GARBAGE offsets 0xFFFFFFFF in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] GARBAGE offsets 0x7FFFFFFF in row 3: exec error = 'daemon: ERR exec status=1006 step=0'; coverage 0/0
+ok   [check] GARBAGE offsets row 0 offsets in the last row in row 3: exec error = None; coverage 0/0
+FUZZ check PASS  (20 in-range cases, L=10 B=4 S=2048, 80 cache tensors with canaries, 47 s)
+MEM plan: start rss 119.7 MB inuse 169.9 MB mmap 192.6 MB arena 182.9 MB
+MEM plan: phase 0 rss 119.7 MB; 750 reps  62.66 ms/rep  per rep: rss +0.000 KB  inuse +0.001 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan: phase 1 rss 119.7 MB; 750 reps  62.68 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan: phase 2 rss 119.7 MB; 750 reps  62.66 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan: phase 3 rss 119.7 MB; 750 reps  62.68 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan: TOTAL 3000 reps per rep: rss +0.000 KB inuse +0.000 KB; after malloc_trim: rss 119.7 -> 108.1 MB
++ NEFFCHAIN_KEEP_MEMLOG=1
+MEM plan_memlog_default: start rss 107.5 MB inuse 86.0 MB mmap 223.2 MB arena 111.5 MB
+MEM plan_memlog_default: phase 0 rss 113.3 MB; 12000 reps   1.50 ms/rep  per rep: rss +0.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 1 rss 119.2 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 2 rss 125.1 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 3 rss 130.9 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 4 rss 136.8 MB; 12000 reps   1.46 ms/rep  per rep: rss +0.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 5 rss 142.6 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 6 rss 148.5 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 7 rss 154.4 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 8 rss 160.2 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 9 rss 166.1 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.500 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 10 rss 171.4 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.457 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 11 rss 171.4 MB; 12000 reps   1.46 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 12 rss 171.4 MB; 12000 reps   1.46 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 13 rss 171.4 MB; 12000 reps   1.46 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 14 rss 171.4 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 15 rss 171.4 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 16 rss 171.4 MB; 12000 reps   1.46 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 17 rss 171.4 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 18 rss 171.4 MB; 12000 reps   1.46 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: phase 19 rss 171.4 MB; 12000 reps   1.45 ms/rep  per rep: rss +0.000 KB  inuse +0.000 KB  mmap +0.000 KB  arena +0.000 KB
+MEM plan_memlog_default: TOTAL 240000 reps per rep: rss +0.273 KB inuse +0.000 KB; after malloc_trim: rss 171.4 -> 154.5 MB
