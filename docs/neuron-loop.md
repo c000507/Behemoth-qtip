@@ -328,7 +328,7 @@ Open:
 4. Host path: embedding gather and the per-step input writes still go through files (0.9-2.8 ms per step, 1.7 % - 4 %); an on-device embedding
    (jnp.take-style pool-indirect gather exists in `gather_synth.py`) plus a persistent position counter on the device would make the loop device-resident.
 5. Accuracy: measured against a bf16 checkpoint on 24 prompts and soaked for 1.4 x 10^4 steps (sections 14, 15); open: hundreds of prompts, 10^5 steps, lower activation error (14.4).
-   The DMA has no bound check: a wrong `n_past` writes outside the row.
+   The DMA has no bound check: a wrong `n_past` writes outside the row (closed on neff-kernels: host check + device clamp, section 16.4).
 6. Not integrated with the engine scheduler (a `Backend` behind `neuron_engine.cpp`).
 
 ## 14. Accuracy against a bf16 checkpoint reference (branch neff-soak) - MEASURED
@@ -492,7 +492,7 @@ gather and the two input writes (section 10). EOS is ignored.
 | replay: the same 6 together in shuffled rows | 6 / 6 equal |
 | long single stream (200-token prompt, 1,849 tokens, last fed position 2047) | completes; step p50 65.50 ms, max 68.29; first 200 steps p50 65.72, last 200 steps p50 65.42 (no growth with context: all 2048 slots are attended every step); 108 distinct tokens in the last 200 (no collapse into one repeated token) |
 | memory | device memory (neuron sysfs `device_mem/total`, both cores): 12,584,525,824 B at step 250, 12,585,508,864 B (+0.94 MiB, one step) from step ~750 to the end: flat. /dev/shm 0 MB throughout |
-| host memory | daemon RSS 1,394 -> 1,464 MB over 13,750 steps (**+5.3 MB per 1,000 steps**). Isolated afterwards with `tools/loop_rss.py` (serve plan without weights, 4,000 repetitions per phase): `run d0->h1` alone +6.8 / +4.4 KB per repetition (two consecutive phases; one repetition = 18 `nrt_execute` calls = ~0.25-0.4 KB per call), input writes (2 x 108 KB) 0.00, result reads 0.00. So the growth is inside `nrt_execute` (libnrt; `neffchain.cpp` only allocates two small vectors per group, freed), it does NOT fade over 12,000 repetitions. At 4.4 KB per step: 10^6 steps (~18 h at B = 8) would add ~4.4 GB of the box's 30 GB: harmless for a soak, a real leak for a server that runs for days (restart policy or a libnrt fix needed; not investigated further). The python driver fluctuates 187-486 MB (per-step records kept for the statistics) |
+| host memory | daemon RSS 1,394 -> 1,464 MB over 13,750 steps (**+5.3 MB per 1,000 steps**). Isolated afterwards with `tools/loop_rss.py` (serve plan without weights, 4,000 repetitions per phase): `run d0->h1` alone +6.8 / +4.4 KB per repetition (two consecutive phases; one repetition = 18 `nrt_execute` calls = ~0.25-0.4 KB per call), input writes (2 x 108 KB) 0.00, result reads 0.00. So the growth is inside `nrt_execute` (libnrt; `neffchain.cpp` only allocates two small vectors per group, freed), it does NOT fade over 12,000 repetitions. At 4.4 KB per step: 10^6 steps (~18 h at B = 8) would add ~4.4 GB of the box's 30 GB: harmless for a soak, a real leak for a server that runs for days (restart policy or a libnrt fix needed; not investigated further - RESOLVED in section 17.4: it is the runtime's bounded 64 MiB debug memory log, off by default in neffchain now). The python driver fluctuates 187-486 MB (per-step records kept for the statistics) |
 Reading: the loop is stable at the scale tried (14k steps, 104k tokens, 222 request lifecycles, position 0 to 2047 in every row, every
 row used 21-31 times). The step time is a flat 65.6 ms at B = 8 (section 10 measured 65.7 in a 64-step run). Rows are independent AND the result of a
 request does not depend on which row it occupies, on its neighbours or on when it ran: the bitwise equality holds for hidden states
@@ -751,8 +751,15 @@ Reading:
 - Rows stay independent (there is no per-row scale left to get wrong): the 4 duplicated rows of the free run produced the same 90
   tokens as their twins in both builds, and the hidden-state hash of the 8 x 64 run reproduced bitwise in a second process
   (630ea8f53dd4f942 twice; default build 32df953bb6ad4784 three times, including the K = 10 and the old-prefill-stream builds).
-- Not measured: the 24-prompt bf16-checkpoint metrics of section 14 for this build (reference gone), a soak, B = 16 / 32 (build +
-  static check only), long context.
+- Soak of this build (gin16 = q, o, h, d + lm head, clamp, watchdog 30 s, `SOAK_DEV_HASH=1`; `loop_soak.py`, B = 8, S = 2048, one
+  process, 2026-12-21): 82 requests / 33,033 tokens / 4,994 decode steps in 364 s, no error, no watchdog event; step p50 64.45 ms,
+  p99 66.26, max 68.13 (device part p50 61.37; the fp8 build's soak of section 15: 65.58 / 66.82 / 70.89), per-window p50 flat;
+  canary (10 instances in rows 0, 1, 2, 5, 6): tokens equal and per-step hidden-state hashes (daemon `hash`) equal = bitwise;
+  3 requests replayed alone in other rows (730 / 841 / 144 tokens) and together in shuffled rows: 3 / 3 and 3 / 3 equal; long
+  single stream 1,849 tokens to position 2047, p50 64.32 ms, max 67.60. Daemon RSS 1,388 MB at steps 250 and 500, 1,395 MB at step 750 (one jump)
+  and exactly flat from there through the 4,250 remaining steps, the replays and the long stream (section 15: +5.3 MB per 1,000 steps); device memory flat.
+- Not measured: the 24-prompt bf16-checkpoint metrics of section 14 for this build (reference gone), 10^5 steps, B = 16 / 32
+  (build + static check only), long context.
 
 ### 17.5 Memory, confirmed on the full plan and to the plateau (MEASURED)
 

@@ -1,0 +1,34 @@
+23:36:06 [soak] it 250 tokens 2000 done 9 step p50 65.0 max 66.8 ms; rss py 247 MB daemon 1388 MB shm 0 MB devmem [12585463808, 12585463808]
+23:36:25 [soak] it 500 tokens 4000 done 15 step p50 65.0 max 66.3 ms; rss py 223 MB daemon 1388 MB shm 0 MB devmem [12585463808, 12585463808]
+23:36:45 [soak] it 750 tokens 6000 done 21 step p50 65.1 max 67.9 ms; rss py 287 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:37:04 [soak] it 1000 tokens 8000 done 25 step p50 64.9 max 67.0 ms; rss py 262 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:37:23 [soak] it 1250 tokens 10000 done 31 step p50 65.2 max 67.3 ms; rss py 312 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:37:40 [soak] it 1500 tokens 12000 done 33 step p50 64.8 max 67.2 ms; rss py 323 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:37:57 [soak] it 1750 tokens 14000 done 36 step p50 64.9 max 66.5 ms; rss py 295 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:38:16 [soak] it 2000 tokens 16000 done 42 step p50 64.2 max 67.1 ms; rss py 342 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:38:33 [soak] it 2250 tokens 18000 done 46 step p50 64.4 max 66.5 ms; rss py 319 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:38:51 [soak] it 2500 tokens 20000 done 50 step p50 64.6 max 66.7 ms; rss py 364 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:39:11 [soak] it 2750 tokens 22000 done 55 step p50 64.3 max 65.6 ms; rss py 367 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:39:29 [soak] it 3000 tokens 24000 done 61 step p50 64.5 max 66.5 ms; rss py 377 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:39:49 [soak] it 3250 tokens 26000 done 68 step p50 64.3 max 66.4 ms; rss py 338 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:40:08 [soak] it 3500 tokens 28000 done 72 step p50 64.4 max 66.2 ms; rss py 345 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:40:25 [soak] it 3750 tokens 30000 done 74 step p50 64.4 max 68.1 ms; rss py 378 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:40:41 [soak] it 4000 tokens 31565 done 79 step p50 64.4 max 65.7 ms; rss py 379 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:40:57 [soak] it 4250 tokens 32202 done 80 step p50 64.2 max 65.3 ms; rss py 379 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:41:13 [soak] it 4500 tokens 32457 done 81 step p50 64.2 max 65.6 ms; rss py 381 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:41:29 [soak] it 4750 tokens 32707 done 81 step p50 64.2 max 65.4 ms; rss py 382 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:41:45 soak: 82 requests 33033 tokens 4994 steps wall 364 s; step ms p50 64.45 p99 66.26 max 68.13; canary {'instances': 10, 'rows': [0, 1, 2, 5, 6], 'tokens_equal': True, 'hashes_equal': True}
+23:42:32 replay alone id 0 limit n=1319 ngen=730 row 1->4: EQUAL
+23:43:27 replay alone id 1 long n=1200 ngen=841 row 2->5: EQUAL
+23:43:37 replay alone id 2 short n=415 ngen=144 row 3->6: EQUAL
+23:44:33 replay together (shuffled rows): 3/3 equal; alone 3/3 equal
+23:45:05 [long] it 500 tokens 500 done 0 step p50 64.4 max 66.9 ms; rss py 378 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:45:38 [long] it 1000 tokens 1000 done 0 step p50 64.2 max 65.2 ms; rss py 378 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:46:10 [long] it 1500 tokens 1500 done 0 step p50 64.4 max 65.8 ms; rss py 379 MB daemon 1395 MB shm 0 MB devmem [12586446848, 12586446848]
+23:46:32 long single stream: 1849 tokens to position 2047; step p50 64.32 max 67.60 ms
+SOAK {'wall_s': 364.36611104011536, 'requests': 82, 'tokens': 33033, 'steps': 4994, 'pure_steps': 3955, 'step_ms': {'n': 3955, 'mean': 64.62355919945256, 'p50': 64.45145606994629, 'p90': 65.32959938049316, 'p99': 66.26058101654053, 'p999': 67.12733411788943, 'max': 68.12620162963867, 'min': 64.00465965270996}, 'step_ms_dev': {'n': 3955, 'mean': 61.424019393173204, 'p50': 61.36580000000001, 'p90': 61.627100000000006, 'p99': 61.91455199999999, 'p999': 63.05521480000003, 'max': 65.0752, 'min': 61.115300000000005}, 'drift': [{'first_step': 0, 'n': 1000, 'mean': 65.0427086353302, 'p50': 65.02532958984375, 'p90': 65.72647094726562, 'p99': 66.65407180786133, 'p999': 67.34095597267157, 'max': 67.92235374450684, 'min': 64.12434577941895}, {'first_step': 1000, 'n': 1000, 'mean': 64.59528851509094, 'p50': 64.41974639892578, 'p90': 65.33076763153076, 'p99': 66.07573509216309, 'p999': 66.723984479904
+SOAK rss first/last 1388.15625 1395.3125 n samples 19
+SOAK job {'S': 2048, 'L': 40, 'B': 8, 'K': 5, 'NB': 16, 'seed': 23, 'total_tokens': 30000, 'replay_alone': 3, 'long_prompt': 200, 'canary_every': 8, 'sample_every': 250, 'out': 'soak_g16', 'plan': '/home/ubuntu/work/loop/093332_ea4428/ship/serve/plan.txt', 'tokdir': '/home/ubuntu/work/loop/144834_29f66d/ship/tok'}
+SOAK replay {'alone': [{'id': 0, 'kind': 'limit', 'n': 1319, 'ngen': 730, 'soak_row': 1, 'alone_row': 4, 'equal': True, 'first_diff': None}, {'id': 1, 'kind': 'long', 'n': 1200, 'ngen': 841, 'soak_row': 2, 'alone_row': 5, 'equal': True, 'first_diff': None}, {'id': 2, 'kind': 'short', 'n': 415, 'ngen': 144, 'soak_row': 3, 'alone_row': 6, 'equal': True, 'first_diff': None}], 'together_equal': [True, True, True]
+SOAK long {'n': 200, 'ngen': 1849, 'last_fed_pos': 2047, 'wall_s': 119.07955121994019, 'step_ms': {'n': 1847, 'mean': 64.33304490821065, 'p50': 64.32199478149414, 'p90': 64.54477310180664, 'p99': 64.79984283447266, 'p999': 65.96452522277858, 'max': 67.60430335998535, 'min': 63.83943557739258}, 'step_ms_first200': {'n': 200, 'mean': 64.34647560119629, 'p50': 64.27478790283203, 'p90': 64.53149318695068, 'p99'
+SOAK ok True
