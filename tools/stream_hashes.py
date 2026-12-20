@@ -3,7 +3,7 @@
 
 Every serving builder is deterministic python: for a fixed config the five engine streams (PE / ACT / DVE / Pool / SP)
 are fixed bytes. A change to any of them can alter device numerics or timing without any off-device signal (there is no
-emulator), so the streams of ~15 representative configs are hashed (sha256) and committed in tools/stream_hashes.json.
+emulator), so the streams of ~20 representative configs are hashed (sha256) and committed in tools/stream_hashes.json.
 
   python3 tools/stream_hashes.py            compare against the committed file (exit 1 on any difference)
   python3 tools/stream_hashes.py --update   rewrite the file (do this in the same commit as an intended change,
@@ -70,7 +70,11 @@ CONFIGS = {
     "batch kv8 B2 S512 K2 pmask": dec(2, 512, 2, pmask=True),
     "batch kv8 B2 S2048 K5 pmask dapp": dec(2, 2048, 5, pmask=True, dapp=True),
     "batch kv8 B8 S512 K2 pmask dapp": dec(8, 512, 2, pmask=True, dapp=True),
+    "batch kv8 B2 S2048 K5 pmask dapp gin16": dec(2, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}),
+    "batch kv8 B8 S2048 K5 pmask dapp gin16": dec(8, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}),
+    "batch kv8 B8 S512 K2 pmask dapp noguard": dec(8, 512, 2, pmask=True, dapp=True, dapp_guard=None),
     "head B2": head(2),
+    "head B8 lm16": head(8, gin16={"lm"}),
     "head B8 dbglog": head(8, dbglog=True),
     "batch kv8 B4 S512 K2": dec(4, 512, 2),
     "batch kv8 B16 S2048 K1 alias b16": dec(16, 2048, 1, alias=True, b16={"gu", "rms", "o"}),

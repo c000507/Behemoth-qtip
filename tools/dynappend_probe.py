@@ -53,7 +53,15 @@ def dyn_dma(sem, src, src_dims, tbl, reg, dst_dims, elem, ext, wait=None, flag=0
     return bytes(b) + bytes(e)
 
 
-def emit(out, ext_on=True, flag=int(__import__("os").environ.get("FLAG", "0xbc"), 0)):
+def emit(out, ext_on=True, flag=None):
+    """FLAGK / FLAGV: byte 39 of the K / V DMA (0 = no bound check; 0x80 | reg = device bound check against the size in
+    the op218 extension, EXTK / EXTV bytes: the runtime refuses to LOAD if the write span exceeds that size, and checks
+    register offset + span <= size at run time)."""
+    env = __import__("os").environ
+    flag = int(env.get("FLAG", "0"), 0) if flag is None else flag
+    fk = int(env.get("FLAGK", hex(flag)), 0)
+    fv = int(env.get("FLAGV", hex(flag + (1 if flag else 0))), 0)
+    ek, ev = int(env.get("EXTK", "1024"), 0), int(env.get("EXTV", "512"), 0)
     s = 0x4000 + 64
     A = {}
     for nm, sz in (("POS", 64), ("NEW", 256)):
@@ -66,19 +74,24 @@ def emit(out, ext_on=True, flag=int(__import__("os").environ.get("FLAG", "0xbc")
     pool += reg_load(60, A["POS"])
     pool += reg_load(62, A["POS"] + 4)
     pool += reg_alu(6, 62, 63, 512)
+    # REG_EXTRA="K:op:imm,V:op:imm,...": more register ALU ops (dst = src) on the K (reg 60) / V (reg 63) offsets after the
+    # ones above, in order: the probe for an on-device clamp (ALU 9 = min, 8 = max, 4 = add) of the append offset
+    for it in [x for x in __import__("os").environ.get("REG_EXTRA", "").split(",") if x]:
+        which, op_, imm_ = it.split(":")
+        r_ = 60 if which == "K" else 63
+        pool += reg_alu(int(op_), r_, r_, int(imm_, 0))
     pool += g.slot(160, wait=(9, 16))
     # K column: src = SB NEW bytes 0..3 of every partition (4 x 1 B), dst = table 0 (in0) + reg60 + j * 512 + d * 2048
     import os
     parts = os.environ.get("PARTS", "KV")
-    d = dyn_dma(10, g.sbuf(A["NEW"]), (1, g.PART_STRIDE, 4, 128), 0, 60, (512, 2048, 4, 128), 1, 1024, flag=flag)
+    d = dyn_dma(10, g.sbuf(A["NEW"]), (1, g.PART_STRIDE, 4, 128), 0, 60, (512, 2048, 4, 128), 1, ek, flag=fk)
     if "K" in parts:
         pool += d if ext_on else d[:64]
     else:
         pool += g.dma(10, g.sbuf(A["NEW"]), (1, 1, 1, 1), g.sbuf(A["NEW"] + 8), (1, 1, 1, 1), 1)
     # V row: src = SB NEW[p, 64:192] for p = 0..3 (4 x 128 B), dst = table 3 (in3) + reg63 (contiguous 512 B)
-    d = dyn_dma(11, g.sbuf(A["NEW"] + 64), (g.PART_STRIDE, 128, 128, 4), 3, 63, (128, 512, 128, 4), 1, 512, flag=flag + (1 if flag else 0))
     # simpler: one 512-byte contiguous chunk from partition-major source is not possible; 4 descriptors of 128 B
-    d = dyn_dma(11, g.sbuf(A["NEW"] + 64), (g.PART_STRIDE, 1, 4, 1), 3, 63, (128, 1, 4, 1), 128, 512, flag=flag + (1 if flag else 0))
+    d = dyn_dma(11, g.sbuf(A["NEW"] + 64), (g.PART_STRIDE, 1, 4, 1), 3, 63, (128, 1, 4, 1), 128, ev, flag=fv)
     if "V" in parts:
         pool += d if ext_on else d[:64]
     else:
@@ -95,9 +108,9 @@ def emit(out, ext_on=True, flag=int(__import__("os").environ.get("FLAG", "0xbc")
     return qr.container(out, streams, sp, IN_SHAPES, [(128, 4)], "dynprobe", act_set="exp")
 
 
-def main(work: Path, tt=77, tok=9, ext_on=True):
+def prepare(plan: Path, tt=77, tok=9, ext_on=True):
+    """plan dir (inputs + NEFF + plan.txt) for one probe run; -> (K, V, new) the inputs for check()."""
     rng = np.random.default_rng(3)
-    plan = work / "plan"
     plan.mkdir(parents=True, exist_ok=True)
     K = rng.integers(0, 256, (128, 4, 512), dtype=np.uint8)
     V = rng.integers(0, 256, (64, 512), dtype=np.uint8)
@@ -112,19 +125,33 @@ def main(work: Path, tt=77, tok=9, ext_on=True):
     for i, a in enumerate(ins):
         np.ascontiguousarray(a).tofile(plan / f"in{i}.bin")
         lines.append(f"buf in{i} {a.nbytes} in{i}.bin")
-    (plan / "dynprobe.neff").write_bytes(emit(work / "e", ext_on).read_bytes())
+    (plan / "dynprobe.neff").write_bytes(emit(plan.parent / (plan.name + "_e"), ext_on).read_bytes())
     lines += ["buf O 2048", "step dynprobe.neff " + ",".join(f"input{i}=in{i}" for i in range(len(ins))) + " output0=O",
               "out in0", "out in3", "iters 1"]
     (plan / "plan.txt").write_text("\n".join(lines) + "\n")
-    neffchain_run.run(plan, work / "out", timeout=300)
-    K2 = np.fromfile(work / "out" / "in0", np.uint8).reshape(128, 4, 512)
-    V2 = np.fromfile(work / "out" / "in3", np.uint8).reshape(64, 512)
+    return K, V, new
+
+
+def check(outdir: Path, K, V, new, tt, tok):
+    """tt / tok: where the writes are EXPECTED (after any clamp); prints and returns exactness + where bytes changed."""
+    K2 = np.fromfile(outdir / "in0", np.uint8).reshape(128, 4, 512)
+    V2 = np.fromfile(outdir / "in3", np.uint8).reshape(64, 512)
     Ke = K.copy()
     Ke[:, :, tt] = new[:, :4]
     Ve = V.copy()
     Ve[tok] = new[:4, 64:192].reshape(-1)
-    print("K col write exact:", np.array_equal(K2, Ke), "changed bytes", int((K2 != K).sum()),
-          "V row write exact:", np.array_equal(V2, Ve), "changed bytes", int((V2 != V).sum()))
+    kc = sorted(set(np.nonzero(K2 != K)[2].tolist()))
+    vr = sorted(set(np.nonzero(V2 != V)[0].tolist()))
+    okk, okv = bool(np.array_equal(K2, Ke)), bool(np.array_equal(V2, Ve))
+    print("K col write exact:", okk, "changed bytes", int((K2 != K).sum()), "columns", kc[:8],
+          "V row write exact:", okv, "changed bytes", int((V2 != V).sum()), "rows", vr[:8])
+    return okk, okv, kc, vr
+
+
+def main(work: Path, tt=77, tok=9, ext_on=True):
+    K, V, new = prepare(work / "plan", tt, tok, ext_on)
+    neffchain_run.run(work / "plan", work / "out", timeout=300)
+    check(work / "out", K, V, new, tt, tok)
 
 
 if __name__ == "__main__":

@@ -108,6 +108,13 @@ class Cfg(bs.Cfg):
         # (DMA destination = table + a Pool register loaded from one more shared input, `aoff` [1, 4 * M] u32 byte
         # offsets K | V | SK | SV per row); the mask is then valid for keys 0..n_past (no slot S - 1 special case).
         self.dapp = False
+        # dapp_guard: device-side protection of the append destination (the DMA itself has no bound check):
+        #   None     the host is the only guard (tools/loop_box.py check_append_offsets)
+        #   "clamp"  two Pool register ALU ops per DMA (max with the row's first byte, min with its last valid offset):
+        #            a wrong offset can only hit the row's own cache, never another row or memory outside the tensor
+        #   "check"  the runtime's DGE bound check (byte 39 = 0x80 | bound register, op218 extension = the end of the
+        #            row's region): an offset beyond it fails the execution (out-of-bound notification) instead of writing
+        self.dapp_guard = "clamp"         # default: measured cost <= 0.2 ms / step (inside the run-to-run noise), fuzzed on device
         # head (separate graph, M rows): final rms norm (gain in input 3) + fp8 lm_head shard [H, NV] weights-moving
         # + per-column scale + on-device argmax of the shard (value, 1-based index) per row; dbglog: also the logits
         self.head, self.NV, self.dbglog = False, 65536, False
@@ -115,6 +122,11 @@ class Cfg(bs.Cfg):
         self.alias = False        # all-reduce results in place (arA = Po, arB = dn), h1 / y in the residual tile xT
         self.b16 = set()          # bf16 transients: 'gu' (MLP g/u/th tiles), 'rms' (xn/hn), 'o' (attention output tiles)
         self.ar16 = False         # bf16 all-reduce payload (cast after the column scale, widened in the residual add)
+        # gin16: GEMM inputs that go to the PE as bf16 tiles instead of per-row fp8 codes (weights stay fp8, moving):
+        # 'q' (xn -> q/k/v), 'o' (attention output -> o-proj), 'h' (hn -> gate/up), 'd' (silu(g)*u -> down-proj), and in
+        # the head graph 'lm' (normed hidden state -> lm_head). No quantise chain (absmax, scale, cast) for that site and
+        # no fp8 activation error (docs/neuron-loop.md 14.3: the largest error source). Implies the matching b16 tiles.
+        self.gin16 = set()
         assert CH % 128 == 0
 
 
@@ -134,13 +146,42 @@ def reg_load(reg, sb_addr, wait=None):
     return bytes(b)
 
 
-def dyn_dma(sem, src, src_dims, tbl, reg, dst_dims, elem, wait=None):
-    """PSEUDO_DMA_DIRECT2D whose DESTINATION is table `tbl` + the byte offset in Pool register `reg` (marker 0x28,
-    no bound check): the append position is data."""
+def dyn_dma(sem, src, src_dims, tbl, reg, dst_dims, elem, wait=None, bound=None):
+    """PSEUDO_DMA_DIRECT2D whose DESTINATION is table `tbl` + the byte offset in Pool register `reg` (marker 0x28):
+    the append position is data. bound = (bound register, size): the runtime's bound check - byte 39 = 0x80 | a register
+    that RECEIVES the largest valid offset (it must not be `reg`: the probe that named the offset register itself got
+    every write at the last valid position), and a PSEUDO_EXTENSION (op218, 64 B) whose u32 @16 is the size the write
+    must stay below; a larger offset fails the execution with an out-of-bound notification. The runtime refuses to
+    load the NEFF if the write span alone exceeds the size (device probes 2026-12-21, tools/dynappend_probe.py)."""
     b = bytearray(gs.dma(sem, src, src_dims, gs.hbm(0), dst_dims, elem, wait=wait))
     struct.pack_into("<Q", b, 40, (0x28 << 56) | (tbl << 32) | reg)
     b[62], b[63] = 3, 3
+    if bound is None:
+        return bytes(b)
+    breg, size = bound
+    assert breg != reg
+    b[39] = 0x80 | breg
+    e = bytearray(64)
+    e[0] = 218
+    struct.pack_into("<I", e, 16, size)
+    return bytes(b) + bytes(e)
+
+
+def reg_alu(op, src, dst, imm, wait=None):
+    """Pool op168: register dst = register src (op) imm. Device-verified ALU codes: 6 = mul (the neuronx-cc oracle),
+    4 = add, 8 = max, 9 = min (tools/dynappend_probe.py REG_EXTRA probes, 2026-12-21)."""
+    b = bytearray(64)
+    gs._head(b, 168, wait)
+    b[12], b[13], b[14], b[15] = op, 8, 1, 0
+    struct.pack_into("<III", b, 16, src, dst, imm)
     return bytes(b)
+
+
+def append_bounds(c):
+    """per append array (K, V, SK, SV): (bytes of one row's region in the cache tensor, span of one append write)."""
+    NKV, S, CHL = c.NKV, c.S, min(c.CH, c.S)
+    return ((128 * NKV * S, (128 - 1) * NKV * CHL + (NKV - 1) * CHL + 1), (S * 512, NKV * 128),
+            (NKV * S * 4, (NKV - 1) * S * 4 + 4), (S * NKV * 4, NKV * 4))
 
 
 def nin(c):
@@ -245,6 +286,10 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                                                        c.G, c.H, c.I)
     NTq, NC = RT + VT, c.NC
     assert 2 <= M <= 32
+    assert set(c.gin16) <= {"q", "o", "h", "d", "lm"}, c.gin16
+    if not c.head:
+        c.b16 = set(c.b16) | ({"rms"} if c.gin16 & {"q", "h"} else set()) | ({"o"} if "o" in c.gin16 else set()) | (
+            {"gu"} if "d" in c.gin16 else set())
     assert c.kv8 or NKV * ST * 512 <= n.BANK
     NIN_ = nin(c)
     if c.kv8 and slot_bytes is None:      # 3 chunk slots if they fit next to the smallest ring, else 2
@@ -333,9 +378,12 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             bk.read(bank, n.SEM_ACT, a)
         return a
 
-    def proj(w, KTp, N, stat, banks6, dst, stage, first_wait, qs, odt=gs.FP32, row_cb=None):
+    def proj(w, KTp, N, stat, banks6, dst, stage, first_wait, qs, odt=gs.FP32, row_cb=None, sdt=FP8):
         """weights-moving fp8 projection: dst [128, (N/128)*M] tiles = (A W) with
-        the per-row act scale applied (ws column scales applied by the caller)."""
+        the per-row act scale applied (ws column scales applied by the caller).
+        sdt = bf16: the stationary activation tiles are bf16 (stat(k) = address of bf16 tile k), qs = None (no
+        activation scale)."""
+        ses = 2 if sdt == BF else 1
         R = ring
         a = None
         rb_prev = [None]
@@ -349,9 +397,9 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                 if ch["i"] not in P.waited:
                     P.pe_wait(R.sems[ch["slot"]], 16 * (ch["gen"] + 1))
                     P.waited.add(ch["i"])
-                ins = bytearray(n.ldweights(stat(k) + M - 1, M, 128, M, 0,
+                ins = bytearray(n.ldweights(stat(k) + ses * (M - 1), M, 128, M, 0,
                                             wait=first_wait if (g0 == 0 and k == 0) else None))
-                ins[32], ins[33] = FP8, 0
+                ins[32], ins[33] = sdt, 0
                 P.pe += ins
                 last_k_of_chunk = k == ch["k0"] + ch["kc"] - 1
                 for j, (c0, nc) in enumerate(runs):
@@ -371,7 +419,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             if row_cb is not None and rb_prev[0] is not None:     # the previous group's consumers have read rowbuf
                 P.act_op(L["hz"], L["hz"], 1, n.F_COPY, nch=1, wait=(n.SEM_DVE, rb_prev[0]))
             ar = P.act_op(B[banks6[0]], L["rowbuf"], ncols, n.F_COPY, nch=M, wait=(n.SEM_PE, P.c["pe"]),
-                          scale_ptr=qs)
+                          **({} if qs is None else {"scale_ptr": qs}))
             for j in range(len(runs)):
                 bk.read(banks6[j], n.SEM_ACT, ar)
             if row_cb is not None:
@@ -569,10 +617,19 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                         (SKix, L["nsk"], (PSd, M * PSd, 1, NKV), (NKV * S * 4, S * 4, 1, NKV), 4),
                         (SVix, L["ksc"] + 4, (PSd, M * PSd, 1, NKV), (S * NKV * 4, 4, 1, NKV), 4))):
                     first = b == 0 and kind == 0
-                    P.pool_items += reg_load(DYN_REG0 + kind, L["aoff"] + 4 * (kind * M + b),
+                    r_ = DYN_REG0 + kind
+                    P.pool_items += reg_load(r_, L["aoff"] + 4 * (kind * M + b),
                                              (SD["const"], CW * (l + 1)) if first else None)
-                    P.pool_items += dyn_dma(SD["kv"], n.sbuf(srcb + b * PSd), sdims, tbl, DYN_REG0 + kind, ddims, elem,
-                                            wait=w if first else None)
+                    rowb, span = append_bounds(c)[kind]
+                    bound = None
+                    if c.dapp_guard == "clamp":
+                        P.pool_items += reg_alu(n.ALU_MAX, r_, r_, b * rowb) + reg_alu(n.ALU_MIN, r_, r_, (b + 1) * rowb - span)
+                    elif c.dapp_guard == "check":
+                        bound = (DYN_REG0 - 4 + kind, (b + 1) * rowb)
+                    else:
+                        assert c.dapp_guard is None, c.dapp_guard
+                    P.pool_items += dyn_dma(SD["kv"], n.sbuf(srcb + b * PSd), sdims, tbl, r_, ddims, elem,
+                                            wait=w if first else None, bound=bound)
         else:
             for j in range(NKV):          # K^T column POS: 1-byte elements
                 P.pool_items += n.dma(SD["kv"], n.sbuf(j * M * PSd + L["k8r"]), (1, PSd, 128, M),
@@ -782,9 +839,14 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         RB16 = BF if "rms" in B16 else gs.FP32
         d_xn = rms(L["xT"], L["xn"], L["gw1"], KT, 1, ext_x, RB16)
         # ---------------- qkv (rows) + rope
-        a_q, s_q = quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, RB16)
-        a_P = proj(wn("wcat", l), KT, NC, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7], L["PT"], 0,
-                   (n.SEM_ACT, a_q), s_q)
+        G16 = c.gin16
+        if "q" in G16:
+            a_P = proj(wn("wcat", l), KT, NC, lambda k: L["xn"] + 2 * M * k, [2, 3, 4, 5, 6, 7], L["PT"], 0,
+                       (n.SEM_DVE, d_xn), None, sdt=BF)
+        else:
+            a_q, s_q = quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, RB16)
+            a_P = proj(wn("wcat", l), KT, NC, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7], L["PT"], 0,
+                       (n.SEM_ACT, a_q), s_q)
         colscale(L["PT"], L["wsq"], NTq, (n.SEM_ACT, a_P))
         d_pt = ve.n
         per_rot = n.BANK // (4 * M)            # rope tiles per PSUM bank (waves through banks 1 / 0 beyond M = 25)
@@ -876,9 +938,13 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                                                            n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, wait, upd))
         d_o = ve.n
         # ---------------- o-proj + all-reduce + residual, rms2
-        a_q, s_o = quantize(L["o"], NQ, L["o8"], (n.SEM_DVE, d_o), 1, BF if "o" in B16 else gs.FP32)
-        a_P = proj(wn("wo", l), NQ, H, lambda h: L["o8"] + M * h, [2, 3, 4, 5, 6, 7], L["Po"], 0,
-                   (n.SEM_ACT, a_q), s_o)
+        if "o" in G16:
+            a_P = proj(wn("wo", l), NQ, H, lambda h: L["o"] + 2 * M * h, [2, 3, 4, 5, 6, 7], L["Po"], 0,
+                       (n.SEM_DVE, d_o), None, sdt=BF)
+        else:
+            a_q, s_o = quantize(L["o"], NQ, L["o8"], (n.SEM_DVE, d_o), 1, BF if "o" in B16 else gs.FP32)
+            a_P = proj(wn("wo", l), NQ, H, lambda h: L["o8"] + M * h, [2, 3, 4, 5, 6, 7], L["Po"], 0,
+                       (n.SEM_ACT, a_q), s_o)
         colscale(L["Po"], L["wso"], KT, (n.SEM_ACT, a_P))
         if c.ar16:
             ve.op(ttx(L["Po"], flat(KT * M), L["Po"], flat(KT * M), L["arS"], flat(KT * M), n.ALU_MAX, out_dt=6))
@@ -889,9 +955,14 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                    RB16)
         # ---------------- MLP
         GU = BF if "gu" in B16 else gs.FP32
-        a_q, s_h = quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 7, RB16)
-        proj(wn("wg", l), KT, I, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5], L["g"], 6, (n.SEM_ACT, a_q), s_h, GU)
-        a_u = proj(wn("wu", l), KT, I, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5], L["u"], 7, None, s_h, GU)
+        if "h" in G16:
+            hst = lambda k: L["hn"] + 2 * M * k
+            proj(wn("wg", l), KT, I, hst, [0, 1, 2, 3, 4, 5], L["g"], 6, (n.SEM_DVE, d_hn), None, GU, sdt=BF)
+            a_u = proj(wn("wu", l), KT, I, hst, [0, 1, 2, 3, 4, 5], L["u"], 7, None, None, GU, sdt=BF)
+        else:
+            a_q, s_h = quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 7, RB16)
+            proj(wn("wg", l), KT, I, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5], L["g"], 6, (n.SEM_ACT, a_q), s_h, GU)
+            a_u = proj(wn("wu", l), KT, I, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5], L["u"], 7, None, s_h, GU)
         colscale(L["g"], L["wsg"], FT, (n.SEM_ACT, a_u), GU)
         colscale(L["u"], L["wsu"], FT, None, GU)
         if GU == BF:
@@ -910,9 +981,13 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             ve.op(n.ts, L["th"], L["th"], FT * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5, ext=(n.SEM_ACT, a_th))
             ve.op(n.tensor_tensor, L["th"], L["g"], L["th"], FT * M, n.ALU_MUL)
             ve.op(n.tensor_tensor, L["th"], L["u"], L["th"], FT * M, n.ALU_MUL)
-        a_q, s_a = quantize(L["th"], FT, L["a8"], (n.SEM_DVE, ve.n), 7, GU)
-        a_d = proj(wn("wd", l), FT, H, lambda f: L["a8"] + M * f, [0, 1, 2, 3, 4, 5], L["dn"], 6, (n.SEM_ACT, a_q),
-                   s_a)
+        if "d" in G16:
+            a_d = proj(wn("wd", l), FT, H, lambda f: L["th"] + 2 * M * f, [0, 1, 2, 3, 4, 5], L["dn"], 6,
+                       (n.SEM_DVE, ve.n), None, sdt=BF)
+        else:
+            a_q, s_a = quantize(L["th"], FT, L["a8"], (n.SEM_DVE, ve.n), 7, GU)
+            a_d = proj(wn("wd", l), FT, H, lambda f: L["a8"] + M * f, [0, 1, 2, 3, 4, 5], L["dn"], 6, (n.SEM_ACT, a_q),
+                       s_a)
         colscale(L["dn"], L["wsd"], KT, (n.SEM_ACT, a_d))
         if c.ar16:
             ve.op(ttx(L["dn"], flat(KT * M), L["dn"], flat(KT * M), L["arS"], flat(KT * M), n.ALU_MAX, out_dt=6))
@@ -1038,8 +1113,10 @@ def _head_streams(c, L, P, ve, bk, B, SD, CW, ring, ring_sems, quantize, rms, to
     a_xT = to_tiles(L["x"], KT, L["xT"], 0, first_wait=(SD["x"], 16))
     P.pe_wait(SD["ones"], CW)
     ve.op(n.ts, L["hz"], L["hz"], 1, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, ext=(SD["const"], CW))   # gw1 / iota / gbase landed
-    d_xn = rms(L["xT"], L["xn"], L["gw1"], KT, 1, (n.SEM_ACT, a_xT), gs.FP32)
-    a_q, s_q = quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, gs.FP32)
+    LM16 = "lm" in c.gin16
+    d_xn = rms(L["xT"], L["xn"], L["gw1"], KT, 1, (n.SEM_ACT, a_xT), 6 if LM16 else gs.FP32)
+    if not LM16:
+        a_q, s_q = quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, gs.FP32)
     dbg_cnt = [0]
 
     def cb(g0, ncols, ar):
@@ -1063,7 +1140,11 @@ def _head_streams(c, L, P, ve, bk, B, SD, CW, ring, ring_sems, quantize, rms, to
         if g + 2 < NG:
             P.pool_items += ws_dma(g + 2, wait=(n.SEM_DVE, d_y))
         return ve.n
-    proj("lm", KT, NV, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7], None, 1, (n.SEM_ACT, a_q), s_q, row_cb=cb)
+    if LM16:
+        proj("lm", KT, NV, lambda k: L["xn"] + 2 * M * k, [2, 3, 4, 5, 6, 7], None, 1, (n.SEM_DVE, d_xn), None, row_cb=cb,
+             sdt=6)
+    else:
+        proj("lm", KT, NV, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7], None, 1, (n.SEM_ACT, a_q), s_q, row_cb=cb)
     # ---------------- combine the groups
     ve.op(n.reduce, L["hm"], L["hr"], NG, n.ALU_MAX, nch=M)
     ve.op(ttx(L["hm"], flat(NG), L["hr"], bc1(NG), L["hc"], flat(NG), n.ALU_SUB, nch=M))
@@ -1125,7 +1206,8 @@ def dbg_regions(c: Cfg):
 
 def emit(outdir, c: Cfg, name="batch", layers=1, dbg=()):
     streams, sp_dma, info = build(c, layers=layers, dbg=dbg)
-    assert max(len(v) for v in streams.values()) // 64 <= 65536, "engine stream > 65536 instructions"
+    import stream_check
+    stream_check.assert_caps(streams, f"batch_stream {name}")
     outs = [(c.M, c.H)] + ([] if c.kv8 else [(c.M, 2 * c.NKV * 128)] * layers) + ([(128, sum(nf for _, nf in dbg))] if dbg else [])
     nb = 4 * 128 * c.KT * c.M
     ccd = {"vvars": [(f"{name}_cc{i}", (i % 4) * ((nb + 4095) // 4096 * 4096), nb) for i in range(4 * layers)],

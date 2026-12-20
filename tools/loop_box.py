@@ -55,6 +55,14 @@ class Daemon:
                 raise RuntimeError(f"daemon died while loading, see {logf}")
             if line.strip() == "READY":
                 break
+        # watchdog (neffchain `wd MS`): a `run` that hangs longer makes the daemon print ERR and exit 3, which surfaces
+        # here as RuntimeError -> the caller restarts the daemon (weights have to be streamed again). LOOP_WD_MS=0: off.
+        wd = int(os.environ.get("LOOP_WD_MS", "30000"))
+        if wd:
+            try:
+                self.cmd(f"wd {wd}")
+            except RuntimeError:        # an older neffchain binary without the command
+                pass
 
     def send(self, s):
         self.p.stdin.write(s + "\n")
@@ -110,6 +118,10 @@ class Daemon:
             p.unlink()
         return res
 
+    def hash(self, view, off, nbytes):
+        """fnv1a-64 (hex) of device bytes, computed by the daemon (no file round trip): per-step canaries."""
+        return self.cmd(f"hash {view} {off} {nbytes}").split()[1]
+
     def z(self, view):
         self.cmd(f"z {view}")
 
@@ -161,15 +173,46 @@ def append_offsets(npast, B, S):
     nb, ntl = S // CHL, CHL // 128
     KB = 128 * NKV * CHL
     off = np.zeros((4, B), np.uint32)
+    if len(npast) != B:
+        raise ValueError(f"append_offsets: {len(npast)} positions for B = {B} rows")
     for b in range(B):
-        n_ = npast[b]
+        n_ = int(npast[b])
+        # the append DMA has NO device bound check (docs/neuron-loop.md section 8): an offset outside the row is an
+        # out-of-bounds write into another row's cache or past the tensor. This check is the guard.
+        if not 0 <= n_ < S:
+            raise ValueError(f"append_offsets: row {b} n_past = {n_} outside [0, {S}) - refusing to build an out-of-row "
+                             f"append offset")
         blk, tt = n_ // CHL, n_ % CHL
         pp, kt = tt % 128, tt // 128
         off[0, b] = (b * nb + blk) * KB + tt
         off[1, b] = ((b * nb + blk) * 128 * ntl + pp * ntl + kt) * 512
         off[2, b] = (b * NKV * S + n_) * 4
         off[3, b] = ((b * nb + blk) * 128 * ntl + pp * ntl + kt) * NKV * 4
+    check_append_offsets(off, B, S)
     return off.reshape(1, 4 * B)
+
+
+def append_bounds(B, S):
+    """per array (K, V, SK, SV): (bytes of one row's region, span of one append write inside it) - the device writes
+    [off, off + span) with off from `append_offsets`; row b owns [b * rowbytes, (b + 1) * rowbytes)."""
+    nb, ntl = S // CHL, CHL // 128
+    rowK = nb * 128 * NKV * CHL
+    return ((rowK, (128 - 1) * NKV * CHL + (NKV - 1) * CHL + 1),          # K^T column: 128 d x NKV heads, 1 B each
+            (nb * 128 * ntl * 512, (NKV - 1) * 128 + 128),                  # V row: NKV x 128 B contiguous
+            (NKV * S * 4, (NKV - 1) * S * 4 + 4),                           # SK: one f32 per kv head, stride S
+            (nb * 128 * ntl * NKV * 4, NKV * 4))                            # SV: NKV f32 contiguous
+
+
+def check_append_offsets(off, B, S):
+    """every append write of row b must stay inside row b's region of the cache tensor (host-side bound check of the
+    values that become DMA destinations). off: [4, B] or [1, 4 * B] u32."""
+    off = np.asarray(off, np.uint32).reshape(4, B).astype(np.int64)
+    for k, (rowbytes, span) in enumerate(append_bounds(B, S)):
+        for b in range(B):
+            lo = int(off[k, b]) - b * rowbytes
+            if not (0 <= lo and lo + span <= rowbytes):
+                raise ValueError(f"append offset out of row: array {'K V SK SV'.split()[k]} row {b} offset {int(off[k, b])} "
+                                 f"(row region [{b * rowbytes}, {(b + 1) * rowbytes}), write span {span})")
 
 
 def stream_dec_weights(d, c, L, B, cache_of=None):

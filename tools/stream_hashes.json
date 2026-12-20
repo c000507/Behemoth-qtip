@@ -45,7 +45,14 @@
   "Activation0.bin": "cf2c6a87c052cd63cfc4",
   "DVE0.bin": "79c3cdc009c69779ff3d",
   "PE0.bin": "a5e6aced4478f6f2acbf",
-  "Pool0.bin": "2078b4434d5e4ee64f1b",
+  "Pool0.bin": "50d233fc01a6c0750d8a",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B2 S2048 K5 pmask dapp gin16": {
+  "Activation0.bin": "024590557a7a1a4ba216",
+  "DVE0.bin": "30f13d8ea4757def6ef9",
+  "PE0.bin": "b087a10f73d642349952",
+  "Pool0.bin": "a67550311d333aad9e25",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
  "batch kv8 B2 S512 K2 pmask": {
@@ -62,7 +69,21 @@
   "Pool0.bin": "6d98eccfa4f8eda52cbf",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
+ "batch kv8 B8 S2048 K5 pmask dapp gin16": {
+  "Activation0.bin": "be461a5049c42eb5d386",
+  "DVE0.bin": "8828ab8787dea1ea970f",
+  "PE0.bin": "d9449fa6ebd496bf7a92",
+  "Pool0.bin": "6fe09ea3bc8d840bc64d",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
  "batch kv8 B8 S512 K2 pmask dapp": {
+  "Activation0.bin": "d764f03f619fc0f2d469",
+  "DVE0.bin": "f0692f747f6d6cb3e882",
+  "PE0.bin": "b82a3414fc0aabe2aaff",
+  "Pool0.bin": "d8488e0b94f27a265a71",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B8 S512 K2 pmask dapp noguard": {
   "Activation0.bin": "d764f03f619fc0f2d469",
   "DVE0.bin": "f0692f747f6d6cb3e882",
   "PE0.bin": "b82a3414fc0aabe2aaff",
@@ -97,6 +118,13 @@
   "Pool0.bin": "347c43f53d1ad2d92571",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
+ "head B8 lm16": {
+  "Activation0.bin": "e9234396eef4b7f6562d",
+  "DVE0.bin": "f7ddb042c63acd86ec0d",
+  "PE0.bin": "a7616b5e3a74abc1c6a6",
+  "Pool0.bin": "6802c26125c1fe94a586",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
  "prefill kv8 T0=0 K5 S2048": {
   "Activation0.bin": "0887e1e7f0405e073704",
   "DVE0.bin": "bdecd2eaea052a752d49",
@@ -108,14 +136,14 @@
   "Activation0.bin": "7ebc96c48b3fbc939d52",
   "DVE0.bin": "0da9c37214646cda5d91",
   "PE0.bin": "0b1cb9108b8ab392bad6",
-  "Pool0.bin": "9f369a2aac29ec4ded1e",
+  "Pool0.bin": "b6633142a4d9a1e2a97a",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
  "prefill kv8 T0=2048 K4 S2560": {
   "Activation0.bin": "024b2d853e8e8ba0db0f",
   "DVE0.bin": "1c3d1d9d2f2c00abfcab",
   "PE0.bin": "3dd91d9de92dd3faf772",
-  "Pool0.bin": "09d730efe47db2f51f3a",
+  "Pool0.bin": "747066add52fa02bcd6e",
   "SP0.bin": "0e74656a109ed5ec5df2"
  }
 }

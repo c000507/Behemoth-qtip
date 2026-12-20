@@ -37,15 +37,22 @@ MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefi
                                       "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_soak.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
 
 
-def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False, serve=False, NB=16):
+def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False, serve=False, NB=16, Kdec=None):
+    """Kdec: layers per DECODE graph when it differs from the prefill's K (serve plans)."""
+    Kd = Kdec or K
     c = bt.Cfg(B, kv8=True, CH=512, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
     c.pmask = True
     c.dapp = dapp
     import os
     c.b16 = set(x for x in os.environ.get("LOOP_B16", "").split(",") if x)       # bf16 transients (bisect knob), default none
+    c.gin16 = set(x for x in os.environ.get("LOOP_G16", "").split(",") if x and x != "lm")   # bf16 GEMM inputs (q,o,h,d)
+    g_ = os.environ.get("LOOP_DAPP_GUARD", "clamp")                                         # clamp (default) | check | none
+    c.dapp_guard = None if g_ == "none" else g_
     p = ChainPlan(root)
-    key = f"{name}{'d' if dapp else ''}{B}k{K}s{S}{'b' + ''.join(sorted(c.b16)) if c.b16 else ''}"
-    neff = p.neffs._get(key, lambda d: bt.emit(d, c, name=key, layers=K))
+    key = f"{name}{'d' if dapp else ''}{B}k{K}s{S}{'b' + ''.join(sorted(c.b16)) if c.b16 else ''}" \
+          f"{'g' + ''.join(sorted(c.gin16)) if c.gin16 else ''}{(c.dapp_guard or 'noguard') if (dapp and c.dapp_guard != 'clamp') else ''}"
+    key = key.replace(f"k{K}s", f"k{Kd}s")
+    neff = p.neffs._get(key, lambda d: bt.emit(d, c, name=key, layers=Kd))
     sh = bt.in_shapes(c)
     SHR = (2, 21, 22) if dapp else (2, 21)
     RB = 4 * B * c.H
@@ -76,7 +83,7 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
                     continue
                 p.buf(f"L{l}_r{r}_{i}", 4 * int(np.prod(s_)))
             p.buf(f"Y{l}_{r}", RB)
-    gsz = [K] * (L // K) + ([L % K] if L % K else [])
+    gsz = [Kd] * (L // Kd) + ([L % Kd] if L % Kd else [])
     if serve:
         pf_serve(p, L, K, B, S, NB, sh)
     p.lines.append("mark d0")
@@ -177,6 +184,9 @@ def pf_serve(p, L, K, B, S, NB, dsh):
 def head_cfg(B, dbglog=False):
     hc = bt.Cfg(B, H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
     hc.head, hc.dbglog = True, dbglog
+    import os
+    if "lm" in os.environ.get("LOOP_G16", "").split(","):      # bf16 normed hidden state into the fp8 lm_head matmul
+        hc.gin16 = {"lm"}
     return hc
 
 
@@ -185,7 +195,7 @@ def head_steps(p, L, B, dbglog):
     L == 0: a head-only plan). Buffers HW (fp8 lm_head shard [H, NV]), HG / HWS / HIO / HGB / HONES (constants), HRES
     (out0 [B, 2] = max logit, 1-based shard index), HDBG (dbglog: logits [B, NV])."""
     hc = head_cfg(B, dbglog)
-    neff = p.neffs._get(f"head{B}{'g' if dbglog else ''}", lambda d: bt.emit_head(d, hc, name=f"head{B}"))
+    neff = p.neffs._get(f"head{B}{'g' if dbglog else ''}{'lm16' if hc.gin16 else ''}", lambda d: bt.emit_head(d, hc, name=f"head{B}"))
     hs = bt.head_in_shapes(hc)
     p.lines.append("ccload off")
     for r in range(2):
