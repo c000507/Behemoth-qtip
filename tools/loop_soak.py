@@ -37,6 +37,9 @@ TPn = 2
 log = lb.log
 
 
+DEV_HASH = os.environ.get("SOAK_DEV_HASH", "0") == "1"      # canary hashes through the daemon's `hash` command (0.08 ms / row)
+
+
 def rss_kb(pid):
     try:
         for ln in open(f"/proc/{pid}/status"):
@@ -210,14 +213,18 @@ def run_batch(ctx, queue, stop_tokens=None, canary_ids=(), tag="soak", sample_ev
         new, _ = ctx.hd.read_tokens()
         rd = time.time() - t0
         want_y = any(slot[b] is not None and slot[b]["yh"] is not None for b in range(B))
-        if want_y:
+        dev_hash = DEV_HASH and want_y
+        if dev_hash:        # the daemon hashes the canary row's hidden state itself (`hash`: one device read, no file)
+            yh_dev = {b: d.cmd(f"hash Y{ctx.L - 1}_0 {b * 4 * rp.H} {4 * rp.H}").split()[1] for b in range(B)
+                      if slot[b] is not None and slot[b]["yh"] is not None}
+        elif want_y:
             Y = ctx.read_y()
         step = time.time() - t_all
         steps.append(dict(i=it, step=step, dev=dev, tin=tin, rd=rd, adm=adm, active=len(act), y=want_y))
         for b in act:
             s_ = slot[b]
             if s_["yh"] is not None:
-                s_["yh"].append(hashlib.sha1(Y[b].tobytes()).hexdigest()[:16])
+                s_["yh"].append(yh_dev[b] if dev_hash else hashlib.sha1(Y[b].tobytes()).hexdigest()[:16])
             rows.npast[b] += 1
             tok[b] = int(new[b])
             s_["gen"].append(tok[b])

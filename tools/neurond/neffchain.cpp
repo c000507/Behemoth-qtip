@@ -43,6 +43,21 @@
 //                                    run MARK1 MARK2         execute the steps between the two marks
 //                                                            (par groups must not straddle them); reply = us
 //                                    q                       quit
+//                                    hash VIEW OFF BYTES     reply "OK <fnv1a-64 hex>" of the bytes (device read, no
+//                                                            file): a cheap per-step canary for soaks
+//                                    wd MS                   watchdog: a `run` that takes longer than MS ms prints
+//                                                            "ERR watchdog ..." and exits the process with code 3
+//                                                            (0 = off; the supervisor restarts the daemon)
+//                                    keep 0|1                1: a failed `run` replies "ERR exec status=N step=K" and the
+//                                                            daemon keeps serving (default 0: it exits with code 2, the
+//                                                            safe choice after NRT_EXEC_* errors such as 1203 / 1004)
+//                                    mem [trim]              reply "OK rss_kb=.. inuse=.. mmap=.. arena=.." (VmRSS and
+//                                                            glibc mallinfo2 of the daemon; `trim` runs malloc_trim(0)
+//                                                            first): host-memory growth of nrt_execute, see
+//                                                            docs/neuron-loop.md section 17
+//   check                          (chain mode) after every timed iteration read the `out` views and compare their
+//                                  hash with the warm run's; mismatches are counted, printed and fail the run (the
+//                                  read is outside the timed window). Catches intermittent races in timed runs.
 //                                  Used by the autoregressive loop (tools/loop_tp.py): weights are written
 //                                  once, then every token is one or a few `run` + small `w` / `r` commands.
 //
@@ -73,9 +88,15 @@
 #include <atomic>
 #include <thread>
 #include <vector>
+#include <unistd.h>
+#include <malloc.h>
 
 namespace fs = std::filesystem;
 
+static uint64_t fnv1a(const char* d, size_t n, uint64_t h = 1469598103934665603ull) {
+    for (size_t i = 0; i < n; ++i) { h ^= (unsigned char)d[i]; h *= 1099511628211ull; }
+    return h;
+}
 static std::string slurp(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
     if (!f) throw std::runtime_error("cannot read " + p.string());
@@ -143,6 +164,10 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // libnrt keeps a debug memory log (a 64 MiB mmap'd buffer, touched ~0.25 KB per nrt_execute): the daemon's RSS grows
+    // by 4-7 KB per decode step until the buffer is full (the "leak" of docs/neuron-loop.md section 15). Size 0 = no
+    // log, no growth (measured, section 17.4). NEFFCHAIN_KEEP_MEMLOG=1 or an explicit value keeps the runtime default.
+    if (!std::getenv("NEFFCHAIN_KEEP_MEMLOG")) setenv("NEURON_RT_DEBUG_MEMLOG_MAX_SIZE", "0", 0);
     CHECK(nrt_init(NRT_FRAMEWORK_TYPE_NO_FW, "", ""), "nrt_init");
 
     std::map<std::string, View> views;
@@ -150,6 +175,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> outs;
     long iters = 20, bench = 0;
     bool serve = false;
+    bool check_iters = false;
     std::map<std::string, size_t> marks;
     int cur_core = 0, cur_group = -1, ngroups = 0, cur_cc = 0;
 
@@ -224,6 +250,8 @@ int main(int argc, char** argv) {
             std::string m;
             ls >> m;
             marks[m] = steps.size();
+        } else if (kw == "check") {
+            check_iters = true;
         } else if (kw == "serve") {
             serve = true;
         } else if (kw == "env") {
@@ -471,6 +499,8 @@ int main(int argc, char** argv) {
         });
         w->th.detach();      // failure paths return from main without joining
     }
+    int fail_status = 0;
+    size_t fail_step = 0;
     auto run_range = [&](bool timed, size_t lo, size_t hi) -> int {
         for (size_t si = lo; si < hi;) {
             size_t sj = si + 1;
@@ -504,6 +534,8 @@ int main(int argc, char** argv) {
                 if (sts[k - si] != NRT_SUCCESS) {
                     std::fprintf(stderr, "FAIL exec step %zu %s status %d\n", k,
                                  s.is_lin ? "hlin" : s.is_copy ? "copy" : s.neff.c_str(), int(sts[k - si]));
+                    fail_status = int(sts[k - si]);
+                    fail_step = k;
                     return 2;
                 }
                 if (timed) {
@@ -523,6 +555,23 @@ int main(int argc, char** argv) {
         auto reply = [&](const std::string& m) { std::printf("%s\n", m.c_str()); std::fflush(stdout); };
         std::printf("READY\n");
         std::fflush(stdout);
+        bool keep = std::getenv("NEFFCHAIN_KEEP_ON_ERR") != nullptr;
+        // watchdog: run_t0 = start of the run in ms since the daemon's epoch (0 = idle)
+        std::atomic<long> wd_ms{0}, run_t0{0};
+        auto epoch = std::chrono::steady_clock::now();
+        auto now_ms = [&] { return long(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - epoch).count()) + 1; };
+        std::thread([&] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                long lim = wd_ms.load(), t0 = run_t0.load();
+                if (lim > 0 && t0 > 0 && now_ms() - t0 > lim) {
+                    std::printf("ERR watchdog run exceeded %ld ms (%ld ms so far)\n", lim, now_ms() - t0);
+                    std::fflush(stdout);
+                    std::fprintf(stderr, "FAIL watchdog: run exceeded %ld ms, exiting 3\n", lim);
+                    _exit(3);
+                }
+            }
+        }).detach();
         while (std::getline(std::cin, cl)) {
             std::stringstream cs(cl);
             std::string cmd;
@@ -558,12 +607,52 @@ int main(int argc, char** argv) {
                 cs >> a >> b;
                 if (!marks.count(a) || !marks.count(b) || marks[a] > marks[b]) { reply("ERR bad marks"); continue; }
                 auto t0 = std::chrono::steady_clock::now();
+                run_t0.store(now_ms());
                 int rc = run_range(false, marks[a], marks[b]);
+                run_t0.store(0);
                 double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                char bb[96];
+                if (rc) std::snprintf(bb, sizeof bb, "ERR exec status=%d step=%zu", fail_status, fail_step);
+                else std::snprintf(bb, sizeof bb, "OK %.1f", us);
+                reply(bb);
+                if (rc && !keep) return 2;
+            } else if (cmd == "hash") {
+                std::string v; size_t off, nb;
+                cs >> v >> off >> nb;
+                if (!views.count(v)) { reply("ERR no view " + v); continue; }
+                if (off + nb > views[v].bytes) { reply("ERR hash out of range " + v); continue; }
+                fbuf.resize(nb);
+                NRT_STATUS st = nrt_tensor_read(views[v].t, fbuf.data(), off, nb);
+                if (st != NRT_SUCCESS) { reply("ERR read status " + std::to_string(int(st))); continue; }
                 char bb[64];
-                std::snprintf(bb, sizeof bb, "OK %.1f", us);
-                reply(rc ? "ERR exec" : bb);
-                if (rc) return 2;
+                std::snprintf(bb, sizeof bb, "OK %016llx", (unsigned long long)fnv1a(fbuf.data(), nb));
+                reply(bb);
+            } else if (cmd == "mem") {
+                std::string opt;
+                cs >> opt;
+                if (opt == "trim") malloc_trim(0);
+                long rss = 0;
+                {
+                    std::ifstream st("/proc/self/status");
+                    std::string ln;
+                    while (std::getline(st, ln))
+                        if (ln.rfind("VmRSS:", 0) == 0) rss = std::atol(ln.c_str() + 6);
+                }
+                struct mallinfo2 mi = mallinfo2();
+                char bb[160];
+                std::snprintf(bb, sizeof bb, "OK rss_kb=%ld inuse=%zu mmap=%zu arena=%zu", rss, size_t(mi.uordblks),
+                              size_t(mi.hblkhd), size_t(mi.arena));
+                reply(bb);
+            } else if (cmd == "wd") {
+                long ms = 0;
+                cs >> ms;
+                wd_ms.store(ms);
+                reply("OK");
+            } else if (cmd == "keep") {
+                int k = 0;
+                cs >> k;
+                keep = k != 0;
+                reply("OK");
             } else {
                 reply("ERR unknown command");
             }
@@ -572,20 +661,35 @@ int main(int argc, char** argv) {
     }
 
     if (run_once(false)) return 2;
+    std::vector<uint64_t> warm_hash;
     for (auto& v : outs) {
         if (!views.count(v)) { std::fprintf(stderr, "FAIL out %s unknown\n", v.c_str()); return 2; }
         std::string host(views[v].bytes, '\0');
         CHECK(nrt_tensor_read(views[v].t, host.data(), 0, host.size()), "read " + v);
         std::ofstream(outdir / v, std::ios::binary).write(host.data(), host.size());
+        warm_hash.push_back(fnv1a(host.data(), host.size()));
     }
     double ctot = 0, cbest = 1e30;
+    long mism = 0;
+    std::string chk;
     for (long it = 0; it < iters; ++it) {
         auto t0 = std::chrono::steady_clock::now();
         if (run_once(true)) return 2;
         double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         ctot += us;
         cbest = std::min(cbest, us);
+        if (check_iters) {        // outside the timed window: every timed iteration must reproduce the warm run
+            for (size_t oi = 0; oi < outs.size(); ++oi) {
+                chk.resize(views[outs[oi]].bytes);
+                CHECK(nrt_tensor_read(views[outs[oi]].t, chk.data(), 0, chk.size()), "check read " + outs[oi]);
+                if (fnv1a(chk.data(), chk.size()) != warm_hash[oi]) {
+                    ++mism;
+                    std::fprintf(stderr, "CHECK MISMATCH iter %ld out %s\n", it, outs[oi].c_str());
+                }
+            }
+        }
     }
+    if (check_iters) std::printf("CHECK iters=%ld outs=%zu mismatches=%ld\n", iters, outs.size(), mism);
     std::ostringstream rep;
     for (size_t si = 0; si < steps.size(); ++si) {
         auto& s = steps[si];
@@ -618,7 +722,7 @@ int main(int argc, char** argv) {
     rep << b;
     std::ofstream(outdir / "timing.txt") << rep.str();
     std::fputs(rep.str().c_str(), stdout);
-    std::printf("CHAIN OK\n");
+    std::printf(mism ? "CHAIN MISMATCH\n" : "CHAIN OK\n");
     for (auto& w : workers) w->quit = true;
-    return 0;
+    return mism ? 3 : 0;
 }
