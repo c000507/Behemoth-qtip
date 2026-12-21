@@ -1,0 +1,46 @@
+runs: dflt = prefill g16 + csa2 + arsplit + rmsa + AR16=1, decode g16, fp8-input head (the default at the time of the run; the final default has PF_AR16=0 = run noar); kv = dflt + LOOP_KV=ord,mp,ra; noar = dflt with PF_AR16=0
+06:33:10 row 0 wiki_a: n=224 prefill device 171 ms, host in 31 ms, last-row read 2 ms, cache copy to row 0: 11 ms
+06:33:10 row 1 wiki_b: n=704 prefill device 362 ms, host in 93 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:33:11 row 2 code_py: n=1312 prefill device 657 ms, host in 172 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:33:12 row 3 code_cpp: n=1952 prefill device 966 ms, host in 249 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:33:19 job acc_dflt: prefill+copy 5.46 s, decode 4.08 s, mean step in 2.69 ms dev 61.40 ms rd 0.21 ms step 64.34 ms
+06:33:19 row 0 wiki_a: n=224 prefill device 110 ms, host in 32 ms, last-row read 3 ms, cache copy to row 0: 11 ms
+06:33:20 row 1 wiki_b: n=704 prefill device 335 ms, host in 94 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:33:20 row 2 code_py: n=1312 prefill device 624 ms, host in 173 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:33:22 row 3 code_cpp: n=1952 prefill device 917 ms, host in 250 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:33:49 job flip_dflt: prefill+copy 5.28 s, decode 25.13 s, mean step in 3.71 ms dev 66.08 ms rd 0.30 ms step 70.26 ms; flips vs host f32 head 4/720
+06:33:52 BENCH B=8 layers (d0->d1): mean 59.66 ms  min 59.58  max 59.75
+06:33:52 BENCH B=8 head (d1->h1): mean 1.43 ms  min 1.42  max 1.44
+06:33:54 BENCH B=8 layers+head (d0->h1): mean 61.30 ms  min 61.19  max 61.42
+06:37:47 row 0 wiki_a: n=224 prefill device 170 ms, host in 31 ms, last-row read 2 ms, cache copy to row 0: 11 ms
+06:37:47 row 1 wiki_b: n=704 prefill device 361 ms, host in 92 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:37:48 row 2 code_py: n=1312 prefill device 657 ms, host in 168 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:37:49 row 3 code_cpp: n=1952 prefill device 955 ms, host in 245 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:37:56 job acc_kv: prefill+copy 5.43 s, decode 3.95 s, mean step in 2.82 ms dev 59.24 ms rd 0.25 ms step 62.37 ms
+06:37:56 row 0 wiki_a: n=224 prefill device 110 ms, host in 33 ms, last-row read 3 ms, cache copy to row 0: 11 ms
+06:37:56 row 1 wiki_b: n=704 prefill device 335 ms, host in 93 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:37:57 row 2 code_py: n=1312 prefill device 622 ms, host in 169 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:37:59 row 3 code_cpp: n=1952 prefill device 917 ms, host in 246 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:38:27 job flip_kv: prefill+copy 5.26 s, decode 25.65 s, mean step in 3.77 ms dev 63.96 ms rd 0.35 ms step 68.22 ms; flips vs host f32 head 4/720
+06:38:29 BENCH B=8 layers (d0->d1): mean 57.81 ms  min 57.61  max 60.32
+06:38:29 BENCH B=8 head (d1->h1): mean 1.43 ms  min 1.43  max 1.44
+06:38:32 BENCH B=8 layers+head (d0->h1): mean 59.27 ms  min 59.11  max 59.60
+06:42:27 row 0 wiki_a: n=224 prefill device 186 ms, host in 32 ms, last-row read 2 ms, cache copy to row 0: 11 ms
+06:42:27 row 1 wiki_b: n=704 prefill device 376 ms, host in 94 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:42:28 row 2 code_py: n=1312 prefill device 683 ms, host in 172 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:42:30 row 3 code_cpp: n=1952 prefill device 992 ms, host in 250 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:42:36 job acc_noar: prefill+copy 5.63 s, decode 4.11 s, mean step in 2.86 ms dev 61.54 ms rd 0.25 ms step 64.70 ms
+06:42:37 row 0 wiki_a: n=224 prefill device 115 ms, host in 32 ms, last-row read 3 ms, cache copy to row 0: 11 ms
+06:42:37 row 1 wiki_b: n=704 prefill device 348 ms, host in 95 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:42:38 row 2 code_py: n=1312 prefill device 646 ms, host in 174 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:42:39 row 3 code_cpp: n=1952 prefill device 952 ms, host in 252 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:43:08 job flip_noar: prefill+copy 5.44 s, decode 26.04 s, mean step in 3.78 ms dev 66.38 ms rd 0.34 ms step 70.60 ms; flips vs host f32 head 10/720
+06:43:10 BENCH B=8 layers (d0->d1): mean 60.01 ms  min 59.86  max 60.12
+06:43:10 BENCH B=8 head (d1->h1): mean 1.45 ms  min 1.44  max 1.46
+06:43:13 BENCH B=8 layers+head (d0->h1): mean 61.64 ms  min 61.38  max 62.36
+ACC dflt     y sha a6a88ab7acfecdfe  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0360 p50 0.0259 p95 0.0926 max 0.643  KL 0.00201  top-1 98.4 %  (n=512)
+ACC kv       y sha a6a88ab7acfecdfe  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0360 p50 0.0259 p95 0.0926 max 0.643  KL 0.00201  top-1 98.4 %  (n=512)
+ACC noar     y sha 799264741bd8240b  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0341 p50 0.0250 p95 0.0964 max 0.382  KL 0.00161  top-1 98.8 %  (n=512)
+FLIPS dflt: device head vs host f32 head on the same hidden state (rows 0-3; rows 4-7 are duplicates): 2 / 360 decisions; (step, row, device token, host token, host top-2 gap) [(17, 1, 2453, 1294, 0.0817), (38, 1, 1044, 1294, 0.0753)]; duplicate rows identical tokens: True; prefill device ms steady state (224/704/1312/1952 tok): [110.3, 334.7, 623.8, 916.8]
+FLIPS kv: device head vs host f32 head on the same hidden state (rows 0-3; rows 4-7 are duplicates): 2 / 360 decisions; (step, row, device token, host token, host top-2 gap) [(17, 1, 2453, 1294, 0.0817), (38, 1, 1044, 1294, 0.0753)]; duplicate rows identical tokens: True; prefill device ms steady state (224/704/1312/1952 tok): [110.4, 334.9, 621.9, 917.3]
+FLIPS noar: device head vs host f32 head on the same hidden state (rows 0-3; rows 4-7 are duplicates): 5 / 360 decisions; (step, row, device token, host token, host top-2 gap) [(17, 1, 2453, 1294, 0.1115), (38, 1, 1044, 1294, 0.1763), (71, 1, 2182, 1656, 0.0104), (78, 1, 1486, 2016, 0.0068), (83, 0, 33583, 78716, 0.0601)]; duplicate rows identical tokens: True; prefill device ms steady state (224/704/1312/1952 tok): [114.6, 347.8, 646.4, 952.3]

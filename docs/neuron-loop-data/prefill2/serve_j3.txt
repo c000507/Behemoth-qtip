@@ -1,0 +1,11 @@
+run: final = every default of the branch tip (prefill PF_G16=q,o,h,d PF_CSA=2 PF_ARSPLIT=1 PF_RMSA=1 PF_AR16=0; decode LOOP_G16=q,o,h,d LOOP_KV=ord,mp,ra; fp8-input head)
+07:13:16 row 0 wiki_a: n=224 prefill device 115 ms, host in 33 ms, last-row read 3 ms, cache copy to row 0: 11 ms
+07:13:17 row 1 wiki_b: n=704 prefill device 348 ms, host in 95 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+07:13:18 row 2 code_py: n=1312 prefill device 650 ms, host in 174 ms, last-row read 2 ms, cache copy to row 2: 12 ms
+07:13:19 row 3 code_cpp: n=1952 prefill device 953 ms, host in 247 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+07:13:47 job flip_final: prefill+copy 5.44 s, decode 25.51 s, mean step in 3.86 ms dev 64.86 ms rd 0.37 ms step 69.23 ms; flips vs host f32 head 10/720
+07:13:50 BENCH B=8 layers (d0->d1): mean 57.76 ms  min 57.50  max 57.87
+07:13:50 BENCH B=8 head (d1->h1): mean 1.43 ms  min 1.42  max 1.44
+07:13:52 BENCH B=8 layers+head (d0->h1): mean 59.27 ms  min 59.08  max 59.61
+ACC final    y sha 799264741bd8240b  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0341 p50 0.0250 p95 0.0964 max 0.382  KL 0.00161  top-1 98.8 %  (n=512)
+FLIPS final: device head vs host f32 head on the same hidden state (rows 0-3; rows 4-7 are duplicates): 5 / 360 decisions; (step, row, device token, host token, host top-2 gap) [(17, 1, 2453, 1294, 0.1115), (38, 1, 1044, 1294, 0.1763), (71, 1, 2182, 1656, 0.0104), (78, 1, 1486, 2016, 0.0068), (83, 0, 33583, 78716, 0.0601)]; duplicate rows identical tokens: True; prefill device ms steady state: [115.0, 348.1, 649.6, 952.6]; teacher-forced step mean ms {'in': 2.89, 'dev': 59.46, 'rd': 0.34, 'step': 62.75}

@@ -3,6 +3,8 @@
 Branch `neff-loop` (off `neff-prefill256b` a110a88), sections 1-7; branch `neff-devloop` (off `neff-loop`), sections 8-13
 (the host is gone from the per-token path: device KV append, device head, one process for prefill + decode + head).
 Branch `neff-soak` (off `neff-devloop`), sections 14-15 (accuracy against a bf16 checkpoint reference, soak).
+Branch `neff-kernels`, sections 16-18 (static safety net, decode profile, bf16 GEMM inputs); branch `neff-prefill2`, section 19
+(prefill speed round 2, bf16 GEMM inputs as the default on both sides, streamed-attention schedule; session 2026-12-21).
 Session 2026-12-18, box i-0adbefb8af607c610. Every number below is tagged MEASURED (device or box CPU, this session) or
 ESTIMATED. Raw logs live only on the box (`/home/ubuntu/work/loopdata`, `/home/ubuntu/work/loop/<run>/`); the metrics files
 are copied into this doc. Sections 4 and 6 describe the loop AS BUILT on `neff-loop` (host head + host append); section 13
@@ -239,7 +241,9 @@ Accuracy against the host f32 head over the bf16 weights (`loop_head.py test`, `
 | free-running generation, 4 prompts x 64 steps (+ first token), host head applied to the SAME device hidden state at every step (rows are duplicates, counted once) | 1 flip in 260 decisions: wiki_b step 7, host top-2 gap 0.013 logits (device picked the runner-up); 0 flips for wiki_a / code_py / code_cpp |
 | free-running generation, 192 / 192 / 192 / 90 steps (wiki_a / wiki_b / code_py / code_cpp; the same check on the device hidden state at every step; 666 decisions, 2 duplicate rows counted once) | **4 flips in 666 decisions (0.6 %)**: wiki_b steps 7 and 118, code_py step 165, code_cpp step 68; host top-2 gaps 0.013 / 0.027 / 0.0085 / 0.0105 logits (in each flip the device picked the host's runner-up). 0 flips in the 657 decisions with a host gap >= 0.027; of the 9 decisions with gap < 0.05, 4 flipped |
 
-So a flip needs a near-tie below 0.03 logits (fp8 weights and activations: the logits error of the head is ~2-5 % of the norm, sections above). After a flip the
+So a flip needs a near-tie below 0.03 logits (fp8 weights and activations: the logits error of the head is ~2-5 % of the norm, sections above).
+(CORRECTION, section 19.3: on other token streams the same head flips at host gaps up to 0.18 logits, 2-5 flips per 360 decisions;
+"below 0.03" was the sample, not a bound.) After a flip the
 stream continues from the device's token (a different, equally plausible continuation); the greedy stream of the device head is therefore NOT guaranteed
 token-identical to a host f32 head on long generations, but identical in 99.4 % of decisions and always where the model is not within ~0.03 logits of a tie.
 
@@ -688,6 +692,7 @@ already hidden behind the ring. K = 20 and gin16 are independent: together about
 
 ### 17.3 Not done in this round (Part A items 2 and 3)
 
+- (Resolved on neff-prefill2, section 19: the prefill chains, the B >= 4 question and the per-chunk schedule.)
 - Prefill PE-idle (~190 us per layer), all-reduce overlap in the prefill, 256-row weight pass: not touched. The profile method
   (17.1) and `tools/stream_check.py` (which now makes reordering the prefill chains much less risky) are the starting points.
 - Long-context B >= 4 KV streaming, row-group attention: not built. From 17.1 the per-chunk cost is chain latency (one 512-key
@@ -745,6 +750,8 @@ Reading:
 - It does not reach the emulation's 0.069 (section 14.3, activations not quantised anywhere): the prompt's KV cache still comes
   from the prefill graphs, which quantise their GEMM inputs to fp8 (activations are the moving operand there), and the cache of a
   224-1,952-token prompt dominates what 64 decode steps attend to. The remaining lever is the prefill; not built.
+  (Built on neff-prefill2: 0.0341 with bf16 GEMM inputs in the prefill too, section 19.3. In the prefill the activations are
+  the STATIONARY operand, as in decode.)
 - Head (`lm`): 2 flips in 360 decisions with the fp8 input and 2 in 360 with the bf16 input (host f32 head on the same hidden
   state, 4 prompts x 90 free-run steps; flipped gaps 0.010 / 0.013 and 0.016 / 0.114 logits): no measurable change at this sample
   size; head time 1.42-1.44 ms either way. The head's error is its fp8 weight rows, not the activation.
@@ -776,3 +783,232 @@ Reading:
 `docs/neuron-loop-data/kernels/`: `device_j1..j5.txt` (bench, probe, fuzz, watchdog, memory and accuracy lines of the five device
 jobs), `gin16_accuracy_*.json` (per-prompt metrics and hidden-state hashes), `mutation_all.txt` (the full mutation run),
 `profile_decode_b2_k5_s2048.txt` (the `ana.py` summary of the neuron-profile capture).
+
+## 19. Kernel speed round 2: prefill, bf16 GEMM inputs as the default, streamed-attention schedule (branch neff-prefill2, off neff-kernels) - MEASURED, one session 2026-12-21
+
+Starting point: prefill 1,962 / 1,822 / 1,510 / 1,221 tok/s at T0 = 0 / 2048 / 8192 / 16384 (128-row blocks, 40 layers, layers
+only, docs/neuron-fp8kv.md section 10) with "PE idle ~190 us per layer in rms / quantise chains and the two all-reduces";
+decode with bf16 GEMM inputs opt-in (section 18: 0.130 -> 0.100, "the remaining lever is the prefill"); long-context decode
+"47-50 GB/s at B >= 4 against 99 at B = 2". Result (everything MEASURED in this session unless it says estimated; timings are
+p10 of 40-run benches or one 10-iteration chain, never means: back-to-back benches throttle):
+
+| | before | now (default) | where |
+|---|---|---|---|
+| prefill, 128-row block at T0 = 0 / 2048 / 8192 / 16384 (K = 5 / 5 / 4 / 2) | 65.3 / 70.3 / 84.8 / 105.1 ms = 1,961 / 1,820 / 1,509 / 1,218 tok/s | **56.71 / 61.74 / 76.03 / 96.32 ms = 2,257 / 2,073 / 1,684 / 1,329 tok/s** (+15 / +14 / +12 / +9 %) | 19.2 |
+| the same with the opt-in bf16 all-reduce (`PF_AR16=1`) | | 54.5 / 59.6 / 73.8 / 94.5 ms = 2,350 / 2,149 / 1,734 / 1,354 tok/s (+20 / +18 / +15 / +11 %) | 19.2 |
+| prefill of a real prompt, device time, 224 / 704 / 1312 / 1952 tokens (serve plan) | 132 / 399 / 741 / 1,090 ms | **115 / 348 / 646 / 952 ms** (-13 %); 110 / 335 / 624 / 917 with `PF_AR16=1` (-16 %) | 19.3 |
+| logits rel-L2 vs the f32 reference over the same fp8 weights, 512 teacher-forced steps | 0.1297 (0.0997 with section 18's opt-in decode switch) | **0.0341** | 19.3 |
+| KL(ref || dev) / top-1 = ref | 0.01196 nats / 96.9 % | **0.00161 nats / 98.8 %** | 19.3 |
+| decode layers, B = 8, S = 2048, real weights (serve plan, mean of 35) | 61.06 ms (59.66-59.77 with bf16 inputs) | **57.81 ms** (-5.3 %; hidden states bitwise equal to the 59.66 ms graph) | 19.5 |
+| decode step, B = 4, S = 32768, K = 2 (zero-weight plan, p10) | 119.6 ms with bf16 inputs (120.1-120.3 with fp8 inputs + bf16 transients) | **99.7 ms** (-17 %) | 19.5 |
+| decode, B = 16 with device append | hangs (watchdog), never run before | runs: S = 2048 / K = 2 73.2 -> 68.6 ms, S = 16384 / K = 1 197.1 -> 158.6 ms (old -> new schedule, zero-weight plans) | 19.5 |
+
+Switches (old streams byte-identical, golden hashes `... fp8in` and the unchanged decode hashes):
+prefill `PF_G16=none PF_CSA=0 PF_ARSPLIT=0 PF_RMSA=0`, decode plans `LOOP_G16=none LOOP_KV=none`.
+
+### 19.1 Where the prefill time was (profile, T0 = 0, K = 5, per layer = mean of 5, rank 0; `prefill8_tp.py time W 40 0 5 - --prof`)
+
+| build | attention half: wall / PE / DVE / ACT / DMA active (us) | MLP half: wall / PE / DVE / ACT / DMA active | all-reduce op | in-chain per layer |
+|---|---|---|---|---|
+| before | 393 / 137 / 143 / 45 / 177 | 1,211 / 895 / 492 / 153 / 1,049 | 45-53 us | 1,631 us |
+| bf16 GEMM inputs | 332 / 135 / 92 / 38 / 179 | 1,144 / 885 / 318 / 128 / 1,052 | 44-46 | 1,506 |
+| + bf16 all-reduce | 305 / 135 / 92 / 38 / 151 | 1,115 / 885 / 318 / 128 / 1,022 | 23-28 | 1,448 |
+| all switches incl. bf16 all-reduce | 263 / 134 / 58 / 43 / 150 | 1,076 / 884 / 225 / 136 / 1,016 | 23 (rank 1), 23-52 (rank 0) | 1,361 |
+| the default (f32 all-reduce) | capture ran throttled (PE 1,291 us in the MLP half), unusable except: all-reduce op 42-43 us on both ranks | | 42-43 | 1,418 |
+
+What the new `ana.py --ar` / `--dmasz` views showed (DMAs and engine activity around each all-reduce; DMA packets by size):
+- **The MLP half is weight-stream bound**: 256 MB at 254 GB/s = 1,008 us of its 1,076 us. A DMA packet takes 57 ns per KB
+  (4,608 B in 263 ns, 1,536 B in 89 ns, 20,480 B in 1,204 ns) on ~14 of 16 parallel streams whatever the descriptor size:
+  nothing to gain from DMA shapes. What is left above the stream is the entry chain (residual add, norm) and the
+  all-reduce at the end.
+- **An all-reduce of 2.6 MB cost ~95 us of chain, not 45**: SB -> send buffer (~10 us), the collective itself 43 us (its
+  transfer runs on 8 streams of 2 KB packets at 64 GB/s, so its time is its bytes: 21 us with a bf16 payload),
+  receive buffer -> SB (~7 us), then the 9.4 us residual add, and before it the 9.4 us column-scale multiply. Two per layer.
+- **The two cores do not reach the collective together**: with the bf16 payload rank 0's all-reduce op lasts 23-52 us in the
+  MLP half because it waits 13-31 us for rank 1 (whose weight stream ran at 251 instead of 254 GB/s in that capture); rank
+  1's lasts 22-24 us. This skew is outside the graph.
+- DVE two-input ops over [128, 5120] f32 take 9.4 us (1.8 ns per element per SB input stream); a PSUM input is cheaper than
+  an SB input (decode, 512 elements: PSUM x SB 0.64 us, SB + SB 1.11 us).
+
+### 19.2 The prefill levers (T0 = 0, 40 layers, K = 5, ms per 128-row block; one 10-iteration chain per build; the old build re-measured three times: 65.23 / 65.28 / 65.50)
+
+Measured cumulatively in this order (the bf16 all-reduce was then taken out of the default, 19.3):
+
+| lever (cumulative) | switch | block ms | tok/s | gain | what it removes |
+|---|---|---|---|---|---|
+| before | | 65.23 | 1,962 | | |
+| bf16 GEMM inputs at q, o, h, d | `PF_G16=q,o,h,d` | 60.24 | 2,125 | -7.6 % | the four quantise chains (2 abs, max tree, PE transposes, reciprocal, broadcast, multiply, ACT cast); the per-(row, 1536-column group) scale of the down-proj input is gone too |
+| bf16 all-reduce payload (opt-in) | `PF_AR16=1` | 57.92 | 2,210 | -3.9 % | half the bytes of both collectives (the column-scale step writes bf16, the residual add widens it) |
+| column scales on the ACT copy | `PF_CSA=1` | 57.10 | 2,242 | -1.4 % | the DVE column-scale multiplies of q/k/v, o-proj and down-proj: one ACT instruction per transposed tile with `scale_ptr` = the tile's column of the scale tile |
+| split send DMA | `PF_ARSPLIT=1` | 56.73 | 2,256 | -0.6 % | the SB -> send-buffer DMA is issued per column part as soon as the part is final (o-proj: per 3072-column group; down-proj: per 1024-column pass of the last group), under the remaining matmuls |
+| rms split | `PF_RMSA=1` | 54.56 | 2,346 | -3.8 % | see below |
+| gate / up column scales on the ACT too | `PF_CSA=2` | 54.43 | 2,352 | -0.2 % (noise) | 22 DVE ops per layer (DVE 318 -> 225 us in the MLP half) |
+| **the default: all of the above without the bf16 all-reduce** | | **56.71 / 56.73** | **2,257** | -13.1 % vs before | |
+
+(`PF_G16 + PF_AR16 + PF_RMSA` alone: 55.74 ms.) Old against new at four context offsets, same session:
+
+| T0 | K | before | default | with `PF_AR16=1` |
+|---|---|---|---|---|
+| 0 | 5 | 65.28 ms, 1,961 tok/s | 56.71 ms, 2,257 | 54.47 ms, 2,350 |
+| 2,048 | 5 | 70.32, 1,820 | 61.74, 2,073 | 59.57, 2,149 |
+| 8,192 | 4 | 84.83, 1,509 | 76.03, 1,684 | 73.83, 1,734 |
+| 16,384 | 2 | 105.06, 1,218 | 96.32, 1,329 | 94.53, 1,354 |
+
+Outputs finite in every build; the timing graphs share layer-0 weights, so only the serve runs of 19.3 say anything about
+accuracy. The gain is a constant ~9-11 ms per block (the layer chains); the streamed attention over the cache (0.5 / 1.6 ms
+per layer at 8k / 16k) is untouched, so the relative gain shrinks with T0.
+
+**rms split** (`rms_b_pre` / `rms_b_scale`). The old chain between an all-reduce and the first matmul was residual add ->
+square -> PE row sums -> ACT -> Pool rsqrt -> multiply by 1/rms -> multiply by the norm weight (4 DVE passes of 9.4 us and
+80 PE instructions in a row). Now the ACT multiplies the residual tiles by the norm weight (one instruction per tile,
+`scale_ptr`) straight into the bf16 GEMM input tiles, **unnormalised**; the PE starts the projection as soon as tile 0
+exists (one PE wait per tile); the per-row 1/rms is applied where the per-row fp8 scale used to be: by the projection's
+PSUM -> SB copy, whose partition is the row. The squares (DVE), the row sums (PE: stationary = the square tiles, moving =
+one ones column, so the result is already [rows, 1]), mean + eps (ACT) and rsqrt (Pool) run behind the projection's
+matmuls. A matmul is linear in the row, so this is the same arithmetic with one rounding less. Chain after the collective:
+residual add (9.4 us) + one ACT instruction.
+
+Not done / did not pay:
+- 256 rows per weight pass: no cheap design appeared (bf16 activations need twice the SB of fp8 codes; the MLP half is at
+  the stream bound for 128 rows, so 256 rows is the only lever beyond ~2,900 tok/s).
+- Splitting the residual add so the first tiles are ready earlier (estimated -10 us per layer), K = 8 layers per graph
+  (5 launches instead of 8, estimated -0.2 ms per block, above the 65,536 assert): not built.
+- The attention half (263 us for 30.6 MB of weights = 120 us of stream) is a dependency chain: rope, new-block
+  quantisation, 16 heads of streamed attention, o-proj, all-reduce. During it the ring (4 x 12 KB x 128 partitions = 6.1 MB
+  = 24 us of stream) is full; only more SB for the ring or a shorter chain helps. Not attempted.
+- Ceiling: 278 MB per layer at 254 GB/s = 1,094 us -> 2,925 tok/s. Default 1,418 us in chain (77 %), 1,361 with the bf16
+  all-reduce (80 %).
+
+### 19.3 Accuracy: bf16 GEMM inputs in the prefill were the missing piece (serve plan B = 8, S = 2048, K = 5, real weights)
+
+Protocol of section 18: 4 prompts (wiki_a 224, wiki_b 704, code_py 1312, code_cpp 1952 tokens) x 2 continuations (engine
+greedy E, device greedy D) x 64 teacher-forced steps = 512 steps; device prefill -> device cache copy -> decode; last-layer
+hidden state read back, bf16 lm_head in f32 on the host, compared with the f32 teacher-forced reference over the SAME fp8
+weights (`loop_ref.py`): what the kernels add on top of the weights. `tools/loop_acc.py`. Three serve sessions (j1, j2, j3).
+
+| prefill | decode | logits rel-L2 mean / p50 / p95 / max | KL(ref || dev) nats | top-1 = ref | hidden-state sha256 | prefill device ms (224 / 704 / 1312 / 1952 tokens) |
+|---|---|---|---|---|---|---|
+| fp8 inputs (old) | fp8 inputs (old) | 0.1297 / 0.0999 / 0.336 / 1.11 | 0.01196 | 96.9 % | 32df953bb6ad4784 (= section 18, bitwise) | 132 / 399 / 741 / 1,090 |
+| fp8 inputs (old) | bf16 inputs | 0.0997 / 0.0741 / 0.258 / 0.70 | 0.00766 | 97.3 % | 630ea8f53dd4f942 (= section 18, bitwise) | 132 / 399 / 740 / 1,088 |
+| bf16 inputs only | bf16 inputs | 0.0341 / 0.0249 / 0.082 / 0.46 | 0.00170 | 98.8 % | e8ab798c0dfd9286 | 122 / 369 / 685 / 1,008 |
+| **bf16 inputs + ACT scales + split send + rms split (the default)** | bf16 inputs | **0.0341 / 0.0250 / 0.096 / 0.38** | **0.00161** | **98.8 %** | 799264741bd8240b | **115 / 348 / 646 / 952** |
+| the default + bf16 all-reduce (`PF_AR16=1`) | bf16 inputs | 0.0360 / 0.0259 / 0.093 / 0.64 | 0.00201 | 98.4 % | a6a88ab7acfecdfe (twice: j1 and j2, bitwise) | 110 / 335 / 624 / 917 |
+| the default + bf16 all-reduce | bf16 inputs + `LOOP_KV=ord,mp,ra` | identical | identical | identical | **a6a88ab7acfecdfe** (bitwise equal: 19.5) | 110 / 335 / 622 / 917 |
+| **the default** | **bf16 inputs + `LOOP_KV=ord,mp,ra` (the default)** | **0.0341 / 0.0250 / 0.096 / 0.38** | **0.00161** | **98.8 %** | **799264741bd8240b** (third session j3: bitwise equal to the row with the old schedule) | 115 / 348 / 650 / 953 |
+
+Per prompt (rel-L2, old -> default): wiki_a 0.095 / 0.098 -> 0.020 / 0.021, wiki_b 0.095 / 0.119 -> 0.023 / 0.024, code_py
+0.159 -> 0.043, code_cpp 0.155 / 0.160 -> 0.046 / 0.052.
+
+Reading:
+- Section 18's guess was right and the effect is larger than its emulation said (0.069): with fp8 activations at the four
+  GEMM inputs of the PREFILL every cached key / value carried the 3-6 % quantisation steps of its inputs. With bf16 inputs on
+  both sides the kernel-added error is **3.8x smaller than the old default** (KL 7x smaller); top-1 agreement with the f32
+  reference goes from 496 to 506 of 512.
+- ACT column scales, split send DMA and the rms split cost nothing measurable (0.0341 with and without them; different
+  rounding, so a different hash).
+- The bf16 all-reduce is the one switch that is not free: mean 0.0341 -> 0.0360, KL 0.0016 -> 0.0020, top-1 506 -> 504 of
+  512, for -3.7 % prefill time. Per prompt it goes both ways (wiki_b 0.023 -> 0.020, code_cpp_E 0.046 -> 0.060), so 4
+  prompts do not prove a loss - but they do not show "free" either, so it stays opt-in.
+- What is left (0.02-0.05) is the fp8 KV cache (6 % steps per stored element) and the bf16 rounding of the GEMM inputs; not
+  attributed further.
+- **Device head, a correction to section 9.** Device head vs the host f32 head on the same hidden state, 90 free-run steps x
+  4 prompts (duplicate rows produced identical tokens in every build):
+
+  | build | head input | flips in 360 | host top-2 gaps of the flipped decisions |
+  |---|---|---|---|
+  | old prefill + old decode | fp8 | 2 | 0.013, 0.011 |
+  | old prefill + bf16 decode | bf16 (`lm`) | 2 | 0.016, 0.114 |
+  | bf16 prefill + bf16 decode | bf16 (`lm`) | 3 | 0.114, 0.111, 0.010 |
+  | default + `PF_AR16=1` | bf16 (`lm`) | 4 | 0.082, 0.093, 0.075, 0.026 |
+  | default + `PF_AR16=1` (with and without `LOOP_KV`) | fp8 | 2 | 0.082, 0.075 |
+  | **default** (old and new decode schedule: the same 5) | fp8 | 5 | 0.112, 0.176, 0.010, 0.007, 0.060 |
+
+  Section 9 concluded "a flip needs a near-tie below 0.03 logits" from 666 decisions. That was a sampling artefact: on the
+  new streams the same head graph flips at gaps up to 0.18 (wiki_b steps 17 and 38: the device picks 2453 / 1044 where the
+  f32 head picks 1294, in every build, fp8 or bf16 head input). The head's error is its fp8 lm_head rows (1.6-5 % of the
+  logits norm, section 9), nothing in this branch touches it, and the `lm` switch does not change it - `lm` stays opt-in
+  because it buys nothing. With the hidden state now at KL 0.0016 the head is the largest remaining source of token
+  disagreement (0.6-1.4 % of greedy decisions).
+
+### 19.4 Defaults
+
+- `tools/loop_tp.py`: `LOOP_G16_DEFAULT = "q,o,h,d"`, `LOOP_KV_DEFAULT = "ord,mp,ra"` (decode plans; the head keeps fp8
+  inputs). `LOOP_G16=none LOOP_KV=none` = the old graph.
+- `tools/prefill_stream.py`: `PF_G16=q,o,h,d PF_CSA=2 PF_ARSPLIT=1 PF_RMSA=1`, `PF_AR16=0`; test builds without the
+  pipelined MLP (attention-only, `PF_DH2=0`) fall back to the plain path. NEFF names carry the switch tags
+  (`pf8c3k5s2048gdhoqc2sr`, `ldd8k5s2048vmorgdhoq`).
+- `Cfg.dapp_batch = 8` (B = 16 fix, 19.5).
+- Guards: 26 golden configs (the 3 default prefill hashes changed = intended; the old prefill path is pinned as
+  `... fp8in` with the previous hashes; the two serving decode shapes with `kvopt` are new), the happens-before check
+  covers the old path, every switch alone and all together up to T0 = 16,256 and the decode `kvopt` variants at
+  B = 2 / 4 / 8 / 16; mutation samples on the new streams: 175 of 176 (prefill) and 116 of 117 (decode kvopt)
+  non-redundant waits detected.
+- Soak of the default pair (`loop_soak.py`, B = 8, S = 2048, one process, clamp, watchdog 30 s, `SOAK_DEV_HASH=1`): 82 requests / 33,033 tokens / 4,994 decode steps in 348 s, no error, no watchdog event; step p50 62.21 ms, p99 63.73, max 65.68 (device part p50 59.15; section 18's build 64.45 / 66.26 / 68.13, section 15's 65.58 / 66.82 / 70.89); per-1000-step windows p50 62.38 / 62.30 / 62.13 / 62.14; canary (10 instances in rows 0, 1, 2, 5, 6): tokens and per-step hidden-state hashes equal = bitwise; 3 requests replayed alone in other rows (730 / 841 / 144 tokens) and together in shuffled rows: 3 / 3 and 3 / 3 equal; long single stream 1,849 tokens to position 2047, p50 62.11 ms, max 66.67; daemon RSS 1,355 MB -> 1,362 MB (one step at sample 3, flat for the remaining 16 samples). Not measured: 10^5 steps, B = 16 / 32 on real weights, contexts beyond 2,048 on real weights.
+
+### 19.5 Long-context decode: no B >= 4 penalty; the streamed attention was DVE bound; B = 16 hung
+
+Zero-weight `share` plans (`dec_plan(share=True)`: every layer uses layer 0's buffers, so a 32k cache fits next to 40 layers;
+timing only), serve-style graphs (pmask + device append + clamp, bf16 GEMM inputs), 2 x 40 runs, p10:
+
+| B | S | K | old schedule (p10 of each 40-run bench, ms) | `ord` | `ord,mp` | `ord,mp,ra` (default) | change (best of the repeats) | per 512-key chunk |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 2,048 | 5 | 50.29 / 50.36 | 49.99 / 50.12 | 49.93 / 50.14 | 49.90 / 49.89 | -0.8 % | |
+| 8 | 2,048 | 5 | 59.66 / 59.74 | 58.28 / 58.17 | | 58.08 / 57.59 | -3.5 % (real weights 59.66 -> 57.81: -3.1 %) | |
+| 16 | 2,048 | 2 | 73.23 / 73.29 | | | 68.61 / 68.73 | -6.3 % | |
+| 4 | 32,768 | 2 | 119.64 / 119.72 | 107.77 / 107.93 | 103.83 / 103.79 | 99.69 / 99.68 | -16.7 % | 6.8 -> 4.7 us (80 -> 115 GB/s of cache per row) |
+| 16 | 16,384 | 1 | 197.08 / 197.87 | | | 158.59 / 159.64 | -19.5 % | 6.8 -> 4.9 us |
+
+Single switches on the old order, B = 4 / S = 32768: `mp` alone 123.63 / 123.82 ms (**slower**; probably its 4 extra PE instructions sitting in
+front of the PV matmuls the DVE waits for - not profiled), `ra` alone 115.15 / 115.29. First bench job (old schedule): B = 4 / S = 2048
+53.5 ms, B = 2 / S = 16384 / K = 2 66.7-67.1 ms (7.0 us per chunk). Per-chunk figures: step difference to the S = 2048 step of
+the same B, minus 0.09 ms per extra launch, over the extra chunks.
+
+- **The "47 GB/s at B = 4" of docs/neuron-fp8kv.md section 11 was an arithmetic slip** (the 16k byte count over the 32k
+  time): 110.4 ms at B = 4 / 32k is 371 us per row-layer for 34.6 MB = 93 GB/s, like B = 2 (99) and B = 16 with 3 slots (92).
+  Every B from 2 to 16 already gets 3 chunk slots. The serve graph is slower per chunk than those numbers (6.8-7.0 us
+  instead of 5.3-5.9) because the key mask adds one DMA and a 1.1 us DVE op per chunk.
+- **Profile** (B = 4, S = 32768, K = 1): attention interval 1,974 us for 240 chunks with **DVE 1,309 us busy (66 %)**, PE
+  595, ACT 149, DMA active 1,192: the KV stream is far from the DMA rate, the chain is the DVE. Per chunk the DVE did 5.2 us
+  of work in a 6.7 us period (y = scores x sk 0.64, + mask 1.11, sv x head mask 0.67, min-reduce 0.65, min 0.19, sum-reduce
+  of p 0.56, two l updates 0.38, o rescale 0.41, p^T x svm 0.32, o += 0.29) and idled ~1.5 us behind the PE (the PV matmuls
+  wait for `pm`, which sat behind the next chunk's score ops in the DVE queue; the next `y` waits for scores queued behind
+  those PV matmuls).
+- **Schedule switches** (`Cfg.kvopt`, `LOOP_KV`; same operations on the same operands): `ord` = per chunk the PE runs
+  scores(i+1), p^T(i), PV(i) and the DVE runs [l, rescale, pm](i), [y, mask, max](i+1), o += (i), so neither waits for the
+  other; `mp` = the PE broadcasts the mask row into PSUM (f32 ones column x mask row, 4 instructions) and the DVE adds it
+  from there (one SB operand instead of two); `ra` = the o rescale on the ACT (in place, `scale_ptr`, as the prefill does).
+  **Bitwise check**: the 8 x 64 teacher-forced hidden states of the `ord,mp,ra` serve run have the same sha256 as the
+  default graph's (a6a88ab7acfecdfe), the 90-step free-run tokens and head flips are identical, and the real-weight layer
+  time at B = 8 goes 59.66 -> 57.81 ms (free-run device step 66.08 -> 63.96 ms).
+  Profile of the same B = 4 / 32k layer with the switches: attention interval 1,974 -> 1,463 us, period 6.7 -> 4.8 us per
+  chunk, DVE 1,065 us busy (73 %; 4.4 us of work per chunk, the mask add 1.11 -> 0.67 us): it is still DVE bound. The
+  next step would be to take work off the DVE (sv x head mask 0.67 us and p^T x svm 0.32 us as ACT copies with
+  `scale_ptr`, estimated -1 us per chunk); not built.
+- **B = 16 with the device append never ran before**: all three B = 16 serve graphs of the first bench job hung (watchdog)
+  although `stream_check` is clean. Bisect on 2-layer graphs: 64 register-addressed append DMAs issued back to back hang,
+  with or without the clamp; B = 12 (48) runs; static appends run; with a Pool wait for the append queue after every 8 (or
+  4) rows B = 16 runs. `Cfg.dapp_batch = 8` is the fix (graphs with B <= 8 are byte-identical); the checker does not model
+  the limit, the cause inside the DMA queue is unknown.
+- Row-group attention (8 rows x 16 heads on 128 partitions): not built. With the DVE as the bound it is the next lever
+  (one set of DVE ops for 8 rows instead of 8 sets), but it needs 8 chunk slots in flight (49 KB of SB at 512 keys; B = 16
+  has 7.6 KB free next to a 12 KB ring) and a different PV; estimated, not measured.
+
+### 19.6 Decode attention-half chain / prefetch across the layer boundary: not built, and why
+
+The ring already prefetches across the layer boundary inside a K-layer graph (the chunk plan is one list over all layers:
+when the last down-proj chunk is consumed, the next layer's q/k/v chunks are issued). What idles the DMA in the attention
+half is that the ring (16.4 MB of the 24.6 MB SB at B = 2) is full of o-proj and gate chunks while the attention chain
+runs; a larger ring needs SB that B >= 8 does not have, and at B = 2 a fifth slot (+4.1 MB = 16 us of stream per layer,
+estimated -1.3 %) needs a 17th DMA queue semaphore (all 16 of the Pool's set are in use: x, const, y, append, 4 ring, 6 KV
+slot, 2 collective). With bf16 GEMM inputs the two quantise chains of that half are gone (section 18's -1.6 %) and
+`LOOP_KV` shortens the per-chunk part (B = 2, S = 2048: 50.29 -> 49.90 ms). Nothing else in that half is independent of the
+attention result.
+
+### 19.7 Raw data
+
+`docs/neuron-loop-data/prefill2/`: `prefill_levers_t0.txt` (lever runs), `prefill_t0_sweep.txt` (old / default / + ar16 at
+four offsets), `profile_prefill_t0_*.txt` (before, g16, g16 + ar16, all switches, default; with the `--ar` / `--dmasz`
+views), `serve_j1.txt` + `acc_serve_j1.json`, `serve_j2.txt` + `acc_serve_j2.json`, `serve_j3.txt` + `acc_serve_j3.json` (accuracy,
+flips and prefill times of the eight serve runs), `decode_bench_j1.txt`, `decode_bench_j2.txt`, `profile_decode_b4_s32768.txt` and
+`window_decode_b4_s32768.txt` (before the schedule switches: the per-chunk instruction timeline),
+`profile_decode_b4_s32768_kv.txt` and `window_decode_b4_s32768_kv.txt` (after), `profile_decode_b2_s16384.txt`, `b16_hang_bisect.txt`, `soak_default.txt`.

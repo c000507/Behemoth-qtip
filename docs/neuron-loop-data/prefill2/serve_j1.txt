@@ -1,0 +1,61 @@
+runs: base = old prefill + old decode; gdec = old prefill + decode LOOP_G16=q,o,h,d,lm; gpf = + PF_G16=q,o,h,d; full = + PF_AR16=1 PF_CSA=2 PF_ARSPLIT=1 PF_RMSA=1 (bf16-input head in gdec / gpf / full)
+06:01:42 row 0 wiki_a: n=224 prefill device 199 ms, host in 32 ms, last-row read 2 ms, cache copy to row 0: 12 ms
+06:01:43 row 1 wiki_b: n=704 prefill device 427 ms, host in 94 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:01:44 row 2 code_py: n=1312 prefill device 779 ms, host in 174 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:01:46 row 3 code_cpp: n=1952 prefill device 1140 ms, host in 252 ms, last-row read 2 ms, cache copy to row 3: 12 ms
+06:01:53 job acc_base: prefill+copy 6.48 s, decode 4.18 s, mean step in 2.99 ms dev 62.66 ms rd 0.20 ms step 65.89 ms
+06:01:53 row 0 wiki_a: n=224 prefill device 132 ms, host in 32 ms, last-row read 2 ms, cache copy to row 0: 11 ms
+06:01:54 row 1 wiki_b: n=704 prefill device 399 ms, host in 95 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:01:55 row 2 code_py: n=1312 prefill device 741 ms, host in 174 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:01:56 row 3 code_cpp: n=1952 prefill device 1090 ms, host in 254 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:02:24 job flip_base: prefill+copy 6.04 s, decode 25.27 s, mean step in 3.79 ms dev 67.59 ms rd 0.29 ms step 71.78 ms; flips vs host f32 head 4/720
+06:02:27 BENCH B=8 layers (d0->d1): mean 61.06 ms  min 60.90  max 61.23
+06:02:27 BENCH B=8 head (d1->h1): mean 1.44 ms  min 1.43  max 1.46
+06:02:29 BENCH B=8 layers+head (d0->h1): mean 62.65 ms  min 62.45  max 62.86
+06:04:54 row 0 wiki_a: n=224 prefill device 203 ms, host in 31 ms, last-row read 2 ms, cache copy to row 0: 11 ms
+06:04:55 row 1 wiki_b: n=704 prefill device 442 ms, host in 91 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:04:55 row 2 code_py: n=1312 prefill device 776 ms, host in 167 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:04:57 row 3 code_cpp: n=1952 prefill device 1148 ms, host in 243 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:05:04 job acc_gdec: prefill+copy 6.22 s, decode 4.07 s, mean step in 2.64 ms dev 61.42 ms rd 0.20 ms step 64.30 ms
+06:05:04 row 0 wiki_a: n=224 prefill device 132 ms, host in 31 ms, last-row read 3 ms, cache copy to row 0: 11 ms
+06:05:05 row 1 wiki_b: n=704 prefill device 399 ms, host in 91 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:05:06 row 2 code_py: n=1312 prefill device 740 ms, host in 165 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:05:07 row 3 code_cpp: n=1952 prefill device 1088 ms, host in 240 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:05:35 job flip_gdec: prefill+copy 5.99 s, decode 24.98 s, mean step in 3.96 ms dev 66.86 ms rd 0.30 ms step 71.44 ms; flips vs host f32 head 4/720
+06:05:37 BENCH B=8 layers (d0->d1): mean 59.77 ms  min 59.71  max 59.91
+06:05:37 BENCH B=8 head (d1->h1): mean 1.44 ms  min 1.43  max 1.45
+06:05:40 BENCH B=8 layers+head (d0->h1): mean 61.46 ms  min 61.30  max 61.68
+06:07:42 row 0 wiki_a: n=224 prefill device 186 ms, host in 32 ms, last-row read 2 ms, cache copy to row 0: 11 ms
+06:07:42 row 1 wiki_b: n=704 prefill device 396 ms, host in 95 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:07:43 row 2 code_py: n=1312 prefill device 729 ms, host in 173 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:07:45 row 3 code_cpp: n=1952 prefill device 1051 ms, host in 252 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:07:52 job acc_gpf: prefill+copy 5.89 s, decode 4.09 s, mean step in 2.87 ms dev 61.36 ms rd 0.23 ms step 64.51 ms
+06:07:52 row 0 wiki_a: n=224 prefill device 122 ms, host in 32 ms, last-row read 2 ms, cache copy to row 0: 11 ms
+06:07:52 row 1 wiki_b: n=704 prefill device 369 ms, host in 95 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:07:53 row 2 code_py: n=1312 prefill device 685 ms, host in 174 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:07:54 row 3 code_cpp: n=1952 prefill device 1008 ms, host in 254 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:08:22 job flip_gpf: prefill+copy 5.68 s, decode 24.96 s, mean step in 3.82 ms dev 66.26 ms rd 0.30 ms step 70.54 ms; flips vs host f32 head 6/720
+06:08:25 BENCH B=8 layers (d0->d1): mean 59.72 ms  min 59.59  max 59.89
+06:08:25 BENCH B=8 head (d1->h1): mean 1.44 ms  min 1.43  max 1.45
+06:08:27 BENCH B=8 layers+head (d0->h1): mean 61.36 ms  min 61.20  max 61.49
+06:10:28 row 0 wiki_a: n=224 prefill device 174 ms, host in 31 ms, last-row read 2 ms, cache copy to row 0: 11 ms
+06:10:29 row 1 wiki_b: n=704 prefill device 361 ms, host in 93 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:10:30 row 2 code_py: n=1312 prefill device 657 ms, host in 169 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:10:31 row 3 code_cpp: n=1952 prefill device 972 ms, host in 245 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:10:38 job acc_full: prefill+copy 5.46 s, decode 4.09 s, mean step in 2.85 ms dev 61.36 ms rd 0.24 ms step 64.50 ms
+06:10:38 row 0 wiki_a: n=224 prefill device 110 ms, host in 32 ms, last-row read 3 ms, cache copy to row 0: 11 ms
+06:10:38 row 1 wiki_b: n=704 prefill device 335 ms, host in 95 ms, last-row read 2 ms, cache copy to row 1: 11 ms
+06:10:39 row 2 code_py: n=1312 prefill device 622 ms, host in 173 ms, last-row read 2 ms, cache copy to row 2: 11 ms
+06:10:40 row 3 code_cpp: n=1952 prefill device 917 ms, host in 247 ms, last-row read 2 ms, cache copy to row 3: 11 ms
+06:11:08 job flip_full: prefill+copy 5.28 s, decode 24.88 s, mean step in 3.84 ms dev 66.15 ms rd 0.29 ms step 70.42 ms; flips vs host f32 head 8/720
+06:11:10 BENCH B=8 layers (d0->d1): mean 59.83 ms  min 59.70  max 60.00
+06:11:10 BENCH B=8 head (d1->h1): mean 1.42 ms  min 1.42  max 1.44
+06:11:13 BENCH B=8 layers+head (d0->h1): mean 61.38 ms  min 61.34  max 61.45
+ACC base     y sha 32df953bb6ad4784  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.1297 p50 0.0999 p95 0.3359 max 1.111  KL 0.01196  top-1 96.9 %  (n=512)
+ACC gdec     y sha 630ea8f53dd4f942  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0997 p50 0.0741 p95 0.2583 max 0.701  KL 0.00766  top-1 97.3 %  (n=512)
+ACC gpf      y sha e8ab798c0dfd9286  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0341 p50 0.0249 p95 0.0819 max 0.455  KL 0.00170  top-1 98.8 %  (n=512)
+ACC full     y sha a6a88ab7acfecdfe  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0360 p50 0.0259 p95 0.0926 max 0.643  KL 0.00201  top-1 98.4 %  (n=512)
+FLIPS base: device head vs host f32 head on the same hidden state (rows 0-3; rows 4-7 are duplicates): 2 / 360 decisions; (step, row, device token, host token, host top-2 gap) [(7, 1, 5663, 1278, 0.0131), (68, 3, 1041, 1364, 0.0105)]; duplicate rows identical tokens: True; prefill device ms steady state (224/704/1312/1952 tok): [131.8, 399.2, 740.8, 1090.0]
+FLIPS gdec: device head vs host f32 head on the same hidden state (rows 0-3; rows 4-7 are duplicates): 2 / 360 decisions; (step, row, device token, host token, host top-2 gap) [(37, 1, 4454, 6633, 0.0155), (87, 0, 7871, 72708, 0.1143)]; duplicate rows identical tokens: True; prefill device ms steady state (224/704/1312/1952 tok): [131.7, 399.1, 739.8, 1087.8]
+FLIPS gpf: device head vs host f32 head on the same hidden state (rows 0-3; rows 4-7 are duplicates): 3 / 360 decisions; (step, row, device token, host token, host top-2 gap) [(17, 1, 2453, 1294, 0.1143), (38, 1, 1044, 1294, 0.1114), (78, 1, 1486, 2016, 0.0098)]; duplicate rows identical tokens: True; prefill device ms steady state (224/704/1312/1952 tok): [121.7, 369.4, 685.2, 1008.4]
+FLIPS full: device head vs host f32 head on the same hidden state (rows 0-3; rows 4-7 are duplicates): 4 / 360 decisions; (step, row, device token, host token, host top-2 gap) [(17, 1, 2453, 1294, 0.0817), (30, 0, 1321, 7871, 0.0932), (38, 1, 1044, 1294, 0.0753), (88, 0, 1321, 72708, 0.0262)]; duplicate rows identical tokens: True; prefill device ms steady state (224/704/1312/1952 tok): [110.2, 335.0, 621.8, 916.7]

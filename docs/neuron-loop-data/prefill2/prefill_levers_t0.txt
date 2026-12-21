@@ -1,0 +1,8 @@
+done g16_t0 rc=0
+done g16a_t0 rc=0
+done g16a_c16 rc=0
+done t1_csa1 rc=0 RESULT L=40 T0=0 K=5: 128-row block 57.10 ms -> 2242 tok/s; per layer 1428 us Y finite True absmax 12.566879
+done t2_split rc=0 RESULT L=40 T0=0 K=5: 128-row block 56.73 ms -> 2256 tok/s; per layer 1418 us Y finite True absmax 12.566879
+done t3_rmsa rc=0 RESULT L=40 T0=0 K=5: 128-row block 54.56 ms -> 2346 tok/s; per layer 1364 us Y finite True absmax 12.564438
+done t4_csa2 rc=0 RESULT L=40 T0=0 K=5: 128-row block 54.43 ms -> 2352 tok/s; per layer 1361 us Y finite True absmax 12.564438
+done t5_rmsa0 rc=0 RESULT L=40 T0=0 K=5: 128-row block 55.74 ms -> 2296 tok/s; per layer 1394 us Y finite True absmax 12.564438
