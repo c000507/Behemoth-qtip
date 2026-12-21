@@ -40,6 +40,9 @@ LOOP_G16_DEFAULT = "q,o,h,d"
 # streamed-attention schedule switches (batch_stream Cfg.kvopt): same operations on the same operands (hidden states bitwise
 # equal on device), B = 8 S = 2048 59.66 -> 57.81 ms, B = 4 S = 32768 119.6 -> 99.7 ms; LOOP_KV=none = the old schedule
 LOOP_KV_DEFAULT = "ord,mp,ra"
+# decode attention (batch_stream Cfg.attn): 'row' = one row at a time, 'rowgroup' = 8 rows x 16 heads on the 128 partitions
+# (docs/neuron-loop.md section 20; LOOP_KV does not apply to it)
+LOOP_ATTN_DEFAULT = "row"
 MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
                                       "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_soak.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
 
@@ -58,6 +61,10 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
     c.gin16 = set(x for x in os.environ.get("LOOP_G16", LOOP_G16_DEFAULT).split(",") if x and x not in ("lm", "none"))   # bf16 GEMM inputs (q,o,h,d)
     c.alias = os.environ.get("LOOP_ALIAS", "0") == "1"                              # in-place all-reduce / residual tiles (SB)
     c.kvopt = set(x for x in os.environ.get("LOOP_KV", LOOP_KV_DEFAULT).split(",") if x and x != "none")   # ord,mp,ra
+    c.attn = os.environ.get("LOOP_ATTN", LOOP_ATTN_DEFAULT)                          # row | rowgroup (docs section 20)
+    assert c.attn in ("row", "rowgroup"), c.attn
+    if os.environ.get("LOOP_RG_DMA"):
+        c.rg_dma = os.environ["LOOP_RG_DMA"]
     if os.environ.get("LOOP_DAPP_BATCH"):
         c.dapp_batch = int(os.environ["LOOP_DAPP_BATCH"])
     if os.environ.get("LOOP_NSLOT"):
@@ -66,7 +73,7 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
     c.dapp_guard = None if g_ == "none" else g_
     p = ChainPlan(root)
     key = f"{name}{'d' if dapp else ''}{B}k{K}s{S}{'al' if c.alias else ''}{'b' + ''.join(sorted(c.b16)) if c.b16 else ''}" \
-          f"{'v' + ''.join(sorted(x[0] for x in c.kvopt)) if c.kvopt else ''}" \
+          f"{('rg' + (c.rg_dma if c.rg_dma != bt.RG_DMA_DEFAULT else '')) if c.attn == 'rowgroup' else ('v' + ''.join(sorted(x[0] for x in c.kvopt)) if c.kvopt else '')}" \
           f"{'g' + ''.join(sorted(c.gin16)) if c.gin16 else ''}{(c.dapp_guard or 'noguard') if (dapp and c.dapp_guard != 'clamp') else ''}"
     key = key.replace(f"k{K}s", f"k{Kd}s")
     neff = p.neffs._get(key, lambda d: bt.emit(d, c, name=key, layers=Kd))

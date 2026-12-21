@@ -13,6 +13,13 @@
   "Pool0.bin": "20874335d91ad12bb97c",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
+ "batch kv8 B12 S1024 K2 pmask dapp gin16 rowgroup": {
+  "Activation0.bin": "6c0d48c12a1814f33e2f",
+  "DVE0.bin": "b1137f3e11e7784c9211",
+  "PE0.bin": "26d28154db1d87c92029",
+  "Pool0.bin": "a679c7fe1f4244c52693",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
  "batch kv8 B16 S2048 K1 alias b16": {
   "Activation0.bin": "e2b43db5462ac7f65f22",
   "DVE0.bin": "7ee25d29cadf9cbaeeee",
@@ -62,6 +69,13 @@
   "Pool0.bin": "365748f22ff9c4b99bfd",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
+ "batch kv8 B2 S2048 K5 pmask dapp gin16 rowgroup": {
+  "Activation0.bin": "6685e1cb0bf26a1ccc4a",
+  "DVE0.bin": "3a3fda4de6df943d06ef",
+  "PE0.bin": "536f5b528e6bd91449d1",
+  "Pool0.bin": "cc9f6864b4c4200eb4f0",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
  "batch kv8 B2 S512 K2 pmask": {
   "Activation0.bin": "cbe1b2eb2b86d5550452",
   "DVE0.bin": "a26ab81f7aa58d864dd1",
@@ -88,6 +102,13 @@
   "DVE0.bin": "b44e3f23e99f8076c3c9",
   "PE0.bin": "660afe82dfbfd3be0a9f",
   "Pool0.bin": "32239e316e5d5b6da8fc",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B8 S2048 K5 pmask dapp gin16 rowgroup": {
+  "Activation0.bin": "cb87e60c4b8e521bc7e9",
+  "DVE0.bin": "a7cbb89a904210fccb8e",
+  "PE0.bin": "568e1255a481b6c0ba84",
+  "Pool0.bin": "d9aef417d3b0f0d03111",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
  "batch kv8 B8 S512 K2 pmask dapp": {

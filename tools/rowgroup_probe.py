@@ -222,5 +222,113 @@ def main(work: Path):
     print("r5 bf16 [128, 128] transpose exact:", bool(np.array_equal(bits(r5), bits(bf16(Pt).T))))
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# probe B: PV with the PROBABILITIES stationary and shared between the 4 kv heads of a row
+NRB = 3
+IN_B = [(128, 1536), (128, 96), (128, 384)]
+NO_B = NRB * 128 + 4 * 128 + 4 * 128
+
+
+def emit_b(out):
+    """s0  reference, per-row form: per row 16 x (LW bf16 pm masked to kv head j [128 keys, 16], MM fp8 V_(b,kt,j)) accumulated
+           -> PSUM [16 heads, 128 d]
+       s1  one LW per (row, key tile): bf16 p^T x sv of ALL 16 heads of the row, unmasked, triangular (16 (b + 1) columns, rows
+           descending); 4 matmuls behind it (V of kv head j moving) into 4 PSUM regions R_j [partitions, 128 d], each region
+           accumulating over the key tiles while the other regions' matmuls run in between. Valid rows of R_j: the heads of j.
+           Row 1's V holds NaN codes. The 4 regions in ONE PSUM bank.
+       s2  the same with one PSUM BANK per region (the layout of the weight projections' column runs)."""
+    s = 0x4000 + 64
+    A = {}
+    for nm, sz in (("V8", 6144), ("PM", 384), ("PMM", 1536), ("OUT", 4 * NO_B)):
+        A[nm] = s
+        s += -(-sz // 64) * 64
+    BK = lambda i: g.PSUM + g.BANK * i
+    pool = bytearray(g.PROLOGUE)
+    for i, nm in enumerate(("V8", "PM", "PMM")):
+        rb = 4 * IN_B[i][1]
+        pool += g.dma(8 + i, g.hbm(i), (rb, 1, 128, 1), g.sbuf(A[nm]), (g.PART_STRIDE, 1, 128, 1), rb)
+    pe = bytearray(g.PROLOGUE)
+    pa = bytearray(g.PROLOGUE) + g.slot(35)
+    for i in range(3):
+        pe += g.slot(160, wait=(8 + i, 16))
+    V = lambda b, kt, j: A["V8"] + 128 * ((b * 4 + kt) * 4 + j)
+    for b in range(NRB):
+        for kt in range(4):
+            for j in range(NKV):
+                first, last = kt == 0 and j == 0, kt == 3 and j == 3
+                pe += lw(A["PMM"] + 2 * (((kt * NRB + b) * 4 + j) * 16), 16, 128, BF16, 2)
+                pe += mm(V(b, kt, j), 128, 128, 16, (1 if first else 0) | (2 if last else 0), BK(0) + 512 * b, FP8,
+                         upd=n.SEM_PE if (b == NRB - 1 and last) else None)
+    for b in reversed(range(NRB)):
+        nc = 16 * (b + 1)
+        for kt in range(4):
+            pe += lw(A["PM"] + 2 * (kt * NRB * 16), nc, 128, BF16, 2)
+            for j in range(NKV):
+                pe += mm(V(b, kt, j), 128, 128, nc, (1 if kt == 0 else 0) | (2 if kt == 3 else 0), BK(1) + 512 * j, FP8,
+                         upd=n.SEM_PE if (b == 0 and kt == 3 and j == 3) else None)
+    for b in reversed(range(NRB)):
+        nc = 16 * (b + 1)
+        for kt in range(4):
+            pe += lw(A["PM"] + 2 * (kt * NRB * 16), nc, 128, BF16, 2)
+            for j in range(NKV):
+                pe += mm(V(b, kt, j), 128, 128, nc, (1 if kt == 0 else 0) | (2 if kt == 3 else 0), BK(2 + j), FP8,
+                         upd=n.SEM_PE if (b == 0 and kt == 3 and j == 3) else None)
+    pa += act(BK(0), A["OUT"], NRB * 128, n.F_COPY, nch=16, wait=(n.SEM_PE, 1))
+    pa += act(BK(1), A["OUT"] + 4 * NRB * 128, 4 * 128, n.F_COPY, wait=(n.SEM_PE, 2))
+    for j in range(NKV):
+        pa += act(BK(2 + j), A["OUT"] + 4 * (NRB * 128 + 512 + 128 * j), 128, n.F_COPY, wait=(n.SEM_PE, 3) if j == 0 else None)
+    pa += act(g.IDENT, A["PM"], 1, n.F_COPY)
+    ve = n.VeChain(0x4000)
+    pool += g.slot(160, wait=(n.SEM_ACT, 7))
+    pool += g.dma(18, g.sbuf(A["OUT"]), (g.PART_STRIDE, 1, 128, 1), g.hbm(len(IN_B)), (4 * NO_B, 1, 128, 1), 4 * NO_B)
+    pool += g.slot(164, wait=(18, 16))
+    sp = {"#comment": "identity", "desc": [{
+        "from": "identity_0_sg0000", "from_dtype": "float32", "from_off": 0, "from_sizes": [512, 128],
+        "from_steps": [1, 512], "num_tiling_dimensions": 1, "op": "copy", "to": "SB", "to_dtype": "float32",
+        "to_off": g.IDENT, "to_sizes": [512, 128], "to_steps": [1, 262144]}], "id": 0, "queue": "qSPSpillReload0",
+        "semaphore": g.SEM_IDENT}
+    streams = {"PE0.bin": bytes(pe), "Activation0.bin": bytes(pa), "DVE0.bin": bytes(ve.buf),
+               "Pool0.bin": bytes(pool), "SP0.bin": g.PROLOGUE + g.dma_trigger("qSPSpillReload0")}
+    return qr.container(out, streams, sp, IN_B, [(128, NO_B)], "rgprobeb", act_set="exp")
+
+
+def main_b(work: Path):
+    rng = np.random.default_rng(29)
+    plan = work / "plan"
+    plan.mkdir(parents=True, exist_ok=True)
+    codes = lambda shape: rng.integers(0, 0x78, shape).astype(np.uint8) | (rng.integers(0, 2, shape).astype(np.uint8) << 7)
+    V8 = codes((128, NRB, 4, NKV, 128))
+    V8[3::11, 1, :, :, 7] = 0x7F
+    PM = rng.standard_normal((128, 4, NRB, NQ)).astype(np.float32)
+    PMM = np.zeros((128, 4, NRB, NKV, NQ), np.float32)
+    for j in range(NKV):
+        PMM[:, :, :, j, G * j:G * j + G] = PM[:, :, :, G * j:G * j + G]
+    ins = [V8.reshape(128, -1).view(np.float32), bf16_bits(PM).reshape(128, -1).view(np.float32),
+           bf16_bits(PMM).reshape(128, -1).view(np.float32)]
+    lines = []
+    for i, a in enumerate(ins):
+        assert a.shape == IN_B[i], (i, a.shape)
+        np.ascontiguousarray(a).tofile(plan / f"in{i}.bin")
+        lines.append(f"buf in{i} {a.nbytes} in{i}.bin")
+    (plan / "rgprobeb.neff").write_bytes(emit_b(work / "e").read_bytes())
+    lines += [f"buf O {4 * 128 * NO_B}", "step rgprobeb.neff " + ",".join(f"input{i}=in{i}" for i in range(len(ins)))
+              + " output0=O", "out O", "iters 3"]
+    (plan / "plan.txt").write_text("\n".join(lines) + "\n")
+    neffchain_run.run(plan, work / "out", timeout=300)
+    Ob = np.fromfile(work / "out" / "O", np.float32).reshape(128, NO_B)
+    bits = lambda a: np.ascontiguousarray(a, np.float32).view(np.uint32)
+    for b in range(NRB):
+        ref = Ob[:16, 128 * b:128 * b + 128]                               # [16 heads, 128 d]
+        for nm, o0 in (("s1 one bank ", NRB * 128), ("s2 four banks", NRB * 128 + 512)):
+            got = np.stack([Ob[16 * b + h, o0 + 128 * (h // G):o0 + 128 * (h // G) + 128] for h in range(NQ)])
+            print(f"{nm} shared-stationary PV row {b}: == per-row reference bitwise: {bool(np.array_equal(bits(got), bits(ref)))}"
+                  f" | value-equal (nan == nan): {bool(np.array_equal(got, ref, equal_nan=True))} | NaN ref / got: "
+                  f"{int(np.isnan(ref).sum())} / {int(np.isnan(got).sum())} | max rel diff "
+                  f"{float(np.nanmax(np.abs(got - ref)) / np.nanmax(np.abs(ref))):.2e}")
+
+
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    if len(sys.argv) > 2 and sys.argv[2] == "b":
+        main_b(Path(sys.argv[1]))
+    else:
+        main(Path(sys.argv[1]))

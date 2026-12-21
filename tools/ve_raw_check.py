@@ -314,6 +314,16 @@ def check_configs():
         "batch kv8 B8 S1024 K1 dapp gin16 kv ord,mp,ra": sh.dec(8, 1024, 1, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
         "batch kv8 B4 S8192 K1 dapp kv ord,mp,ra": sh.dec(4, 8192, 1, pmask=True, dapp=True, kvopt={"ord", "mp", "ra"}),
         "batch kv8 B16 S2048 K1 dapp alias gin16 kv": sh.dec(16, 2048, 1, pmask=True, dapp=True, alias=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
+        # row-group attention: partial groups (B = 2, 9, 12), two groups (16), long context, no mask / static append, one
+        # chunk, the alias layout (B = 16 / 32), fp8 GEMM inputs, unsplit group DMAs
+        "batch kv8 B9 S512 K2 dapp gin16 rowgroup": sh.dec(9, 512, 2, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+        "batch kv8 B4 S8192 K1 dapp gin16 rowgroup": sh.dec(4, 8192, 1, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+        "batch kv8 B16 S2048 K2 dapp gin16 rowgroup": sh.dec(16, 2048, 2, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+        "batch kv8 B16 S2048 K1 dapp alias gin16 rowgroup": sh.dec(16, 2048, 1, pmask=True, dapp=True, alias=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+        "batch kv8 B32 S1024 K1 dapp alias gin16 rowgroup": sh.dec(32, 1024, 1, pmask=True, dapp=True, alias=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+        "batch kv8 B2 S128 K2 rowgroup": sh.dec(2, 128, 2, attn="rowgroup"),
+        "batch kv8 B4 S1024 K2 pmask rowgroup": sh.dec(4, 1024, 2, pmask=True, attn="rowgroup"),
+        "batch kv8 B8 S1024 K1 dapp rowgroup fp8in nosplit": sh.dec(8, 1024, 1, pmask=True, dapp=True, attn="rowgroup", rg_dma="p1"),
         "head B2 lm16": sh.head(2, gin16={"lm"}),
         "prefill kv8 T0=640 K5 S2048": sh.pf(640, 5, 2048),
         "prefill kv8 T0=8064 K2 S8192": sh.pf(8064, 2, 8192),
@@ -350,6 +360,7 @@ def check_configs():
 
 # drop-one-wait mutation: (config, sample size) of the default run; --mutate-all = every cross-engine wait of these
 MUTATE = (("batch kv8 B2 S512 K2 pmask", 40), ("batch kv8 B8 S512 K2 pmask dapp", 40), ("head B2", 40),
+          ("batch kv8 B12 S1024 K2 pmask dapp gin16 rowgroup", 60), ("batch kv8 B4 S8192 K1 dapp gin16 rowgroup", 40),
           ("prefill kv8 T0=640 K1 S2048", 40), ("prefill kv8 T0=0 K1 S2048", 20))
 
 

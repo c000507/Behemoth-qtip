@@ -81,6 +81,10 @@ CONFIGS = {
     "batch kv8 B2 S2048 K5 pmask dapp gin16 kv": dec(2, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
     "batch kv8 B8 S2048 K5 pmask dapp gin16 kv": dec(8, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
     "batch kv8 B8 S512 K2 pmask dapp noguard": dec(8, 512, 2, pmask=True, dapp=True, dapp_guard=None),
+    # row-group decode attention (Cfg.attn = "rowgroup", docs/neuron-loop.md section 20)
+    "batch kv8 B2 S2048 K5 pmask dapp gin16 rowgroup": dec(2, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+    "batch kv8 B8 S2048 K5 pmask dapp gin16 rowgroup": dec(8, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+    "batch kv8 B12 S1024 K2 pmask dapp gin16 rowgroup": dec(12, 1024, 2, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
     "head B2": head(2),
     "head B8 lm16": head(8, gin16={"lm"}),
     "head B8 dbglog": head(8, dbglog=True),
