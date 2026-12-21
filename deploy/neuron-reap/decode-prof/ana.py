@@ -4,7 +4,7 @@ Intervals = between consecutive all-reduce completions (each sub-block ends with
 (comma list of sub-block kinds in order, e.g. gdn,moe,gdn,moe,...). Times in us."""
 import json, sys, collections, argparse
 ap = argparse.ArgumentParser(); ap.add_argument('f'); ap.add_argument('--bins', type=float, default=0); ap.add_argument('--seg', default='')
-ap.add_argument('--top', type=int, default=25); ap.add_argument('--ar', type=int, default=0)
+ap.add_argument('--top', type=int, default=25); ap.add_argument('--ar', type=int, default=0); ap.add_argument('--dmasz', action='store_true')
 A = ap.parse_args()
 j = json.load(open(A.f))
 ENG = ['tensor', 'vector', 'scalar', 'gpsimd', 'sync', 'cc_instruction']
@@ -113,3 +113,16 @@ if A.ar and ars:
             na = min(after, key=lambda x: x[0]) if after else None
             # busy time of the engine in the 150 us before and the 80 us after
             print(f"    {e:7s} last active end {((lb[1]-a0)/1e3 if lb else 0):7.1f}  next active start {((na[0]-a0)/1e3 if na else 0):7.1f}  busy in [-150,0): {union(iv[e], a0-150e3, a0)/1e3:5.1f}  [AR): {union(iv[e], a0, a1)/1e3:5.1f}  [end,+80): {union(iv[e], a1, a1+80e3)/1e3:5.1f}")
+
+if A.dmasz:
+    # --dmasz: DMA packets grouped by (queue type, transfer size): count, MB, mean packet duration, summed duration /
+    # active (union) time = how many run in parallel, bytes / active time
+    g = collections.defaultdict(lambda: [0, 0, 0, []])
+    for d in dma:
+        k = (d['queue_type'], d['subgroup'].split('-')[0], d['transfer_size'])
+        x = g[k]; x[0] += 1; x[1] += d['transfer_size']; x[2] += d['duration']; x[3].append((d['timestamp'], d['timestamp'] + d['duration']))
+    print(' DMA packets by size (queue, bytes, n, MB, mean ns, parallelism, GB/s while active):')
+    for k, x in sorted(g.items(), key=lambda kv: -kv[1][1])[:14]:
+        act = union(x[3], t0, t1)
+        print(f"   {k[0]:17s} {k[1]:6s} {k[2]:7d} B {x[0]:7d} {x[1]/1e6:9.3f} MB {x[2]/max(1,x[0]):8.0f} ns  x{x[2]/max(1,act):5.2f}  {x[1]/max(1,act):7.1f}")
+    print(' dma record keys:', sorted(dma[0].keys()) if dma else None)
