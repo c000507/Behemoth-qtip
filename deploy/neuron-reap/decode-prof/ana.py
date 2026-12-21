@@ -4,7 +4,7 @@ Intervals = between consecutive all-reduce completions (each sub-block ends with
 (comma list of sub-block kinds in order, e.g. gdn,moe,gdn,moe,...). Times in us."""
 import json, sys, collections, argparse
 ap = argparse.ArgumentParser(); ap.add_argument('f'); ap.add_argument('--bins', type=float, default=0); ap.add_argument('--seg', default='')
-ap.add_argument('--top', type=int, default=25)
+ap.add_argument('--top', type=int, default=25); ap.add_argument('--ar', type=int, default=0)
 A = ap.parse_args()
 j = json.load(open(A.f))
 ENG = ['tensor', 'vector', 'scalar', 'gpsimd', 'sync', 'cc_instruction']
@@ -90,3 +90,26 @@ if A.bins:
         nb = sum(x[2] for x in dmaiv if lo <= x[0] < hi)
         ccb = union([(c['timestamp'], c['timestamp'] + c['duration']) for c in ccs], lo, hi)
         print('   %7.1f %5.0f%% %5.0f%% %5.0f%% %5.0f%% %7.3f %5.0f%%' % (b * A.bins, *(100 * union(iv[e], lo, hi) / B for e in ('tensor', 'vector', 'scalar', 'gpsimd')), nb / 1e6, 100 * ccb / B))
+
+if A.ar and ars:
+    # --ar N: what happens around the first N all-reduces: the DMAs of every queue that overlap [AR start - 150 us, AR end + 80 us]
+    # (first start / last end relative to the AR start, MB, cc flag), and the last / next instruction of each engine
+    eng_of = lambda i: i.get('engine') or '?'
+    for c in ars[:A.ar]:
+        a0, a1 = c['timestamp'], c['timestamp'] + c['duration']
+        print(f" AR @{(a0-t0)/1e3:.1f} us dur {c['duration']/1e3:.1f} us  ({c.get('dtype')}, {c.get('size', c.get('num_elements', '?'))})")
+        grp = collections.defaultdict(lambda: [1e30, -1e30, 0, 0])
+        for d in dma:
+            s_, e_ = d['timestamp'], d['timestamp'] + d['duration']
+            if e_ > a0 - 150e3 and s_ < a1 + 80e3:
+                g = grp[(d['queue_type'], d['subgroup'].split('-')[0], d['is_cc_dma'])]
+                g[0] = min(g[0], s_); g[1] = max(g[1], e_); g[2] += d['transfer_size']; g[3] += 1
+        for k, g in sorted(grp.items(), key=lambda kv: kv[1][0]):
+            print(f"    dma {k[0]:17s} {k[1]:8s} cc={k[2]:4s} {g[3]:5d} pkts {g[2]/1e6:7.3f} MB  from {(g[0]-a0)/1e3:7.1f} to {(g[1]-a0)/1e3:7.1f} us (rel. AR start)")
+        for e in ('tensor', 'vector', 'scalar'):
+            before = [x for x in iv[e] if x[1] <= a0]
+            after = [x for x in iv[e] if x[0] >= a0]
+            lb = max(before, key=lambda x: x[1]) if before else None
+            na = min(after, key=lambda x: x[0]) if after else None
+            # busy time of the engine in the 150 us before and the 80 us after
+            print(f"    {e:7s} last active end {((lb[1]-a0)/1e3 if lb else 0):7.1f}  next active start {((na[0]-a0)/1e3 if na else 0):7.1f}  busy in [-150,0): {union(iv[e], a0-150e3, a0)/1e3:5.1f}  [AR): {union(iv[e], a0, a1)/1e3:5.1f}  [end,+80): {union(iv[e], a1, a1+80e3)/1e3:5.1f}")

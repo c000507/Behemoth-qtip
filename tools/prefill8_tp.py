@@ -160,10 +160,10 @@ def chain(work, L, NB, K, save=""):
 PROF_SH = """
 export PATH=/usr/local/bin:/opt/aws/neuron/bin:$PATH HOME=/home/ubuntu NEURON_RT_VISIBLE_CORES=0-1 NEURON_RT_ROOT_COMM_ID=127.0.0.1:62129
 mkdir -p prof.cap && cp {neff} prof.cap/graph.neff && cd prof.cap
-neuron-profile capture -n graph.neff -s ../prof.ntff --collectives-workers-per-node 2 --collectives-worker-count 2 --num-exec 3 --profile-nth-exec 3 > cap.log 2>&1 || echo capture rc $?
+$LOCK neuron-profile capture -n graph.neff -s ../prof.ntff --collectives-workers-per-node 2 --collectives-worker-count 2 --num-exec 3 --profile-nth-exec 3 > cap.log 2>&1 || echo capture rc $?
 for f in ../prof*.ntff; do b=${{f%.ntff}}; neuron-profile view -n graph.neff -s $f --output-format json --output-file $b.json > view.log 2>&1; done
 cd ..
-for j in prof*.json; do echo == $j; {py} ana.py $j --seg {seg} --bins {bins} --top 14; done
+for j in prof*.json; do echo == $j; {py} ana.py $j --seg {seg} --bins {bins} --top 14 --ar 4; done
 if [ -n "{win}" ]; then {py} prefill_win.py prof_rank_0_exec_3.json {win} | head -600; fi
 rm -f prof*.json prof*.ntff
 """
