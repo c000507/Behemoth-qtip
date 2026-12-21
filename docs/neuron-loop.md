@@ -1047,9 +1047,9 @@ spread except B = 16 (68.6 then, 70.5-70.7 in three benches of this session).
   x 32,768: 153.35 -> 112.03 ms), i.e. the KV stream now runs at 205-214 GB/s (13.4 parallel DMA streams; the weight ring does
   250 GB/s at 14.9) where the per-row path ran at 125 GB/s. At S = 2,048 the chunk part of a B = 8 layer drops from about
   154 us (32 chunks x 4.8 us, section 19) to 101 us (profile, 18.4 MB of cache per layer).
-- B = 2 does not gain: a group of 2 rows batches little, and the row-group graph pays a few fixed steps per layer (first
-  loads of 3 units + 2 x 3 small DMAs before the first scores, the PE row broadcasts, the final o / l chain). Hence the
-  default by batch size.
+- B = 2 does not gain (cause not profiled; a group of 2 rows batches little, and the row-group graph has fixed steps per
+  layer: 3 units + 2 x 3 small DMAs issued before the first scores, the PE row broadcasts, the final o / l chain). Hence
+  the default by batch size.
 - B = 32 at S = 2,048 did not fit the SB in the per-row layout at all (it ran only at S = 128, section 8 of
   docs/neuron-fp8kv.md); the row-group layout sizes the fp8 quantise scratch by the GEMM input sites that still quantise
   (none with bf16 inputs: 42 KB at B = 32), so it builds (`LOOP_ALIAS=1`).
