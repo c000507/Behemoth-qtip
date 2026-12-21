@@ -19,7 +19,7 @@ def texts(d):
     return [p.read_text() for p in sorted(Path(d).glob("*.txt"))]
 
 
-def make_prompt(corpus, i, n_tokens, cpt=4.2):
+def make_prompt(corpus, i, n_tokens, cpt=3.3, rd=0):
     t = corpus[i % len(corpus)]
     chars = int(n_tokens * cpt) - 60              # cpt chars per token (calibrate with usage.prompt_tokens); the chat template adds ~20 tokens
     start = ((i // len(corpus)) + 5 * rd) * 997 % max(1, len(t) - chars) if len(t) > chars else 0   # another slice per round: no prefix-cache hits
