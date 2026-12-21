@@ -25,8 +25,12 @@ for r in runs:
     h = hashlib.sha256(Y.tobytes()).hexdigest()[:16]
     rels, top1, kls, nlls = [], [], [], []
     per = {}
-    toks = json.loads((lb.OUT / f"acc_{r}" / "result.json").read_text())["tokens"]
-    for b, n in enumerate(names):
+    rj = json.loads((lb.OUT / f"acc_{r}" / "result.json").read_text())
+    toks = rj["tokens"]
+    rnames = rj.get("force") or names        # any B / row order: the row's teacher-forced continuation names its reference
+    rowsha = {}
+    for b, n in enumerate(rnames):
+        rowsha.setdefault(n, []).append(hashlib.sha256(Y[b].tobytes()).hexdigest()[:12])
         lg = head.logits(Y[b]); ref = refs[n]
         rel = np.linalg.norm(lg - ref, axis=1) / np.linalg.norm(ref, axis=1)
         ls_d, ls_r = lsm(lg), lsm(ref)
@@ -36,6 +40,8 @@ for r in runs:
         per[n] = dict(rel=float(rel.mean()), kl=float(kl.mean()), top1=float(t1.mean()))
     res[r] = dict(sha=h, rel_mean=float(np.mean(rels)), rel_p50=float(np.median(rels)), rel_p95=float(np.percentile(rels, 95)), rel_max=float(np.max(rels)),
                   kl_mean=float(np.mean(kls)), top1=float(np.mean(top1)), n=len(rels), per=per, dev_tokens_sha=hashlib.sha256(json.dumps(toks).encode()).hexdigest()[:16])
+    res[r]["rowsha"] = rowsha
+    print(f"ROWSHA {r:8s} " + " ".join(f"{n}:{'/'.join(sorted(set(v)))}x{len(v)}" for n, v in sorted(rowsha.items())), flush=True)
     print(f"ACC {r:8s} y sha {h}  logits rel-L2 vs f32 ref (same fp8 weights): mean {res[r]['rel_mean']:.4f} p50 {res[r]['rel_p50']:.4f} p95 {res[r]['rel_p95']:.4f} "
           f"max {res[r]['rel_max']:.3f}  KL {res[r]['kl_mean']:.5f}  top-1 {100 * res[r]['top1']:.1f} %  (n={len(rels)})", flush=True)
 (lb.OUT / "acc_ana.json").write_text(json.dumps(res, indent=1))

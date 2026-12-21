@@ -100,7 +100,8 @@ def run_serve(job):
         keys = ("in", "dev", "rd", "step")
         agg = {k: float(np.mean([s_[k] for s_ in steps[1:]])) for k in keys}
         (od / "result.json").write_text(json.dumps({"rows": names, "tokens": toks, "steps": steps, "mean": agg, "wall": wall,
-                                                    "prefill": pf_info, "prefill_total_s": t_pf, "flips": flips}))
+                                                    "prefill": pf_info, "prefill_total_s": t_pf, "flips": flips,
+                                                    "force": jb.get("force")}))
         nfl = sum(1 for st in flips for (a, b_, g) in st if a != b_)
         log(f"job {jb['name']}: prefill+copy {t_pf:.2f} s, decode {wall:.2f} s, mean step " +
             " ".join(f"{k} {v * 1e3:.2f} ms" for k, v in agg.items()) + (f"; flips vs host f32 head {nfl}/{sum(len(s_) for s_ in flips)}" if flips else ""))

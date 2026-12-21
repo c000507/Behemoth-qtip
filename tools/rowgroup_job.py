@@ -101,10 +101,12 @@ done
 ACC_PY = r'''$PY - <<PYX
 import json,os
 P=["wiki_a","wiki_b","code_py","code_cpp"]
-R=(P+P)[:%(B)d] if %(B)d <= 8 else (P*8)[:%(B)d]
-F=([p+"_E" for p in P]+[p+"_D" for p in P]+[p+"_E" for p in P]*8)[:%(B)d]
+C=[(p,p+"_E") for p in P]+[(p,p+"_D") for p in P]
+if %(B)d != 8: C=[C[(3*i+1)%%8] for i in range(64)]      # other batch sizes: the 8 (prompt, continuation) pairs in another order, repeated
+R=[c[0] for c in C][:%(B)d]
+F=[c[1] for c in C][:%(B)d]
 jobs=[{"name":"acc_$v","rows":R,"force":F,"ylog":True}]
-if %(flip)d: jobs.append({"name":"flip_$v","rows":R,"verify":True,"ngen":90})
+if %(flip)d: jobs.append({"name":"flip_$v","rows":(P+P)[:%(B)d],"verify":True,"ngen":90})
 json.dump({"S":2048,"L":40,"B":%(B)d,"K":5,"NB":16,"ngen":64,"plan":os.getcwd()+"/serve_$v/plan.txt","tokdir":"/home/ubuntu/work/loopin/tok","jobs":jobs,"bench":True},open("job_$v.json","w"))
 PYX
 '''
@@ -122,7 +124,7 @@ def acc(work, a):
         names.append(nm)
     js = HEAD + "export LOOP_WD_MS=20000\nfor v in %s; do\n" % " ".join(names) + ACC_PY % dict(B=B, flip=int(flip)) + \
         "$LK timeout 1500 $PY loop_serve.py serve job_$v.json 2>&1 | grep \"job \\|BENCH\\|rror\\|ERR\\|row 0\\|row 1\" || { echo \"serve $v FAILED\"; tail -5 $LOOP_OUT/daemon_serve.log; }\ndone\n" \
-        "$PY loop_acc.py %s | grep \"ACC\\|MISSING\"\n" % ",".join(names)
+        "$PY loop_acc.py %s | grep \"ACC\\|MISSING\\|ROWSHA\"\n" % ",".join(names)
     js += r'''$PY - <<'PYX'
 import json, os, hashlib
 from pathlib import Path
