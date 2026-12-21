@@ -327,8 +327,66 @@ def main_b(work: Path):
                   f"{float(np.nanmax(np.abs(got - ref)) / np.nanmax(np.abs(ref))):.2e}")
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# probe C: per-row scalar ops with an ODD element count (odd batch sizes: rows 1, 3, .. and the last row come out wrong)
+def emit_c(out):
+    """Pool rsqrt (the rms 1 / sqrt, [128, M] f32) for M = 4, 5, 6, 7 elements; ACT copy with scale / bias for 5 elements."""
+    s = 0x4000 + 64
+    A = {}
+    for nm, sz in (("X", 64), ("OUT", 4 * 64)):
+        A[nm] = s
+        s += -(-sz // 64) * 64
+    pool = bytearray(g.PROLOGUE)
+    pool += g.dma(8, g.hbm(0), (64, 1, 128, 1), g.sbuf(A["X"]), (g.PART_STRIDE, 1, 128, 1), 64)
+    k = 0
+    for i, m in enumerate((4, 5, 6, 7)):
+        pool += n.pool_rsqrt(A["X"], A["OUT"] + 32 * i, m, wait=(8, 16) if i == 0 else None, upd=n.SEM_POOL)
+        k += 1
+    pa = bytearray(g.PROLOGUE) + g.slot(35)
+    pa += n.act(A["X"], A["OUT"] + 128, 5, n.F_COPY, wait=(8, 16), upd=n.SEM_ACT, scale=0.5, bias=1.0)
+    pa += n.act(A["X"], A["OUT"] + 160, 7, n.F_COPY, upd=n.SEM_ACT, scale=0.5, bias=1.0)
+    pa += n.act(g.IDENT, A["X"] + 60, 1, n.F_COPY, upd=n.SEM_ACT)
+    ve = n.VeChain(0x4000)
+    pe = bytearray(g.PROLOGUE)
+    pool += g.slot(160, wait=(n.SEM_POOL, k))
+    pool += g.slot(160, wait=(n.SEM_ACT, 3))
+    pool += g.dma(18, g.sbuf(A["OUT"]), (g.PART_STRIDE, 1, 128, 1), g.hbm(1), (256, 1, 128, 1), 256)
+    pool += g.slot(164, wait=(18, 16))
+    sp = {"#comment": "identity", "desc": [{
+        "from": "identity_0_sg0000", "from_dtype": "float32", "from_off": 0, "from_sizes": [512, 128],
+        "from_steps": [1, 512], "num_tiling_dimensions": 1, "op": "copy", "to": "SB", "to_dtype": "float32",
+        "to_off": g.IDENT, "to_sizes": [512, 128], "to_steps": [1, 262144]}], "id": 0, "queue": "qSPSpillReload0",
+        "semaphore": g.SEM_IDENT}
+    streams = {"PE0.bin": bytes(pe), "Activation0.bin": bytes(pa), "DVE0.bin": bytes(ve.buf),
+               "Pool0.bin": bytes(pool), "SP0.bin": g.PROLOGUE + g.dma_trigger("qSPSpillReload0")}
+    return qr.container(out, streams, sp, [(128, 16)], [(128, 64)], "rgprobec", act_set="exp")
+
+
+def main_c(work: Path):
+    rng = np.random.default_rng(31)
+    plan = work / "plan"
+    plan.mkdir(parents=True, exist_ok=True)
+    X = rng.uniform(0.05, 9.0, (128, 16)).astype(np.float32)
+    X.tofile(plan / "in0.bin")
+    (plan / "rgprobec.neff").write_bytes(emit_c(work / "e").read_bytes())
+    (plan / "plan.txt").write_text(f"buf in0 {X.nbytes} in0.bin\nbuf O {4 * 128 * 64}\nstep rgprobec.neff input0=in0 output0=O\nout O\niters 3\n")
+    neffchain_run.run(plan, work / "out", timeout=300)
+    Ob = np.fromfile(work / "out" / "O", np.float32).reshape(128, 64)
+    for i, m in enumerate((4, 5, 6, 7)):
+        got = Ob[:, 8 * i:8 * i + m]
+        ref = 1.0 / np.sqrt(X[:, :m].astype(np.float64))
+        err = np.abs(got / ref - 1).max(0)
+        print(f"c Pool rsqrt, {m} elements: max rel err per element {[float(f'{e:.1e}') for e in err]}")
+    for o0, m in ((32, 5), (40, 7)):
+        got = Ob[:, o0:o0 + m]
+        ref = X[:, :m] * np.float32(0.5) + np.float32(1.0)
+        print(f"c ACT copy(x * 0.5 + 1), {m} elements: max abs err per element {[float(f'{e:.1e}') for e in np.abs(got - ref).max(0)]}")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 2 and sys.argv[2] == "b":
+    if len(sys.argv) > 2 and sys.argv[2] == "c":
+        main_c(Path(sys.argv[1]))
+    elif len(sys.argv) > 2 and sys.argv[2] == "b":
         main_b(Path(sys.argv[1]))
     else:
         main(Path(sys.argv[1]))

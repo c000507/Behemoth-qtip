@@ -1,0 +1,67 @@
+# variants of the same session (zero-weight share plans, loop_bench.py, ms; name = B, S, K, switches)
+## job b1
++ grep 'BENCH\|watchdog\|ERR'
+b8rg/plan.txt d0->d1: mean 97.52 ms  min 59.91  max 122.90 p50 95.95  p10 85.81  p90 114.20 (n=20)
++ grep 'BENCH\|watchdog\|ERR'
+b8row/plan.txt d0->d1: mean 63.25 ms  min 57.68  max 73.07 p50 62.80  p10 57.91  p90 68.16 (n=20)
++ grep 'BENCH\|watchdog\|ERR'
+b2rg/plan.txt d0->d1: mean 53.60 ms  min 51.32  max 72.44 p50 51.46  p10 51.36  p90 56.73 (n=20)
++ grep 'BENCH\|watchdog\|ERR'
+b4s32rg/plan.txt d0->d1: mean 106.04 ms  min 105.26  max 106.49 p50 106.13  p10 105.64  p90 106.31 (n=20)
+## job b3
++ grep 'BENCH\|watchdog\|ERR'
+b8rg/plan.txt d0->d1: mean 73.14 ms  min 59.24  max 135.30 p50 59.44  p10 59.33  p90 97.78 (n=30)
++ grep 'BENCH\|watchdog\|ERR'
+b8row/plan.txt d0->d1: mean 66.47 ms  min 57.91  max 91.91 p50 61.36  p10 58.02  p90 87.92 (n=30)
++ grep 'BENCH\|watchdog\|ERR'
+b2rg/plan.txt d0->d1: mean 62.25 ms  min 51.73  max 118.92 p50 54.95  p10 51.83  p90 93.44 (n=30)
++ grep 'BENCH\|watchdog\|ERR'
+b4s32rg/plan.txt d0->d1: mean 192.93 ms  min 181.47  max 246.24 p50 186.08  p10 182.30  p90 208.04 (n=30)
++ grep 'BENCH\|watchdog\|ERR'
+b16rg/plan.txt d0->d1: mean 80.42 ms  min 73.59  max 110.99 p50 77.98  p10 73.70  p90 85.76 (n=30)
++ grep 'BENCH\|watchdog\|ERR'
+p8rg/plan.txt d0->d1: mean 188.36 ms  min 167.44  max 244.49 p50 177.17  p10 167.63  p90 223.51 (n=30)
+## job b4
++ grep 'BENCH\|watchdog\|ERR'
+l8p1/plan.txt d0->d1: mean 124.34 ms  min 111.95  max 188.66 p50 114.96  p10 112.03  p90 145.69 (n=16)
++ grep 'BENCH\|watchdog\|ERR'
+l8p2/plan.txt d0->d1: mean 112.23 ms  min 111.44  max 112.77 p50 112.45  p10 111.62  p90 112.71 (n=16)
++ grep 'BENCH\|watchdog\|ERR'
+l8r1/plan.txt d0->d1: mean 153.95 ms  min 149.71  max 212.13 p50 150.06  p10 149.92  p90 150.30 (n=16)
++ grep 'BENCH\|watchdog\|ERR'
+l8row/plan.txt d0->d1: mean 153.46 ms  min 153.33  max 153.70 p50 153.41  p10 153.35  p90 153.65 (n=16)
++ grep 'BENCH\|watchdog\|ERR'
+b8p1/plan.txt d0->d1: mean 55.00 ms  min 54.83  max 55.22 p50 54.99  p10 54.86  p90 55.12 (n=16)
++ grep 'BENCH\|watchdog\|ERR'
+b8p2/plan.txt d0->d1: mean 55.44 ms  min 55.08  max 56.41 p50 55.40  p10 55.32  p90 55.48 (n=16)
++ grep 'BENCH\|watchdog\|ERR'
+b4s32p1/plan.txt d0->d1: mean 77.97 ms  min 77.87  max 78.05 p50 77.96  p10 77.95  p90 78.02 (n=16)
+## job b5
++ grep 'BENCH\|watchdog\|ERR'
+b8q6/plan.txt d0->d1: mean 56.07 ms  min 55.03  max 59.10 p50 55.32  p10 55.09  p90 58.18 (n=24)
++ grep 'BENCH\|watchdog\|ERR'
+b8q0/plan.txt d0->d1: mean 73.04 ms  min 55.44  max 107.43 p50 68.93  p10 57.93  p90 94.38 (n=24)
++ grep 'BENCH\|watchdog\|ERR'
+b16q6/plan.txt d0->d1: mean 68.99 ms  min 63.15  max 78.23 p50 67.87  p10 63.29  p90 75.88 (n=24)
++ grep 'BENCH\|watchdog\|ERR'
+b16q0/plan.txt d0->d1: mean 75.06 ms  min 63.63  max 98.23 p50 69.11  p10 63.65  p90 95.08 (n=24)
++ grep 'BENCH\|watchdog\|ERR'
+b16row/plan.txt d0->d1: mean 73.19 ms  min 71.04  max 84.16 p50 71.63  p10 71.16  p90 76.08 (n=24)
+## job b6
++ grep 'BENCH\|watchdog\|ERR'
+b8kf/plan.txt d0->d1: mean 74.97 ms  min 55.29  max 147.98 p50 66.13  p10 55.95  p90 91.93 (n=24)
++ grep 'BENCH\|watchdog\|ERR'
+b8q0/plan.txt d0->d1: mean 61.55 ms  min 55.02  max 112.27 p50 55.29  p10 55.10  p90 86.55 (n=24)
++ grep 'BENCH\|watchdog\|ERR'
+RuntimeError: daemon: ERR watchdog run exceeded 8000 ms (8001 ms so far)
++ grep 'BENCH\|watchdog\|ERR'
+b16q0/plan.txt d0->d1: mean 63.70 ms  min 63.19  max 66.65 p50 63.39  p10 63.28  p90 64.42 (n=24)
++ grep 'BENCH\|watchdog\|ERR'
+RuntimeError: daemon: ERR watchdog run exceeded 8000 ms (8001 ms so far)
++ grep 'BENCH\|watchdog\|ERR'
+b32q0/plan.txt d0->d1: mean 96.91 ms  min 80.29  max 162.90 p50 82.48  p10 80.44  p90 131.60 (n=24)
+# plan names: b1: first build (per-row K / V DMAs, 6 queues): b8rg = B 8 S 2048 K 5, b2rg, b4s32rg = B 4 S 32768 K 2; b8row = per-row path
+# b3: group slots, two row-half DMAs per group-chunk (r2): b8rg, b2rg, b4s32rg, b16rg = B 16 S 2048 K 2; (p8rg of b2 / b3 = B 8 S 32768 K 1: 127.9 ms first build)
+# b4: l8* = B 8 S 32768 K 1 with LOOP_RG_DMA = p1 / p2 / r1, l8row = per-row path; b8p1 / b8p2 = B 8 S 2048 K 5; b4s32p1 = B 4 S 32768 K 2
+# b5: K^T column appends on 6 queues (q6) vs one (q0), p1: b8*, b16* (K 2); b16row = per-row path
+# b6: K-first append order (kf) vs old order (q0): b8, b16 (K 2, kf = watchdog), b32 (K 2, alias; kf = watchdog)

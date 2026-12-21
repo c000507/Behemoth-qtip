@@ -1,0 +1,7 @@
+tools/rowgroup_probe.py WORK (device, 2026-12-21; 3 iterations, CHAIN OK)
+r0 per-row scores vs numpy (rows != 3) rel max err: 1.3318704166301078e-07 | NaN count per row: [0, 0, 0, 128, 0, 0, 0, 0]
+r1 triangular group == r0 bitwise per row: [True, True, True, True, True, True, True, True] | NaN count per row: [0, 0, 0, 128, 0, 0, 0, 0] | value-equal (nan == nan): [True, True, True, True, True, True, True, True]
+r2 per-row PV (b=2, j=1) vs numpy rel max err: 8.130587840888753e-08 | r3 V-stationary vs numpy: 8.130587840888753e-08 | r3 == r2 bitwise: True max |r3 - r2|: 0.0
+r2 per-row PV (b=5, j=3) vs numpy rel max err: 9.940074610081039e-08 | r3 V-stationary vs numpy: 9.940074610081039e-08 | r3 == r2 bitwise: True max |r3 - r2|: 0.0
+r4 row broadcast: every partition == the per-partition values, bitwise: True
+r5 bf16 [128, 128] transpose exact: True

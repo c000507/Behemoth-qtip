@@ -132,6 +132,7 @@ class Cfg(bs.Cfg):
         # 128 partitions per group-chunk (docs/neuron-loop.md section 20): triangular group scores, V-stationary PV into
         # o^T, one set of DVE / ACT ops per 8 rows. Same arithmetic per row as 'row' (kvopt does not apply).
         self.attn = "row"
+        self.ring = None          # (slot bytes, slots) of the weight ring; None = the largest of block_stream.RING_CHOICES that fits
         # rg_dma: how the K^T / V blocks of a group-chunk are loaded: 'p1' one DMA with the partition as the outer loop
         # (per partition: the rows' 2 KB blocks), 'p2' two such DMAs (partitions 0-63 / 64-127, two queues), 'r1' / 'r2' the
         # row as the outer loop (one DMA / two row halves)
@@ -339,6 +340,8 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             layout(c, *bst.RING_CHOICES[-1])
         except ValueError:
             c.NSLOT = 2
+    if slot_bytes is None and c.ring:
+        slot_bytes, nslots = c.ring
     if slot_bytes is None:
         for slot_bytes, nslots in bst.RING_CHOICES:
             try:
