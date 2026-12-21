@@ -133,6 +133,9 @@ class HeadCand(HeadDev):
     def __init__(self, d, B, yview, dbglog=False, delta=None, host=None):
         super().__init__(d, B, dbglog)
         self.yview, self.delta = yview, np.float32(DELTA if delta is None else delta)
+        if not (self.DIR / "perm.bin").exists():
+            raise FileNotFoundError(f"{self.DIR}: no permuted lm_head shards - run `loop_head.py prep perm` once on this box "
+                                    f"(or build the plan with LOOP_HEAD=fp8 for the old head)")
         self.pos2tok = np.fromfile(self.DIR / "perm.bin", np.int32)
         assert self.pos2tok.shape[0] == 2 * NV and np.array_equal(self.pos2tok, vocab_perm()), "perm.bin is not the seeded permutation"
         self.g = rp.bf16_rows(rp.safetensor("model.norm.weight")).astype(np.float64)
