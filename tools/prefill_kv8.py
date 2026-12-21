@@ -167,6 +167,12 @@ class K8:
         self.ve._emit(builder(wait=wait, upd=n.SEM_DVE))
         return self.ve.n
 
+    def o_write(self, src, h, wait):
+        """head h's normalised output [128 d, 128 q] -> the o tiles (bf16 when the o-proj takes bf16 GEMM inputs)."""
+        if "o" in getattr(self.c, "gin16", ()):
+            return self.actx(src, self.L["o"] + 2 * M * h, M, n.F_COPY, out_dt=BF16, wait=wait)
+        return self.P.act_op(src, self.X.tile(self.L["o"], h), M, n.F_COPY, wait=wait)
+
     # ---- one layer's attention
     def run(self, l, d_rope, a_v, st, dys):
         """Emits the attention of layer l (everything between the rope and the o quantisation); sets
@@ -394,7 +400,7 @@ class K8:
                     bk.read(pvb, n.SEM_ACT, a_on)
                 bk.claim(X_)
                 cE = P.pe_group([(L["on"] + 4 * D - 4, ID)], (n.SEM_ACT, a_on), 128, M, 128, B[X_], 128, 2, True)
-                st["o_act"] = P.act_op(B[X_], tile(L["o"], h), M, n.F_COPY, wait=(n.SEM_PE, cE))
+                st["o_act"] = self.o_write(B[X_], h, (n.SEM_PE, cE))
                 bk.read(X_, n.SEM_ACT, st["o_act"])
 
         if not self.dq:
@@ -562,7 +568,7 @@ class K8:
                     bk.read(pvb, n.SEM_ACT, a_on)
                 bk.claim(X_)
                 cE = P.pe_group([(L["on"] + 4 * D - 4, ID)], (n.SEM_ACT, a_on), 128, M, 128, B[X_], 128, 2, True)
-                st["o_act"] = P.act_op(B[X_], tile(L["o"], h), M, n.F_COPY, wait=(n.SEM_PE, cE))
+                st["o_act"] = self.o_write(B[X_], h, (n.SEM_PE, cE))
                 bk.read(X_, n.SEM_ACT, st["o_act"])
 
         if not self.dq:
@@ -742,7 +748,7 @@ class K8:
                 X_ = BK_X[p_]
                 bk.claim(X_)
                 cE = P.pe_group([(L["on"] + 4 * D - 4, ID)], (n.SEM_ACT, a_on), 128, M, 128, B[X_], 128, 2, True)
-                st["o_act"] = P.act_op(B[X_], tile(L["o"], h), M, n.F_COPY, wait=(n.SEM_PE, cE))
+                st["o_act"] = self.o_write(B[X_], h, (n.SEM_PE, cE))
                 bk.read(X_, n.SEM_ACT, st["o_act"])
 
         NU = len(units)
