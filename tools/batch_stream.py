@@ -133,9 +133,10 @@ class Cfg(bs.Cfg):
         # o^T, one set of DVE / ACT ops per 8 rows. Same arithmetic per row as 'row' (kvopt does not apply).
         self.attn = "row"
         self.ring = None          # (slot bytes, slots) of the weight ring; None = the largest of block_stream.RING_CHOICES that fits
-        # rg_dma: how the K^T / V blocks of a group-chunk are loaded: 'p1' one DMA with the partition as the outer loop
-        # (per partition: the rows' 2 KB blocks), 'p2' two such DMAs (partitions 0-63 / 64-127, two queues), 'r1' / 'r2' the
-        # row as the outer loop (one DMA / two row halves)
+        # rg_dma: how the K^T / V blocks of a group-chunk are loaded: 'p1' (default) one DMA with the partition as the outer
+        # loop (per partition: the rows' 2 KB blocks; 214 GB/s). Experiments of docs/neuron-loop.md 20.4: 'p2' two such DMAs
+        # (partitions 0-63 / 64-127, two queues: no gain, and tools/stream_check.py reports it - no partition dimension),
+        # 'r1' / 'r2' the row as the outer loop (one DMA / two row halves: 120 GB/s), 'pr' one DMA per row
         self.rg_dma = RG_DMA_DEFAULT
         # head (separate graph, M rows): final rms norm (gain in input 3) + fp8 lm_head shard [H, NV] weights-moving
         # + per-column scale + on-device argmax of the shard (value, 1-based index) per row; dbglog: also the logits
@@ -625,8 +626,9 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
         """Row-group streamed attention (docs/neuron-loop.md section 20): groups of up to RG_ROWS rows, partition =
         bl * NQ + h (bl = row inside the group). Unit = group-chunk (gc): block t0 of every row of the group.
         PE order: scores(0); then per gc i: p^T(i) + alpha row(i), scores(i + 1), PV(i). The K^T (V) blocks of ALL rows of
-        a gc are one unit = RG_SPLIT DMAs into one of 3 group slots (x / yo staging regions, idle during the attention, +
-        kvg); SK / SV / mask of a gc are 3 DMAs into two parity buffers on the semaphore of the x input."""
+        a gc are one unit = one DMA (Cfg.rg_dma) into one of 3 group slots (x / yo staging regions, idle during the
+        attention, + kvg); SK / SV / mask of a gc are 3 DMAs into two parity buffers on the semaphore of the x input.
+        Same arithmetic per row as the per-row path: hidden states bitwise equal on device (B = 8 / 16)."""
         PSd = n.PART_STRIDE
         GQ = [(SD["kc"], SD["vc"]), (SKV[("kc", 1)], SKV[("vc", 1)]), (20, 21)]      # 2 DMA queues per group slot
         SL = [L["x"], L["yo"], L["kvg"]]
