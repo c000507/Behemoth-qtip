@@ -1014,77 +1014,226 @@ flips and prefill times of the eight serve runs), `decode_bench_j1.txt`, `decode
 `window_decode_b4_s32768.txt` (before the schedule switches: the per-chunk instruction timeline),
 `profile_decode_b4_s32768_kv.txt` and `window_decode_b4_s32768_kv.txt` (after), `profile_decode_b2_s16384.txt`, `b16_hang_bisect.txt`, `soak_default.txt`.
 
-## 20. Row-group decode attention (branch neff-rowgroup, off neff-prefill2) - session 2026-12-21
+## 20. Row-group decode attention (branch neff-rowgroup, off neff-prefill2) - MEASURED, one session 2026-12-21
 
-### 20.1 Design (`Cfg.attn = "rowgroup"`, `LOOP_ATTN=rowgroup`)
+`Cfg.attn = "rowgroup"` (`LOOP_ATTN`; default of the decode plans from B = 4 on since this section; `LOOP_ATTN=row` = the
+per-row path of section 19, byte-identical streams). Up to 8 rows x 16 q heads share the 128 partitions per group-chunk, the K^T / V blocks of
+a group-chunk are ONE DMA each. The hidden states are **bit for bit those of the per-row path** (sha256 of 8 x 64
+teacher-forced steps `799264741bd8240b` on both, 16 x 64 at B = 16 `60b043b3e2c1dd96` on both; every row's own hash is the
+same at B = 4 / 6 / 8 / 12 / 16 whatever its position). Timings: `tools/rowgroup_job.py bench` = `loop_bench.py` on zero-weight `share` plans (as 19.5), serve-style graphs
+(pmask + device append + clamp, bf16 GEMM inputs), 2 x 40 runs, p10 / p50 / min of each bench; "real" = the layer chain of the
+serve run with real weights. The box was shared with two other agents' CPU jobs (load 14): p50 is noisy, p10 / min are not.
 
-Section 19.5 left the streamed attention DVE bound: every 512-key chunk of every row runs its own S -> A -> exp -> T -> B -> PV ->
-C chain (about 10 DVE ops, 4.4 us of DVE per chunk, 16 active partitions out of 128). The row-group path processes a GROUP of
-up to 8 rows together: **partition = b * 16 + h** (row b of the group, q head h; 8 rows x 16 heads per core = 128 partitions),
-so one DVE / ACT instruction serves 8 rows. A unit of work is a group-chunk (gc): the same 512-key block index of every row of
-the group. B > 8 = several groups (B = 12: 8 + 4; a partial group uses the first 16 nb partitions).
+### 20.1 Result
 
-What is shared between rows and what is not: **nothing of the cache is shared** - every row has its own K^T / V / SK / SV
-blocks and its own key mask, so the KV stream is the same bytes as before (about 600 KB per row-chunk). The win is instruction
-batching (DVE / ACT ops and their chain latency per 8 rows instead of per row), not a smaller stream; the target is therefore the
-KV stream rate. The cache format in HBM is unchanged (prefill, device append, cache copy untouched).
+| B | S | K | per-row path (section 19) p10 of the two benches / p50 / min, ms | row-group p10 / p50 / min, ms | change (p10) | real weights, layer chain (min / mean of 35 runs, ms) |
+|---|---|---|---|---|---|---|
+| 2 | 2,048 | 5 | 49.98, 49.82 / 49.88 / 49.74 | 50.79, 50.38 (50.08-50.11 in a third bench) / 50.18 / 50.00 | **+0.4 .. +1.6 % (slower)**: B < 4 keeps the per-row graph | |
+| 4 | 2,048 | 5 | 52.38, 52.40 / 52.44 / 52.34 | 51.44, 51.43 / 51.70 / 51.31 | **-1.8 %** | row-group 51.27 / 51.42 |
+| 8 | 2,048 | 5 | 57.41, 57.59 / 57.47 / 57.39 | 54.84, 54.82 / 54.89 / 54.79 | **-4.5 / -4.8 %** | 57.70 / 58.54 -> 54.77 / 54.87 (section 19: 57.81) |
+| 16 | 2,048 | 2 | 70.54, 70.68 / 70.75 / 70.49 | 63.08, 62.86 / 63.22 / 62.79 | **-10.6 / -11.1 %** (ring 12 KB instead of 8 KB: 1.7 ms of it; row-group with an 8 KB ring 64.79) | K = 5: 69.14 / 69.39 -> 61.61 / 63.33 |
+| 16 | 2,048 | 5 | (K = 2 above) | 62.06, 61.60 / 61.92 / 61.57 | | |
+| 32 | 2,048 | 2 | does not build (SB overflow, also with `LOOP_ALIAS=1`) | 79.90, 80.03 / 80.07 / 79.84 (`LOOP_ALIAS=1`) | new shape: 400 row-steps / s (two per-row B = 16 steps: 227) | |
+| 4 | 32,768 | 2 | 99.36, 99.70 / 99.94 / 99.30 | 78.10, 77.85 / 77.99 / 77.82 | **-21.4 / -21.9 %** | |
+| 16 | 16,384 | 1 | 160.01, 160.08 / 160.25 / 159.99 | 115.78, 115.66 / 115.92 / 115.55 | **-27.7 %** | |
+| 8 | 32,768 | 1 | 153.35 | 112.03 | -26.9 % (16-run benches of 20.4) | |
 
-| step (per group-chunk) | engine | operands / layout | instructions (8 rows) | per-row path (8 rows) |
+Other real-weight layer chains of the row-group build (min / mean): B = 6 52.97 / 53.24, B = 12 58.59 / 60.50. Teacher-forced
+device step at B = 8: 56.55 ms (section 19: 59.46); long single stream of the soak: step p50 59.45 ms (62.11).
+Section 19's own table had 49.9 / 57.8 / 68.6 / 99.7 / 158.6 for the per-row path: the same within the session-to-session
+spread except B = 16 (68.6 then, 70.5-70.7 in three benches of this session).
+
+- The gain is the chunk part of the attention half: per row-chunk (512 keys) about 5.0 us -> 2.9 us at long context (8 rows
+  x 32,768: 153.35 -> 112.03 ms), i.e. the KV stream now runs at 205-214 GB/s (13.4 parallel DMA streams; the weight ring does
+  250 GB/s at 14.9) where the per-row path ran at 125 GB/s. At S = 2,048 the chunk part of a B = 8 layer drops from about
+  154 us (32 chunks x 4.8 us, section 19) to 101 us (profile, 18.4 MB of cache per layer).
+- B = 2 does not gain: a group of 2 rows batches little, and the row-group graph pays a few fixed steps per layer (first
+  loads of 3 units + 2 x 3 small DMAs before the first scores, the PE row broadcasts, the final o / l chain). Hence the
+  default by batch size.
+- B = 32 at S = 2,048 did not fit the SB in the per-row layout at all (it ran only at S = 128, section 8 of
+  docs/neuron-fp8kv.md); the row-group layout sizes the fp8 quantise scratch by the GEMM input sites that still quantise
+  (none with bf16 inputs: 42 KB at B = 32), so it builds (`LOOP_ALIAS=1`).
+- What it does NOT fix: the append phase in front of the chunks (20.5), which is the same in both paths and is now the
+  largest part of the attention half at B >= 8.
+
+### 20.2 Design as built (`batch_stream.attn8_rg`)
+
+Section 19.5 left the streamed attention DVE bound: every 512-key chunk of every row ran its own chain (about 10 DVE ops,
+16 active partitions of 128). Now a GROUP of up to 8 rows is processed together, **partition = bl x 16 + h** (bl = row inside
+the group, h = q head; 8 x 16 = 128). Unit of work = group-chunk (gc): the same 512-key block index of every row of the
+group; B > 8 = several groups one after the other (12 = 8 + 4), a partial group uses the first 16 nb partitions.
+
+What is shared between rows: **nothing of the cache** - every row has its own K^T / V / SK / SV blocks and key mask, the
+stream is the same bytes as before (about 590 KB per row-chunk). The win is instruction batching (one DVE / ACT op for 8
+rows) and, as it turned out, the shape of the DMAs (20.4). The HBM cache format is unchanged (prefill, device append, cache
+copy untouched).
+
+| step (per group-chunk) | engine | operands / layout | instructions for 8 rows | per-row path, 8 rows |
 |---|---|---|---|---|
-| scores | PE | row b (descending): 4 x (LW bf16 q, the last 16 (b + 1) elements ending at `qm[b][j]`; MM fp8 K^T_(b,j) [128 d, 512]) -> ONE PSUM tile [128 (b,h), 512 keys] | 32 LW + 32 MM | 32 + 32 (+ 16 for the mask) |
-| y = scores x (-sk), + key mask, min, running min | DVE | [128, 512] in the SK buffer; SK / mask of the 8 rows land on their partitions by ONE DMA each (zero-stride broadcast over the heads) | 4 | 32 |
-| alpha = exp(m_old - m), p = exp(m - y) -> bf16 | ACT | [128, 512] | 2 | 16 |
+| scores | PE | rows DESCENDING; row bl: 4 x (LW bf16 = the 16 (bl + 1) elements ending at `qm[b][j]`; MM fp8 K^T_(b,j) [128 d, 512]) -> ONE PSUM tile [128 (bl,h), 512 keys] | 32 LW + 32 MM | 32 + 32 (+ 16 mask) |
+| y = scores x (-sk), + key mask, min, running min | DVE | [128, 512] in the SK buffer | 4 | 32 |
+| alpha = exp(m_old - m), p = exp(m - y) -> bf16; alpha tile | ACT | [128, 512]; ones x alpha (scale_ptr) -> [128, 128] | 3 | 16 |
 | l = l x alpha + sum(p) | DVE | one f32 per partition | 3 | 24 |
-| p^T per key tile | PE | LW bf16 p [128 (b,h), 128 keys], MM bf16 identity [128, 128] -> PSUM [128 keys, 4 x 128 (b,h)] | 4 + 4 | 32 + 32 |
-| pm = p^T x sv | DVE | per key tile: PSUM p^T[kt] x sv [128 keys][b][kt][j] (pattern: 0-step over the 4 heads of a kv head) -> bf16 | 4 | 16 (sv x head mask, p^T x that) |
-| PV | PE | **V stationary**: per (b, j, kt): LW fp8 V [128 keys, 128 d], MM bf16 pm[kt][:, 4 heads of (b, j)] -> PSUM o^T [128 d, 4 columns at (b,h)], accumulated over the 4 key tiles | 128 + 128 (4-column matmuls) | 128 + 128 (128-column matmuls) |
-| o^T x alpha | ACT + PE + DVE | alpha is per (b,h) = per COLUMN of o^T: ACT ones x alpha (scale_ptr) -> [128 (b,h), 128], f32 transpose -> the alpha row on every partition (PSUM), one DVE multiply | 1 + 4 + 1 | 8 (ACT) |
-| o^T += PV | DVE | [128 d, 128 (b,h)] | 1 | 8 |
-| last chunk: o / l into the o tiles | DVE + ACT + PE | 1 / l, row broadcast as for alpha, ONE DVE op o^T x (1 / l) written straight into the o tiles (dst pattern h * M + b, bf16) | 2 + 1 + 4 | 8 x (1 + 1 + 4 + 1) |
+| p^T per key tile | PE | LW bf16 p [128 (bl,h), 128 keys], MM bf16 identity [128, 128] -> PSUM [128 keys, 4 x 128 (bl,h)] | 4 + 4 | 32 + 32 |
+| pm = p^T x sv | DVE | per key tile: PSUM p^T[kt] x sv [128 keys][bl][kt][j] (0-step pattern over the 4 heads of a kv head) -> bf16 | 4 | 16 |
+| PV | PE | **V stationary**: per (bl, j, kt): LW fp8 V [128 keys, 128 d], MM bf16 pm[kt][:, 4 heads of (bl, j)] -> PSUM o^T [128 d, 4 columns], accumulated over the key tiles | 128 + 128 (4-column matmuls) | 128 + 128 |
+| o^T x alpha, o^T += PV | PE + DVE | alpha is per COLUMN of o^T: f32 transpose of the alpha tile = the alpha row on every partition (PSUM); two DVE ops | 4 + 3 | 8 (ACT) + 8 |
+| last chunk: o / l into the o tiles | DVE + ACT + PE | 1 / l, row broadcast as for alpha, one DVE multiply, then per row an ACT strided copy into the o tiles (column h x M + b, bf16) | 2 + 1 + 4 + 8 | 8 x 7 |
 
-- **Scores without masks (the triangular trick)**. The PE writes one PSUM partition per stationary column, so a row's 16 heads
-  cannot be addressed alone (the PE column groups are 32 wide). Rows are scored in DESCENDING order; row b's matmuls use 16 (b + 1)
-  active columns whose last 16 are `qm[b][j]` (row b's q, masked to kv head j, exactly the per-row operand) and whose first 16 b are
-  whatever precedes it in the `qm` region (other rows' q: finite garbage). They put garbage into the partitions of rows < b,
-  which those rows' own accumulate-START matmul overwrites afterwards; partitions of rows > b are not touched. No extra q
-  tiles, no zero contributions across rows.
-- **PV with V stationary**: the per-row form (probabilities stationary, 16 columns masked per kv head) would need a masked
-  [128 keys, 128] tile per (key tile, row, kv head). With V as the stationary operand the moving operand is just the 4
-  probability columns of (b, j); the result is o^T (d on partitions), which is the layout of the o tiles. The price: alpha and
-  1 / l are per column of o^T, hence the row broadcast through the PE.
-- **Online softmax state** is per (row, head) = per partition, exactly as before (m, l as one f32 per partition; o as a
-  column of o^T), kept per group in two parities (consecutive groups overlap in the pipeline).
-- **Per-row positions and masks**: unchanged semantics. The key mask of row b is added to row b's 16 partitions; the device
-  append is the per-row code of section 8 (untouched). Rows of a group may have any lengths.
-- **Padding / partial groups**: a group of nb < 8 rows uses nb x 16 partitions; no instruction addresses a row beyond M (no
-  load, no matmul, no append). Unused rows of a batch are ordinary rows with a masked cache, as before.
-- **Row independence**: every DVE / ACT op is elementwise per partition or per column; the PE never mixes rows except for the
-  overwritten garbage of the triangular scores. A NaN cache in one row cannot reach another row (probed: 20.2).
-- **Arithmetic**: the same products and sums as the per-row path in the same order (scores, exp, bf16 p, sv multiply, PV
-  accumulated over the key tiles, rescale, 1 / l) - intended to be BITWISE equal to the per-row path.
-- **Pipeline** (PE order, i = group-chunk index over all groups): block(i) = p^T(i), alpha row(i), then per row r:
-  scores(i + 2, r), PV(i, r). Scores run two group-chunks ahead, so the chain y -> exp -> p^T -> pm of gc i + 1 runs while
-  the PE is busy with block(i); K and V loads alternate (one K and one V block per row step) instead of arriving in bursts.
-- **KV stream**: per-row block DMAs as before (K: 3 slots / queues, V: 3 slots / queues, 2 KB per partition each); the small
-  per-group operands (SK, SV, mask: 3 DMAs for the 8 rows) go to two parity buffers on the semaphore of the `x` input (idle
-  after the first instruction), so no new DMA semaphore is needed.
-- **SB / PSUM budget** (per partition): K / V slots 6 x 2 KB (as before), SK 2 x 2 KB + SV 2 x 0.5 KB at the top (the per-row
-  path: 3 x 2 KB + 3 x 64 B), bf16 identity 256 B (was 32 B); in the row-buffer alias: p bf16 2 x 1 KB, pm bf16 2 x 1 KB, key
-  mask 2 x 2 KB, o^T 2 x 512 B, the broadcast tiles 3 x 512 B, scalars - 9.5 KB of the 12 KB row buffer. Net SB: -1 KB vs the
-  per-row path, same ring at every B. PSUM: banks 2 / 3 scores [128, 512] (full bank), 4 / 5 p^T (full bank), 6 / 7 o^T chunk
-  result + alpha row + 1 / l row (3 x 512 B); banks 0 / 1 stay with rope / rms.
-- **Estimate before building** (ESTIMATED): DVE work per row-chunk 4.4 -> ~0.6 us, PE ~2.5 us (20 small LW + MM instead of
-  16 wide ones), stream 600 KB per row-chunk. Section 19.5's profile had the DMA active 87 % of the chunk time at 10.5 parallel
-  streams (176 GB/s while active): the stream, not the DVE, is the next bound, so the expected chunk period is 4.8 -> 3-4 us
-  (B = 8, S = 2048: about -2 ms; B = 4, S = 32768: about -15 %).
+- **Scores without masks (the triangular trick).** The PE writes one PSUM partition per stationary column from partition 0,
+  so a row's 16 heads cannot be addressed alone. Rows are scored in DESCENDING order; row bl's matmuls use 16 (bl + 1) active
+  columns whose last 16 are `qm[b][j]` (row b's q masked to kv head j, the per-row operand) and whose first 16 bl are whatever
+  precedes it in the `qm` region (other rows' q). They put garbage into the partitions of rows < bl, which those rows' own
+  accumulate-START matmul overwrites afterwards; partitions of rows > bl are not touched. No extra q tiles, no zero
+  contributions across rows, and a NaN cache in one row cannot reach another row (probed).
+- **PV with V stationary.** The per-row form (probabilities stationary, masked per kv head) would need a masked [128 keys,
+  128] tile per (key tile, row, kv head). With V as the stationary operand the moving operand is the 4 probability columns
+  of (bl, j) and the result is o^T (d on partitions = the layout of the o tiles). The price: alpha and 1 / l are per column
+  of o^T, hence the row broadcast through the PE (ACT ones x scale_ptr, f32 transpose through the identity).
+- **Pipeline** (PE order): scores(0); then per gc i: p^T(i) + alpha row(i), scores(i + 1), PV(i). The chain y -> exp of gc
+  i + 1 runs on DVE / ACT while the PE does PV(i); pm(i) while it does scores(i + 1). Online-softmax state (m, l per
+  partition, o^T per column) per group in two parities; small operands in two parities.
+- **KV stream**: the K^T (or V) blocks of all rows of a gc are ONE DMA with the **partition as the outer loop** (per
+  partition the 8 rows' 2 KB blocks; `Cfg.rg_dma = "p1"`) into one of 3 group slots of 16 KB. Two slots alias the `x` and
+  `yo` staging rows (20 KB each, used only by the first and the last instruction of a graph), the third is new. Consumption order K(0), K(1), V(0), K(2), V(1), ...; the load of unit
+  u + 3 is issued when unit u is consumed. SK / SV / mask of a gc: 3 DMAs (SK and mask broadcast over the head partitions
+  by a zero source stride, rows merged into one DMA dimension) into two parity buffers on the semaphore of the `x` input
+  (idle after the first instruction): no new DMA semaphore.
+- **Per-row positions, masks, padding**: unchanged semantics. Row b's mask lands on row b's 16 partitions, the device append
+  is the per-row code of section 8. A group of nb < 8 rows uses nb x 16 partitions; no instruction addresses a row >= M.
+- **SB / PSUM** (per partition): group slot 16 KB + SK 2 x 2 KB + SV 2 x 512 B = 21 KB at the top (per-row path: 3 x 6.2
+  KB = 18.6 KB), bf16
+  identity 256 B; in the row-buffer alias p 2 x 1 KB, pm 2 x 1 KB, mask 2 x 2 KB, o^T 2 x 512 B + 512 B, broadcast tiles
+  3 x 512 B, `qm` 128 B x M. PSUM: banks 2 / 3 scores (full), 4 / 5 p^T (full), 6 / 7 o^T chunk result + alpha row + 1 / l
+  row; banks 0 / 1 stay with rope / rms. Free SB at B = 8 / 16: 8.7 KB next to a 16 KB x 4 ring / 1.4 KB next to 12 KB x 4
+  (per-row: 4.2 KB next to 16 KB x 4 / 7.4 KB next to 8 KB x 4).
+- **Arithmetic**: the same products and sums in the same order as the per-row path (scores accumulated over the kv heads,
+  exp, bf16 p, sv multiply, PV accumulated over the key tiles, rescale, 1 / l, f32 result cast to bf16 by the ACT).
 
-### 20.2 Device probes (`tools/rowgroup_probe.py`, MEASURED)
+### 20.3 Device probes and hardware facts (`tools/rowgroup_probe.py`, profiles)
 
-| probe | result |
+| probe / fact | result |
 |---|---|
-| per-row scores (reference) vs numpy | rel err 1.3e-7 |
-| triangular group scores (descending rows, 16 (b + 1) active columns, start flag on each row's first matmul) | every row BITWISE equal to the per-row reference |
-| NaN codes in row 3's K^T | row 3: 128 NaN (as in the reference); all other rows clean and bitwise equal: no leak |
-| V-stationary PV (LW fp8 V [128, 128], MM bf16 pm [128 keys, 4 columns], PSUM column offset, 4 key tiles accumulated) | BITWISE equal to the per-row form (bf16 stationary x fp8 moving) at two (row, kv head) positions; vs numpy 8e-8 |
-| row broadcast (ACT ones x scale_ptr, f32 transpose through the identity) | bitwise: every partition holds the 128 per-partition values |
-| bf16 transpose of a full [128, 128] tile | exact |
+| triangular group scores (descending rows, 16 (bl + 1) active columns, start flag on each row's first matmul) | every row BITWISE equal to the per-row scores |
+| NaN codes in one row's K^T (probe A) / V (probe B) | that row NaN as in the reference, all other rows bitwise clean |
+| V-stationary PV: LW **fp8** stationary [128, 128], MM **bf16** moving [128 keys, 4], PSUM column offset, 4 key tiles accumulated | BITWISE equal to bf16 stationary x fp8 moving (vs numpy 8e-8) |
+| row broadcast (ACT ones x scale_ptr, f32 transpose through the identity) | bitwise; bf16 [128, 128] transpose exact |
+| **accumulation groups interleaved in ONE PSUM bank** (one LW, 4 matmuls into 4 regions of a bank, each region accumulating over later LWs) | WRONG: every region but the last-started one loses its first matmul (a START in a bank drops what the unfinished groups of that bank had). One bank per region (as the weight projections do): bitwise equal. Sequential groups in one bank (the triangular scores) are fine |
+| **a DMA instruction costs 0.6-0.8 us of Pool time** whatever its size (128 or 1,024 elements; a register-addressed append: 1.0 us = register load 0.24 + clamp + issue) | the per-row path issues 5 DMAs per row-chunk (about 3.9 us of Pool time per 4.8 us period), the row-group path 5 per 8 row-chunks |
+| **DMA loop order**: 8 rows x 128 partitions x 2 KB as one DMA, partition = OUTER loop / row = outer loop | 257 ns per 4 KB packet at 13.4 parallel streams = 214 GB/s / 398 ns at 11.7 = 120 GB/s (8 x 32k step 112.0 vs 149.9 ms). The 16 parts of a DMA must cover different partitions (as the weight ring's do) |
+| two such DMAs on two queues (partitions 0-63 / 64-127) instead of one | no gain (111.6 vs 112.0 ms; S = 2,048: 55.3 vs 54.9) |
+| per-row 2 KB DMAs on 6 queues, row-group compute (first build) | 178 GB/s at 11.5 streams, but its small operands sat on one queue issued one gc ahead: 12 us PE stall per gc; slower than the per-row path except at 8 full rows |
+| K^T column append = 512 ONE-BYTE descriptors per row | about 17 ns each, serial over ALL queues: 8 rows = 70 us whatever the order or the number of queues (K first, K on 6 queues: same completion time). 16 rows' K appends outstanding at once = watchdog (8,192 descriptors; 12 rows = 6,144 ran in section 19.5): the B = 16 hang is a descriptor backlog, `dapp_batch = 8` stays |
+
+### 20.4 What was tried on the way (same session)
+
+| build | B = 8, S = 2,048 (zero weights, p10 ms) | 8 rows x 32,768, K = 1 | B = 4, S = 32,768, K = 2 |
+|---|---|---|---|
+| per-row path (default of section 19) | 57.9 | 153.35 | 99.7 |
+| row-group compute, per-row K / V DMAs on 6 queues, scores two gc ahead interleaved with PV per row | 59.9 (min; throttled bench) | 127.9 | 105.6 |
+| + group slots, K / V as two DMAs per gc with the ROW as outer loop | 59.3 | (attention interval 3,003 us vs 2,096) | 182.3 |
+| + one DMA per gc, PARTITION outer (`p1`, the default) | **54.9** | **112.0** | **77.95** |
+| two partition-half DMAs (`p2`) | 55.3 | 111.6 | |
+| one DMA, row outer (`r1`) | | 149.9 | |
+| K-first append order on 6 queues (removed again) | 55.1-55.3 (no gain); B = 16 / 32 hang | | |
+
+### 20.5 Where the attention half goes now (profile, B = 8, S = 2,048, K = 5, layer 0; us after graph start)
+
+| phase | row-group | per-row (section 19) |
+|---|---|---|
+| residual, rms1, q/k/v projection, rope, k/v quantise | 0-110 | same |
+| **append**: 32 register-addressed DMAs issued (1.0 us each, 34 us), then the wait for the 8 K^T columns (512 one-byte descriptors each) | 110-182 (**72 us**, nothing else runs: "idle" 61-72 us per layer in the profile) | same |
+| first loads: 3 units (6.3 MB) + 2 x small operands in flight together | 182-214 | 3 chunk slots, 6 us |
+| 4 group-chunks: PE bursts 6.6 us (scores) / 7.1 us (PV), DMA bound in between | 214-282 | 32 chunks x 4.8 us |
+| o / l, scatter, then o-proj | 282-284 | |
+
+Long context (8 x 32,768, K = 1): attention interval 1,742 us for 64 group-chunks: one gc every 22.9 us (2.87 us per
+row-chunk, 4.7 MB = 205 GB/s), PE active 14 us of it (scores 7.2, PV 7.0), DVE 5.5, DMA active 92 %. The KV stream is the
+bound; the PE and the DVE have slack.
+
+### 20.6 Correctness
+
+- **Bitwise vs the per-row path** (serve plan, real weights, B = 8, S = 2,048, K = 5, 8 x 64 teacher-forced steps): hidden
+  states sha256 `799264741bd8240b` for `row`, `rowgroup` (`p1`) and the two experimental append orders = section 19's default
+  build. Logits vs the f32 reference over the same fp8 weights: rel-L2 0.0341, KL 0.0016, top-1 98.8 % (unchanged by
+  construction). Device head flips vs the host f32 head 10 / 720 in the 90-step free run (as before), duplicate rows
+  identical.
+- **Row independence** (`loop_acc.py` ROWSHA: sha256 of each row's 64 hidden states, keyed by (prompt, forced continuation)):
+
+| B | groups | rows whose hash equals the B = 8 per-row-path hash of the same (prompt, continuation) | all-rows sha256 |
+|---|---|---|---|
+| 8 | 8 | 8 / 8 (row-group == per-row path row by row) | `799264741bd8240b` both |
+| 4 | 4 | 4 / 4 (rows in another order) | |
+| 6 | 6 | 6 / 6 (another order) | |
+| 12 | 8 + 4 | 12 / 12 (another order; rows 8-11 repeat rows 0-3 in the second group) | |
+| 16 | 8 + 8 | 16 / 16 | `60b043b3e2c1dd96` for row-group AND per-row path |
+| 5, 7 | 5, 7 | **odd B is broken on BOTH paths** (see below) | |
+
+  So a row's hidden states do not depend on the batch size, on its position in the group, on the group it is in or on the
+  other rows. Logits vs the f32 reference over all rows of the B = 12 / 16 runs: rel-L2 0.0343 / 0.0341, top-1 98.7 / 98.8 %.
+- **Odd batch sizes are wrong, and were before this branch** (never run before: B was 2 / 4 / 8 / 16 / 32): at B = 7 the
+  per-row path AND the row-group path give exactly rows 0, 2, 4 bitwise right and rows 1, 3, 5, 6 wrong; at B = 5 the
+  row-group path has rows 0, 2 right, the per-row path of section 19 returns NaN (with fp8 GEMM inputs: finite, all rows
+  wrong). One-layer repro on the oldest path: `python3 tools/batch_tp.py WORK 5 1 1 --kv8` (rows 0, 2 bitwise equal to the
+  B = 16 run, rows 1, 3, 4 off by 0.7 .. 74 rel-L2; B = 6: all rows bitwise equal; a B = 5 layer also takes 2.13 ms
+  instead of 1.36). Pattern: the second row of every pair and the unpaired last row. NOT the cause (probe C): odd element
+  counts on the Pool rsqrt or the ACT. Suspect, unverified: the f32 two-pass matmuls that write [128, M] PSUM tiles at
+  4 M t bytes (4 mod 8 for odd M and odd t). `loop_tp.dec_plan` warns on odd B; serve with an even B (an idle row costs
+  nothing measurable). Raw: `odd_b.txt`.
+
+- **Soak** (`rowgroup_job.py soak`, B = 8, S = 2,048, one process, clamp, watchdog, `SOAK_DEV_HASH=1`):
+
+  23 requests / 8,036 tokens / 2,067 decode steps in 146 s, no error, no watchdog event; step p50 63.20 ms (device part
+  59.00; p90 76.6: the box CPU was shared with two other agents' jobs, section 19's soak had 62.21 / 59.15 on a quiet box);
+  per-1000-step windows p50 62.81 / 63.67; canary (3 instances, row 0): tokens and per-step hidden-state hashes equal; 3
+  requests replayed alone in other rows (rows 1 -> 4, 2 -> 5, 3 -> 6; 730 / 841 / 144 tokens) and together in shuffled rows:
+  3 / 3 and 3 / 3 equal; long single stream 1,849 tokens to position 2047: step p50 59.45 ms (62.11), max 62.21; daemon RSS
+  1,353 MB flat (8 samples), device memory counters constant. Shorter than section 19's soak (33k tokens) and with fewer
+  canary instances; the ROWSHA runs above cover the other rows.
+
+### 20.7 Guards
+
+- `tools/guards.py` green. Golden hashes 26 -> 29 configs (the 26 old ones unchanged: the per-row path is byte-identical;
+  new: row-group B = 2 / 8 at S = 2,048 K = 5 and B = 12 at S = 1,024 K = 2). Happens-before check on 10 more row-group shapes:
+  partial groups (B = 2, 4, 9), two and four groups (16; 32 with the alias layout), S = 8,192 / 16,384, one chunk, no mask +
+  static append, fp8 GEMM inputs, K = 5 at B = 16.
+- The checker flagged two things on the way: the two-DMA `p2` load (two DMAs writing the same SB offsets on different
+  partitions: the model has no partition dimension, so `p2` stays an experiment switch) and a real missing Pool wait in
+  the (removed) K-first append order at B = 20.
+- Mutation (drop one cross-engine wait): default sample of `guards.py` 76 / 76 on the two row-group configs; ALL waits of
+  three row-group graphs (B = 2 / 8 at S = 2,048, B = 12 at S = 1,024, K = 1): 1,286 non-redundant of 1,734, **1,285
+  detected**; the one miss is the Pool wait of `dapp_batch` at B = 12 (the hang guard of 19.5, outside the model).
+- `tools/ve_raw_check.py` (legacy DVE read-after-write scan) sizes every DVE destination as f32: the bf16 pm tiles then seem
+  to reach 256 B further; the layout puts an ACT-written tile behind them.
+
+### 20.8 Defaults and switches
+
+- `tools/loop_tp.py`: `attn_default(B)` = `"rowgroup"` for B >= 4 (`LOOP_ATTN_MIN_B`), `"row"` below; `LOOP_ATTN=row` /
+  `rowgroup` forces one (`LOOP_KV` applies to the per-row graph only). NEFF names: `ldd8k5s2048rggdhoq` (per-row:
+  `...vmorgdhoq`). `LOOP_RING=KB` forces the weight ring slot size (experiments). `LOOP_RG_DMA` = `p1` (default) / `p2` / `r1` / `r2` / `pr` (experiments
+  of 20.4). `batch_stream.Cfg.attn` itself defaults to `"row"` (the non-serving tools and the golden configs of the old path).
+- The row-group layout drops the fp8 quantise scratch of GEMM input sites that are bf16 (`absn`, `a8`, ...): B = 16 gets a
+  12 KB x 4 ring (per-row: 8 KB x 4), B = 24 / 32 build at S = 2,048 with `LOOP_ALIAS=1`.
+
+### 20.9 Not done, next levers (ESTIMATED unless marked)
+
+- **The append phase** is now the largest single piece of the attention half at B >= 8: 72 us per layer at B = 8 = 2.9 ms
+  per step (MEASURED), twice that at B = 16 (two `dapp_batch` batches), about 290 us per layer at B = 32. It is bound by the
+  512 one-byte descriptors of a K^T column (the K^T layout [d][kv head][key] puts the 4 heads' bytes 512 B apart) and by
+  1 us of Pool per register DMA. Levers: a K^T layout with the kv head innermost (one 4-byte descriptor per d: 4x fewer;
+  changes the cache format: prefill, cache copy, host offsets), or attention over the old cache plus the new token's own
+  key / value from the SB with the append overlapped with the MLP half (not bitwise equal to today's summation order).
+- KV stream bytes: the key mask and SK are broadcast by the DMA (16 x / 4 x); broadcast through the PE instead (as `mp` did)
+  would take 9 % off the stream (444 KB of 4.7 MB per group-chunk), 0.25 us per row-chunk.
+- B < 8 groups: per gc the chain is DVE bound (about 5.7 us of DVE per gc whatever nb); B = 2 is not faster than the
+  per-row path.
+- Odd B (20.6): the shared decode graph is wrong for odd M; not fixed here.
+- Not measured: contexts beyond 2,048 with real weights (the long-context numbers are zero-weight timing plans, as in 19.5),
+  10^5-step soak, B = 16 / 32 soak.
+
+### 20.10 Raw data
+
+`docs/neuron-loop-data/rowgroup/`: `probe_a.txt`, `probe_b.txt`, `bench_final.txt` (the table of 20.1), `bench_variants.txt`
+(20.4, ring sizes), `acc.txt` (hashes, accuracy, ROWSHA of every serve run), `odd_b.txt`, `soak.txt`, `profile_b8_s2048_rowgroup.txt` + `window_b8_s2048_rowgroup.txt`,
+`profile_b8_s32768_rowgroup.txt` + `window_b8_s32768_rowgroup.txt`, `window_b8_s2048_kfirst.txt` (the K-first append
+experiment).

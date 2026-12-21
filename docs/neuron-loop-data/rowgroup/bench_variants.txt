@@ -65,3 +65,14 @@ b32q0/plan.txt d0->d1: mean 96.91 ms  min 80.29  max 162.90 p50 82.48  p10 80.44
 # b4: l8* = B 8 S 32768 K 1 with LOOP_RG_DMA = p1 / p2 / r1, l8row = per-row path; b8p1 / b8p2 = B 8 S 2048 K 5; b4s32p1 = B 4 S 32768 K 2
 # b5: K^T column appends on 6 queues (q6) vs one (q0), p1: b8*, b16* (K 2); b16row = per-row path
 # b6: K-first append order (kf) vs old order (q0): b8, b16 (K 2, kf = watchdog), b32 (K 2, alias; kf = watchdog)
+## job br (ring size; g2r20 / g2r24 = row-group B 2 with a 20 / 24 KB x 4 ring, r2r20 = per-row B 2 (20 KB), g16r8 / g16r12 = row-group B 16 K 2 with 8 / 12 KB)
++ grep 'BENCH\|watchdog\|ERR'
+g2r20/plan.txt d0->d1: mean 57.54 ms  min 49.81  max 91.96 p50 52.73  p10 50.08  p90 73.21 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g2r24/plan.txt d0->d1: mean 50.18 ms  min 50.00  max 50.31 p50 50.18  p10 50.11  p90 50.24 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r2r20/plan.txt d0->d1: mean 49.99 ms  min 49.86  max 50.19 p50 49.98  p10 49.89  p90 50.07 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g16r8/plan.txt d0->d1: mean 72.05 ms  min 64.76  max 125.34 p50 64.88  p10 64.79  p90 98.61 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g16r12/plan.txt d0->d1: mean 65.86 ms  min 62.81  max 129.94 p50 62.92  p10 62.87  p90 62.96 (n=40)

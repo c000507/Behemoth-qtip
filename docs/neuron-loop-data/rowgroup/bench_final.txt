@@ -1,0 +1,58 @@
+# tools/rowgroup_job.py bench: zero-weight share plans (40 layers), serve-style graphs (pmask + device append + clamp, bf16 GEMM inputs), loop_bench.py d0 -> d1, 2 passes x 40 runs
+# r* = per-row path (LOOP_ATTN=row, LOOP_KV=ord,mp,ra), g* = row-group; name: B (l = long context); K = 5 at S = 2048 except r16 / g16 / g32 (K = 2), g16k5 (K = 5); r4l / g4l = B 4 S 32768 K 2; r16l / g16l = B 16 S 16384 K 1; g32: LOOP_ALIAS=1
++ grep 'BENCH\|watchdog\|ERR'
+r2/plan.txt d0->d1: mean 58.35 ms  min 49.90  max 115.72 p50 50.32  p10 49.98  p90 87.47 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g2/plan.txt d0->d1: mean 72.09 ms  min 50.50  max 111.70 p50 63.60  p10 50.79  p90 101.79 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r4/plan.txt d0->d1: mean 52.46 ms  min 52.34  max 52.98 p50 52.44  p10 52.38  p90 52.53 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g4/plan.txt d0->d1: mean 63.80 ms  min 51.39  max 103.95 p50 58.08  p10 51.44  p90 85.94 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r8/plan.txt d0->d1: mean 66.56 ms  min 57.39  max 117.28 p50 57.47  p10 57.41  p90 90.27 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g8/plan.txt d0->d1: mean 65.98 ms  min 54.80  max 118.41 p50 54.89  p10 54.84  p90 101.09 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r16/plan.txt d0->d1: mean 82.33 ms  min 70.49  max 137.77 p50 73.21  p10 70.54  p90 103.63 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g16/plan.txt d0->d1: mean 70.31 ms  min 62.96  max 113.53 p50 64.43  p10 63.08  p90 84.39 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g16k5/plan.txt d0->d1: mean 68.15 ms  min 62.02  max 110.72 p50 62.37  p10 62.06  p90 82.73 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g32/plan.txt d0->d1: mean 88.09 ms  min 79.84  max 132.67 p50 80.94  p10 79.90  p90 106.89 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r4l/plan.txt d0->d1: mean 113.47 ms  min 99.30  max 170.78 p50 100.61  p10 99.36  p90 143.14 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g4l/plan.txt d0->d1: mean 87.62 ms  min 78.00  max 158.08 p50 78.51  p10 78.10  p90 116.08 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r16l/plan.txt d0->d1: mean 171.17 ms  min 159.99  max 291.25 p50 160.55  p10 160.01  p90 200.49 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g16l/plan.txt d0->d1: mean 124.48 ms  min 115.75  max 209.77 p50 116.04  p10 115.78  p90 142.13 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r2/plan.txt d0->d1: mean 49.88 ms  min 49.74  max 49.96 p50 49.88  p10 49.82  p90 49.94 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g2/plan.txt d0->d1: mean 63.20 ms  min 50.34  max 110.70 p50 57.99  p10 50.38  p90 86.36 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r4/plan.txt d0->d1: mean 52.45 ms  min 52.37  max 52.56 p50 52.45  p10 52.40  p90 52.50 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g4/plan.txt d0->d1: mean 59.97 ms  min 51.31  max 112.26 p50 51.70  p10 51.43  p90 80.68 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r8/plan.txt d0->d1: mean 63.63 ms  min 57.55  max 133.39 p50 57.65  p10 57.59  p90 62.67 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g8/plan.txt d0->d1: mean 54.98 ms  min 54.79  max 55.19 p50 55.00  p10 54.82  p90 55.12 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r16/plan.txt d0->d1: mean 78.20 ms  min 70.52  max 122.87 p50 70.75  p10 70.68  p90 100.52 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g16/plan.txt d0->d1: mean 73.03 ms  min 62.79  max 127.85 p50 63.22  p10 62.86  p90 93.46 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g16k5/plan.txt d0->d1: mean 69.29 ms  min 61.57  max 118.47 p50 61.92  p10 61.60  p90 89.36 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g32/plan.txt d0->d1: mean 82.52 ms  min 80.01  max 160.43 p50 80.07  p10 80.03  p90 80.13 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r4l/plan.txt d0->d1: mean 104.40 ms  min 99.52  max 162.53 p50 99.94  p10 99.70  p90 113.66 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g4l/plan.txt d0->d1: mean 78.08 ms  min 77.82  max 78.76 p50 77.99  p10 77.85  p90 78.52 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+r16l/plan.txt d0->d1: mean 165.34 ms  min 160.02  max 250.94 p50 160.25  p10 160.08  p90 167.95 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+g16l/plan.txt d0->d1: mean 118.37 ms  min 115.55  max 157.04 p50 115.92  p10 115.66  p90 121.46 (n=40)
