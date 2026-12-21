@@ -312,6 +312,17 @@ def check_configs():
         "head B2 lm16": sh.head(2, gin16={"lm"}),
         "prefill kv8 T0=640 K5 S2048": sh.pf(640, 5, 2048),
         "prefill kv8 T0=8064 K2 S8192": sh.pf(8064, 2, 8192),
+        "prefill kv8 T0=640 K5 S2048 fp8in": sh.pf(640, 5, 2048, **sh.FP8IN),
+        "prefill kv8 T0=8064 K2 S8192 fp8in": sh.pf(8064, 2, 8192, **sh.FP8IN),
+        # every kernel switch on (the serving default since 2026-12-21) and the partial sets of the lever table
+        "prefill kv8 T0=640 K2 S2048 all switches": sh.pf(640, 2, 2048, gin16="q,o,h,d", ar16=1, csa=2, arsplit=1, rmsa=1),
+        "prefill kv8 T0=16256 K1 S16384 all switches": sh.pf(16256, 1, 16384, gin16="q,o,h,d", ar16=1, csa=2, arsplit=1, rmsa=1),
+        "prefill kv8 T0=640 K2 S2048 g16": sh.pf(640, 2, 2048, gin16="q,o,h,d", ar16=0, csa=0, arsplit=0, rmsa=0),
+        "prefill kv8 T0=640 K2 S2048 g16 q,o": sh.pf(640, 2, 2048, gin16="q,o", ar16=0, csa=0, arsplit=0, rmsa=0),
+        "prefill kv8 T0=640 K2 S2048 g16 h,d ar16": sh.pf(640, 2, 2048, gin16="h,d", ar16=1, csa=0, arsplit=0, rmsa=0),
+        "prefill kv8 T0=640 K2 S2048 g16 ar16 csa1": sh.pf(640, 2, 2048, gin16="q,o,h,d", ar16=1, csa=1, arsplit=0, rmsa=0),
+        "prefill kv8 T0=640 K2 S2048 g16 csa2 split": sh.pf(640, 2, 2048, gin16="q,o,h,d", ar16=0, csa=2, arsplit=1, rmsa=0),
+        "prefill kv8 T0=640 K2 S2048 g16 rmsa": sh.pf(640, 2, 2048, gin16="q,o,h,d", ar16=0, csa=0, arsplit=0, rmsa=1),
     })
 
     def pf_dq0(T0):

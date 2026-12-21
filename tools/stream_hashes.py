@@ -51,9 +51,14 @@ def head(M, **kw):
     return f
 
 
-def pf(T0, K, S, mlp=True):
+# the prefill kernel switches (prefill_stream.Cfg): FP8IN = the pre-2026-12-21 path (fp8 GEMM inputs, f32 all-reduce, DVE
+# column scales, DVE rms) - kept byte-identical behind PF_G16=none PF_AR16=0 PF_CSA=0 PF_ARSPLIT=0 PF_RMSA=0
+FP8IN = dict(gin16="", ar16=0, csa=0, arsplit=0, rmsa=0)
+
+
+def pf(T0, K, S, mlp=True, **sw):
     def f():
-        return ps.build_layers(ps.Cfg(T0=T0, kv8=True, S=S), K, mlp=mlp)[0]
+        return ps.build_layers(ps.Cfg(T0=T0, kv8=True, S=S, **sw), K, mlp=mlp)[0]
     return f
 
 
@@ -83,6 +88,9 @@ CONFIGS = {
     "prefill kv8 T0=0 K5 S2048": pf(0, 5, 2048),
     "prefill kv8 T0=1920 K5 S2048": pf(1920, 5, 2048),
     "prefill kv8 T0=2048 K4 S2560": pf(2048, 4, 2560),
+    "prefill kv8 T0=0 K5 S2048 fp8in": pf(0, 5, 2048, **FP8IN),
+    "prefill kv8 T0=1920 K5 S2048 fp8in": pf(1920, 5, 2048, **FP8IN),
+    "prefill kv8 T0=2048 K4 S2560 fp8in": pf(2048, 4, 2560, **FP8IN),
     "block_stream large f32": blk(False),
     "block_stream large fp8": blk(True),
 }

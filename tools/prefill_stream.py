@@ -42,16 +42,19 @@ FP8 = bst.FP8
 M = 128
 CC_OUT, CC_IN = 22, 23
 BF = 6                          # bf16 dtype code
-PF_AR16_DEFAULT = "0"
-PF_CSA_DEFAULT, PF_ARSPLIT_DEFAULT, PF_RMSA_DEFAULT = "0", "0", "0"
-PF_G16_DEFAULT = ""             # default bf16 GEMM input sites of the kv8 prefill (Cfg.gin16)
+# Defaults of the kv8 prefill kernel switches (docs/neuron-loop.md section 19; validated 2026-12-21: 128-row block
+# 65.2 -> 54.4 ms at T0 = 0, logits rel-L2 vs the f32 reference 0.130 -> 0.036 with the bf16-input decode graph).
+# The previous path stays byte-identical behind PF_G16=none PF_AR16=0 PF_CSA=0 PF_ARSPLIT=0 PF_RMSA=0.
+PF_AR16_DEFAULT = "1"
+PF_CSA_DEFAULT, PF_ARSPLIT_DEFAULT, PF_RMSA_DEFAULT = "2", "1", "1"
+PF_G16_DEFAULT = "q,o,h,d"      # default bf16 GEMM input sites of the kv8 prefill (Cfg.gin16)
 GC = 3072                       # MLP column group (6 PSUM banks of [128, 512])
 DH = 2560                       # down-projection column half (5 banks)
 
 
 class Cfg:
     def __init__(self, H=5120, NQ=16, NKV=4, I=16384, T0=0, eps=1e-5, theta=1e9, chain=False, kv8=False, S=None,
-                 MR=1, NSLK=2, dq=None, gin16=None):
+                 MR=1, NSLK=2, dq=None, gin16=None, ar16=None, csa=None, arsplit=None, rmsa=None):
         """chain: the KV cache arrives as the earlier blocks' own outputs (one new-K^T
         [128 d, (j, s)] and one new-V [128 s, (j, d)] tensor per earlier block) instead
         of one K^T [j*d, T0] / V [j*T0, d] pair."""
@@ -69,18 +72,19 @@ class Cfg:
         assert self.gin16 <= {'q', 'o', 'h', 'd'} and (('h' in self.gin16) == ('d' in self.gin16)), self.gin16
         # ar16 (kv8, build_layers): the two all-reduces carry bf16 (the column-scale multiply writes the bf16 payload, the
         # residual add widens it): half the collective bytes. PF_AR16=1
-        self.ar16 = bool(kv8 and os.environ.get('PF_AR16', PF_AR16_DEFAULT) == '1')
+        env = lambda k, dflt, v: (os.environ.get(k, dflt) if v is None else str(int(v)))
+        self.ar16 = bool(kv8 and env('PF_AR16', PF_AR16_DEFAULT, ar16) == '1')
         # csa (kv8, build_layers): per-column weight scales applied by the ACT copy that evacuates the transposed tiles
         # (one ACT instruction per tile, scale_ptr = the tile's column of the [128, NT] scale tile) instead of a DVE
         # multiply over all tiles afterwards: 1 = o-proj / down-proj (the all-reduce payloads) and q/k/v, 2 = also gate / up
-        self.csa = int(os.environ.get('PF_CSA', PF_CSA_DEFAULT)) if kv8 else 0
+        self.csa = int(env('PF_CSA', PF_CSA_DEFAULT, csa)) if kv8 else 0
         # arsplit (needs csa): the SB -> send-buffer DMA of each all-reduce is issued per column part as soon as the
         # part's tiles are final (o-proj: per 3072-column group; down-proj: per pass of the last group), overlapping
         # the remaining matmuls
-        self.arsplit = bool(self.csa and os.environ.get('PF_ARSPLIT', PF_ARSPLIT_DEFAULT) == '1')
+        self.arsplit = bool(self.csa and env('PF_ARSPLIT', PF_ARSPLIT_DEFAULT, arsplit) == '1')
         # rmsa (needs the bf16 GEMM input of the site): the norm-weight multiply on the ACT (per tile), in parallel with
         # the DVE square / the PE row sums; one DVE multiply (by the per-row 1/rms) writes the bf16 tiles
-        self.rmsa = bool(kv8 and os.environ.get('PF_RMSA', PF_RMSA_DEFAULT) == '1')
+        self.rmsa = bool(kv8 and {'q', 'h'} <= self.gin16 and env('PF_RMSA', PF_RMSA_DEFAULT, rmsa) == '1')
         self.S = S or max(512, -(-(T0 + 128) // 512) * 512)     # kv8: cache capacity (keys), multiple of CHL = 512 (or < 512)
         assert not kv8 or (T0 + 128 <= self.S and (self.S % 512 == 0 or self.S < 512))
         assert T0 % 128 == 0
@@ -742,8 +746,9 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
                ("wsd", 4 * KT), ("gw2", 4 * KT), ("cs", 4 * 2 * M)] + QREGS
     assert 4 * NG * M <= 4 * NTq * M
     G16 = c.gin16
-    assert not G16 or (c.kv8 and pipe)
-    assert not (c.arsplit or c.csa) or (DH2_ok() and pipe and mlp), "csa / arsplit need the pipelined MLP with down passes"
+    if not (c.kv8 and pipe and mlp and DH2_ok()):      # test builds (attention only, unpipelined MLP): the plain path
+        c.gin16, c.ar16, c.csa, c.arsplit, c.rmsa = set(), False, 0, False, False
+        G16 = c.gin16
     assert not c.rmsa or {"q", "h"} <= G16
     # bf16 GEMM input tiles: xn16 / hn16 in the quantise scratch (absn: no quantise chain any more), the down-proj
     # input (double-buffered, 2 x NGP tiles) over xq8 | o8 | a8 (contiguous; dead codes regions)

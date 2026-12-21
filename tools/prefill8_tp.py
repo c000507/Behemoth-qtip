@@ -70,7 +70,7 @@ def steps(p, nL, shA, shM, L, K, nm_, dbg_nf):
 
 
 def attn(work, T0, S=None):
-    c = ps.Cfg(T0=T0, kv8=True, S=S)
+    c = ps.Cfg(T0=T0, kv8=True, S=S, gin16="", ar16=0, csa=0, arsplit=0, rmsa=0)      # f32 o tiles for the dbg read-out
     NTq = c.RT + c.VT
     dbg = [("PT", NTq * 128), ("o", c.NQ * 128)]
     p, nL, shA, shM, na, nm_ = setup(work, c, 1, 1, False, dbg, False, f"pf8a{T0}")
