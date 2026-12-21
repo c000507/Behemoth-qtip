@@ -251,12 +251,14 @@ def main():
                     ("batch_stream kv8 B2 S1024 K2 pmask dapp", dict(M=2, kv8=True, S=1024, POS=1023, pmask=True, dapp=True)),
                     ("batch_stream HEAD B2", dict(M=2, kv8=False, S=128, POS=127, head=True)),
                     ("batch_stream HEAD B8 dbglog", dict(M=8, kv8=False, S=128, POS=127, head=True, dbglog=True)),
+                    ("batch_stream HEAD B8 cand", dict(M=8, kv8=False, S=128, POS=127, head=True, hcand=True)),
+                    ("batch_stream HEAD B2 cand dbglog", dict(M=2, kv8=False, S=128, POS=127, head=True, hcand=True, dbglog=True)),
                     ("batch_stream f32 B2 S128 K2", dict(M=2, kv8=False, S=128, POS=127)),
                     ("batch_stream kv8 B16 S512 K1 alias", dict(M=16, kv8=True, S=512, POS=511, alias=True, b16={"gu", "rms", "o"}))):
         kw = dict(c)
         M = kw.pop("M")
         pm = kw.pop("pmask", False)
-        extra = {k: kw.pop(k) for k in ("alias", "b16", "dapp", "head", "dbglog") if k in kw}
+        extra = {k: kw.pop(k) for k in ("alias", "b16", "dapp", "head", "dbglog", "hcand") if k in kw}
         cfg = bt.Cfg(M, CH=512, H=5120, NQ=16, NKV=4, I=16384, eps=1e-5, theta=1e9, **kw)
         cfg.pmask = pm
         for k_, v_ in extra.items():
@@ -315,6 +317,10 @@ def check_configs():
         "batch kv8 B4 S8192 K1 dapp kv ord,mp,ra": sh.dec(4, 8192, 1, pmask=True, dapp=True, kvopt={"ord", "mp", "ra"}),
         "batch kv8 B16 S2048 K1 dapp alias gin16 kv": sh.dec(16, 2048, 1, pmask=True, dapp=True, alias=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
         "head B2 lm16": sh.head(2, gin16={"lm"}),
+        "head B8 cand lm16": sh.head(8, hcand=True, gin16={"lm"}),
+        "head B8 cand": sh.head(8, hcand=True),
+        "head B16 cand lm16 dbglog": sh.head(16, hcand=True, gin16={"lm"}, dbglog=True),
+        "head B8 w16": sh.head(8, hw16=True),
         "prefill kv8 T0=640 K5 S2048": sh.pf(640, 5, 2048),
         "prefill kv8 T0=8064 K2 S8192": sh.pf(8064, 2, 8192),
         "prefill kv8 T0=640 K5 S2048 fp8in": sh.pf(640, 5, 2048, **sh.FP8IN),
@@ -349,7 +355,7 @@ def check_configs():
 
 
 # drop-one-wait mutation: (config, sample size) of the default run; --mutate-all = every cross-engine wait of these
-MUTATE = (("batch kv8 B2 S512 K2 pmask", 40), ("batch kv8 B8 S512 K2 pmask dapp", 40), ("head B2", 40),
+MUTATE = (("batch kv8 B2 S512 K2 pmask", 40), ("batch kv8 B8 S512 K2 pmask dapp", 40), ("head B2", 40), ("head B8 cand lm16", 40),
           ("prefill kv8 T0=640 K1 S2048", 40), ("prefill kv8 T0=0 K1 S2048", 20))
 
 

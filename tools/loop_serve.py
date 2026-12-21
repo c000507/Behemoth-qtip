@@ -40,7 +40,8 @@ def run_serve(job):
     for b in range(NB):
         cs = ps.rope_cs(pp.cfg(128 * b))
         d.wmany([(f"CS{b}_r{r}", cs, 0) for r in range(TPn)])
-    hd = lh.HeadDev(d, B)
+    hd = lh.make_head(d, B, job["plan"], L, host=head)
+    log(f"head: {hd.mode}" + (f" (delta {float(hd.delta)})" if hd.mode == "cand" else ""))
     log("head weights to device %.1f s" % hd.load())
     rows = lb.Rows(d, c, L, B, S, head)
     si_f = Path(job["plan"]).parent / "si.json"
@@ -100,10 +101,13 @@ def run_serve(job):
         keys = ("in", "dev", "rd", "step")
         agg = {k: float(np.mean([s_[k] for s_ in steps[1:]])) for k in keys}
         (od / "result.json").write_text(json.dumps({"rows": names, "tokens": toks, "steps": steps, "mean": agg, "wall": wall,
-                                                    "prefill": pf_info, "prefill_total_s": t_pf, "flips": flips}))
+                                                    "prefill": pf_info, "prefill_total_s": t_pf, "flips": flips,
+                                                    "head": hd.mode, "head_stats": dict(getattr(hd, "stats", {}))}))
         nfl = sum(1 for st in flips for (a, b_, g) in st if a != b_)
         log(f"job {jb['name']}: prefill+copy {t_pf:.2f} s, decode {wall:.2f} s, mean step " +
             " ".join(f"{k} {v * 1e3:.2f} ms" for k, v in agg.items()) + (f"; flips vs host f32 head {nfl}/{sum(len(s_) for s_ in flips)}" if flips else ""))
+        if hd.mode == "cand":
+            log(f"head stats (cumulative): {json.dumps(hd.stats)}")
     if job.get("bench"):          # device-only timing of the layer chain and of the head (state left by the last job)
         for nm, a, b in (("layers (d0->d1)", "d0", "d1"), ("head (d1->h1)", "d1", "h1"), ("layers+head (d0->h1)", "d0", "h1")):
             ts = [d.run(a, b) for _ in range(40)][5:]

@@ -1,0 +1,9 @@
+08:06:14 job C0: prefill+copy 7.18 s, decode 19.42 s, mean step in 4.46 ms dev 75.36 ms rd 0.50 ms step 80.78 ms; flips vs host f32 head 6/512
+08:06:39 job D0: prefill+copy 6.54 s, decode 19.29 s, mean step in 5.46 ms dev 74.62 ms rd 0.45 ms step 81.15 ms; flips vs host f32 head 4/512
+08:07:05 job C1: prefill+copy 5.97 s, decode 19.36 s, mean step in 4.62 ms dev 72.36 ms rd 0.43 ms step 77.90 ms; flips vs host f32 head 10/512
+08:07:30 job D1: prefill+copy 6.19 s, decode 19.27 s, mean step in 5.42 ms dev 74.00 ms rd 0.46 ms step 80.33 ms; flips vs host f32 head 7/512
+08:07:55 job C2: prefill+copy 4.95 s, decode 19.75 s, mean step in 4.56 ms dev 74.18 ms rd 0.45 ms step 79.64 ms; flips vs host f32 head 3/512
+08:08:19 job D2: prefill+copy 4.71 s, decode 19.47 s, mean step in 5.19 ms dev 71.98 ms rd 0.44 ms step 78.02 ms; flips vs host f32 head 3/512
+08:08:22 BENCH B=8 layers (d0->d1): mean 63.30 ms  min 57.78  max 78.62
+08:08:22 BENCH B=8 head (d1->h1): mean 1.48 ms  min 1.43  max 2.43
+08:08:24 BENCH B=8 layers+head (d0->h1): mean 67.10 ms  min 59.68  max 88.77
