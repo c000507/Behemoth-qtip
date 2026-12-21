@@ -55,6 +55,13 @@
   "Pool0.bin": "a67550311d333aad9e25",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
+ "batch kv8 B2 S2048 K5 pmask dapp gin16 kv": {
+  "Activation0.bin": "f6bf06e99d21561d7626",
+  "DVE0.bin": "0345d408fa825d8417d8",
+  "PE0.bin": "c0621d345780de443e1f",
+  "Pool0.bin": "365748f22ff9c4b99bfd",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
  "batch kv8 B2 S512 K2 pmask": {
   "Activation0.bin": "cbe1b2eb2b86d5550452",
   "DVE0.bin": "a26ab81f7aa58d864dd1",
@@ -74,6 +81,13 @@
   "DVE0.bin": "8828ab8787dea1ea970f",
   "PE0.bin": "d9449fa6ebd496bf7a92",
   "Pool0.bin": "6fe09ea3bc8d840bc64d",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B8 S2048 K5 pmask dapp gin16 kv": {
+  "Activation0.bin": "ed3a9e3971add4efd13a",
+  "DVE0.bin": "b44e3f23e99f8076c3c9",
+  "PE0.bin": "660afe82dfbfd3be0a9f",
+  "Pool0.bin": "32239e316e5d5b6da8fc",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
  "batch kv8 B8 S512 K2 pmask dapp": {

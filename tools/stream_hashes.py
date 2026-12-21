@@ -77,6 +77,9 @@ CONFIGS = {
     "batch kv8 B8 S512 K2 pmask dapp": dec(8, 512, 2, pmask=True, dapp=True),
     "batch kv8 B2 S2048 K5 pmask dapp gin16": dec(2, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}),
     "batch kv8 B8 S2048 K5 pmask dapp gin16": dec(8, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}),
+    # the serving default of tools/loop_tp.py since 2026-12-21: bf16 GEMM inputs + the streamed-attention schedule switches
+    "batch kv8 B2 S2048 K5 pmask dapp gin16 kv": dec(2, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
+    "batch kv8 B8 S2048 K5 pmask dapp gin16 kv": dec(8, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
     "batch kv8 B8 S512 K2 pmask dapp noguard": dec(8, 512, 2, pmask=True, dapp=True, dapp_guard=None),
     "head B2": head(2),
     "head B8 lm16": head(8, gin16={"lm"}),

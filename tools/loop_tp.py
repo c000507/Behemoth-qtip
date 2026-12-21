@@ -37,7 +37,9 @@ TOOLS = Path(__file__).resolve().parent
 # accurate, soaked: docs/neuron-loop.md sections 18, 19); LOOP_G16=none = the fp8-input graph (byte-identical streams).
 # The head's 'lm' site stays opt-in (LOOP_G16=q,o,h,d,lm): no speed or accuracy gain measured, larger flipped gaps.
 LOOP_G16_DEFAULT = "q,o,h,d"
-LOOP_KV_DEFAULT = ""            # streamed-attention schedule switches (batch_stream Cfg.kvopt)
+# streamed-attention schedule switches (batch_stream Cfg.kvopt): same operations on the same operands (hidden states bitwise
+# equal on device), B = 8 S = 2048 59.66 -> 57.81 ms, B = 4 S = 32768 119.6 -> 99.7 ms; LOOP_KV=none = the old schedule
+LOOP_KV_DEFAULT = "ord,mp,ra"
 MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
                                       "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_soak.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
 
