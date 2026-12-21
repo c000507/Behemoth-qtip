@@ -42,10 +42,12 @@ FP8 = bst.FP8
 M = 128
 CC_OUT, CC_IN = 22, 23
 BF = 6                          # bf16 dtype code
-# Defaults of the kv8 prefill kernel switches (docs/neuron-loop.md section 19; validated 2026-12-21: 128-row block
-# 65.2 -> 54.4 ms at T0 = 0, logits rel-L2 vs the f32 reference 0.130 -> 0.036 with the bf16-input decode graph).
-# The previous path stays byte-identical behind PF_G16=none PF_AR16=0 PF_CSA=0 PF_ARSPLIT=0 PF_RMSA=0.
-PF_AR16_DEFAULT = "1"
+# Defaults of the kv8 prefill kernel switches (docs/neuron-loop.md section 19; validated 2026-12-21: logits rel-L2 vs the
+# f32 reference 0.130 -> 0.034 with the bf16-input decode graph, prefill of 1,952 tokens 1,090 -> 952 ms).
+# The previous path stays byte-identical behind PF_G16=none PF_CSA=0 PF_ARSPLIT=0 PF_RMSA=0.
+# PF_AR16 stays opt-in: -3.7 % prefill time, but the only switch whose accuracy cost is not zero within the sample
+# (rel-L2 0.0341 -> 0.0360, KL 0.0016 -> 0.0020 on 512 steps).
+PF_AR16_DEFAULT = "0"
 PF_CSA_DEFAULT, PF_ARSPLIT_DEFAULT, PF_RMSA_DEFAULT = "2", "1", "1"
 PF_G16_DEFAULT = "q,o,h,d"      # default bf16 GEMM input sites of the kv8 prefill (Cfg.gin16)
 GC = 3072                       # MLP column group (6 PSUM banks of [128, 512])
