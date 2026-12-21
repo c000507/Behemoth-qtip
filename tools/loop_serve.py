@@ -41,7 +41,7 @@ def run_serve(job):
         cs = ps.rope_cs(pp.cfg(128 * b))
         d.wmany([(f"CS{b}_r{r}", cs, 0) for r in range(TPn)])
     hd = lh.make_head(d, B, job["plan"], L, host=head)
-    log(f"head: {hd.mode}" + (f" (delta {float(hd.delta)})" if hd.mode == "cand" else ""))
+    log(f"head: {hd.mode}" + (f" (delta {float(hd.delta)}, host lm_head rows in position order {hd.t_init:.1f} s)" if hd.mode == "cand" else ""))
     log("head weights to device %.1f s" % hd.load())
     rows = lb.Rows(d, c, L, B, S, head)
     si_f = Path(job["plan"]).parent / "si.json"

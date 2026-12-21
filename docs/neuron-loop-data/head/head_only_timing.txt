@@ -6,11 +6,3 @@
 08:34:54 HEADTIME cand B=8: device d1->h1 ms p10 1.459 p50 1.776 p90 4.221 min 1.451 mean 2.377; host read_tokens ms p10 0.432 p50 0.868 p90 4.501 min 0.286 mean 1.681; stats {"decisions": 4800, "rescored": 1272, "deep": 100, "changed": 52, "cand_rows": 337253, "t_rescore": 0.6300127506256104, "t_de
 08:35:09 HEADTIME cand B=8: device d1->h1 ms p10 1.450 p50 1.466 p90 3.942 min 1.444 mean 2.002; host read_tokens ms p10 0.437 p50 0.874 p90 4.019 min 0.297 mean 1.438; stats {"decisions": 4800, "rescored": 1268, "deep": 97, "changed": 51, "cand_rows": 334184, "t_rescore": 0.5742056369781494, "t_dee
 08:35:22 HEADTIME w16 B=8: device d1->h1 ms p10 2.677 p50 2.684 p90 2.694 min 2.671 mean 2.685; host read_tokens ms p10 0.193 p50 0.195 p90 0.210 min 0.191 mean 0.198
-DELTA candlm 0.125 flips 1 [0.015] rescored 4.7 % deep 0.07 % cand rows/decision 2.1
-DELTA candlm 0.25 flips 0 [] rescored 8.9 % deep 0.20 % cand rows/decision 6.2
-DELTA candlm 0.375 flips 0 [] rescored 12.7 % deep 0.49 % cand rows/decision 14.6
-DELTA candlm 0.5 flips 0 [] rescored 15.8 % deep 0.68 % cand rows/decision 20.7
-DELTA candlm 0.75 flips 0 [] rescored 21.5 % deep 1.11 % cand rows/decision 34.9
-DELTA candlm 1.0 flips 0 [] rescored 27.0 % deep 2.02 % cand rows/decision 70.1
-DELTA candlm 1.5 flips 0 [] rescored 35.0 % deep 4.62 % cand rows/decision 169.5
-STATS candlm {'margin': {'mean': 0.0005109782020250956, 'p50': 0.0, 'p95': 0.0, 'max': 0.17989158630371094}, 'rel_dev_ref': {'mean': 0.026759676184459142, 'p50': 0.02725856937468052, 'p95': 0.04129216894507408, 'max': 0.053145404905080795}, 'rel_dev_emu': {'mean': 0.002604876783825224, 'p50': 0.0023

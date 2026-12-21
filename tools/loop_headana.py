@@ -15,6 +15,7 @@ Reference decision = the host f32 head: f64 rms norm -> f32 normed state h -> bf
   a16    bf16 lm_head, h rounded to bf16                     (= a bf16 lm_head on the device with the `lm` input)
   w8a8   fp8 rows + fp8 h     = the design of the default device head
   w8a16  fp8 rows + bf16 h    = the `lm` head
+  a8d224 / w8a8d224   the same with the input scale max|h| / 224 (the row's largest element exactly representable)
   w8o    fp8 rows with the per-row scale picked from 8 candidates (max / 224 * 2^(j/8)) for the smallest row MSE, exact h
   device the tokens the device head actually returned (result.json)
 Per variant: flips (argmax != reference), by reference top-2 gap; logits rel-L2; rank of the reference token in the
@@ -53,9 +54,11 @@ def bf16_round(x):
     return u.view(np.float32)
 
 
-def q8_rows(h):
-    """the device's per-row fp8 activation quantisation (batch_stream quantize): s = max|h| / 232, codes E4M3."""
-    s = np.maximum(np.abs(h).max(1, keepdims=True) / np.float32(ACT_DIV), np.float32(2.0 ** -126)).astype(np.float32)
+def q8_rows(h, div=ACT_DIV):
+    """the device's per-row fp8 activation quantisation (batch_stream quantize): s = max|h| / 232, codes E4M3.
+    With 232 the row's largest element sits exactly on the tie between the codes 224 and 240 (-3.4 % or +3.4 %);
+    div = 224 makes it exact."""
+    s = np.maximum(np.abs(h).max(1, keepdims=True) / np.float32(div), np.float32(2.0 ** -126)).astype(np.float32)
     return (h * (np.float32(1.0) / s)).astype(E4).astype(np.float32) * s
 
 
@@ -236,11 +239,11 @@ def main():
     rng = np.random.default_rng(seed)
     pos_perm = rng.permutation(2 * NV)
     pos_cont = np.arange(2 * NV)
-    names = ["w8", "a8", "a16", "w8a8", "w8a16"] + ([] if fast else ["w8o"])
+    names = ["w8", "a8", "a16", "w8a8", "w8a16", "a8d224", "w8a8d224"] + ([] if fast else ["w8o"])
     acc = {k: Acc(k) for k in names}
     ts = {"cont": {}, "perm": {}}
     ts16 = {"perm": {}}
-    rargs, rgaps, emu_arg = [], [], []
+    rargs, rgaps, emu_arg, maxshare = [], [], [], []
     up = dict(n=0, flips=0, rel=[], gaps=[], hrel=[])
     CH = 128
     for c0 in range(0, N, CH):
@@ -253,10 +256,14 @@ def main():
         top8 = np.argsort(-ref, axis=1)[:, :8]
         rargs += list(rarg)
         rgaps += list(rgap)
-        h8, h16 = q8_rows(h), bf16_round(h)
+        h8, h16, h8b = q8_rows(h), bf16_round(h), q8_rows(h, 224.0)
+        imax = np.abs(h).argmax(1)
+        hm = np.zeros_like(h)
+        hm[np.arange(len(h)), imax] = h[np.arange(len(h)), imax]
+        maxshare += list(np.linalg.norm(hm @ W16.T, axis=1) / np.linalg.norm(ref, axis=1))
         lg_w8a8 = None
         for nm, (W, hh) in (("w8", (W8, h)), ("a8", (W16, h8)), ("a16", (W16, h16)), ("w8a8", (W8, h8)), ("w8a16", (W8, h16)),
-                            ("w8o", (W8o, h))):
+                            ("a8d224", (W16, h8b)), ("w8a8d224", (W8, h8b)), ("w8o", (W8o, h))):
             if nm not in acc:
                 continue
             lg = hh @ W.T
@@ -282,7 +289,9 @@ def main():
             up["gaps"] += [float(x) for x, f_ in zip(pr[:, -1] - pr[:, -2], lr.argmax(1) != rarg[ok]) if f_]
         log(f"{min(N, c0 + CH)} / {N}")
     rargs, rgaps, emu_arg = np.asarray(rargs), np.asarray(rgaps), np.asarray(emu_arg)
-    out = dict(n=N, runs=[str(r) for r in runs], weights=winfo, variants={k: v.summary() for k, v in acc.items()})
+    out = dict(n=N, runs=[str(r) for r in runs], weights=winfo, variants={k: v.summary() for k, v in acc.items()},
+               largest_element_share_of_logits_norm=dict(mean=float(np.mean(maxshare)), p50=float(np.median(maxshare)),
+                                                         min=float(np.min(maxshare)), max=float(np.max(maxshare))))
     dflip = dev != rargs
     bins = []
     for lo, hi in zip(GAPS[:-1], GAPS[1:]):
@@ -322,6 +331,7 @@ def main():
     for k, v in out["variants"].items():
         log(f"VAR {k:6s} flips {v['flips']:4d} / {v['n']} ({v['flip_pct']:.2f} %)  max flipped gap {v['flipped_gap_max']:.3f}  rel-L2 mean {v['rel_mean']:.4f} "
             f"p95 {v['rel_p95']:.4f}  rank max {v['rank_max']}  margin max {v['margin_max']:.3f}  top2-diff err rms {v['top2_diff_err_rms']:.4f} max {v['top2_diff_err_absmax']:.3f}")
+    log("largest |h| element's share of the logits norm:", json.dumps(out["largest_element_share_of_logits_norm"]))
     d_ = out["device"]
     log(f"DEVICE flips {d_['flips']} / {N} ({d_['flip_pct']:.2f} %) max gap {d_['flipped_gap_max']:.3f}; device != w8a8 emulation {d_['differs_from_w8a8_emulation']}; by run {by_run}")
     if "upstream" in out:
