@@ -37,6 +37,7 @@ TOOLS = Path(__file__).resolve().parent
 # accurate, soaked: docs/neuron-loop.md sections 18, 19); LOOP_G16=none = the fp8-input graph (byte-identical streams).
 # The head's 'lm' site stays opt-in (LOOP_G16=q,o,h,d,lm): no speed or accuracy gain measured, larger flipped gaps.
 LOOP_G16_DEFAULT = "q,o,h,d"
+LOOP_KV_DEFAULT = ""            # streamed-attention schedule switches (batch_stream Cfg.kvopt)
 MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
                                       "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_soak.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
 
@@ -54,12 +55,16 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
     c.b16 = set(x for x in os.environ.get("LOOP_B16", "").split(",") if x)       # bf16 transients (bisect knob), default none
     c.gin16 = set(x for x in os.environ.get("LOOP_G16", LOOP_G16_DEFAULT).split(",") if x and x not in ("lm", "none"))   # bf16 GEMM inputs (q,o,h,d)
     c.alias = os.environ.get("LOOP_ALIAS", "0") == "1"                              # in-place all-reduce / residual tiles (SB)
+    c.kvopt = set(x for x in os.environ.get("LOOP_KV", LOOP_KV_DEFAULT).split(",") if x and x != "none")   # ord,mp,ra
+    if os.environ.get("LOOP_DAPP_BATCH"):
+        c.dapp_batch = int(os.environ["LOOP_DAPP_BATCH"])
     if os.environ.get("LOOP_NSLOT"):
         c.NSLOT = int(os.environ["LOOP_NSLOT"])
     g_ = os.environ.get("LOOP_DAPP_GUARD", "clamp")                                         # clamp (default) | check | none
     c.dapp_guard = None if g_ == "none" else g_
     p = ChainPlan(root)
     key = f"{name}{'d' if dapp else ''}{B}k{K}s{S}{'al' if c.alias else ''}{'b' + ''.join(sorted(c.b16)) if c.b16 else ''}" \
+          f"{'v' + ''.join(sorted(x[0] for x in c.kvopt)) if c.kvopt else ''}" \
           f"{'g' + ''.join(sorted(c.gin16)) if c.gin16 else ''}{(c.dapp_guard or 'noguard') if (dapp and c.dapp_guard != 'clamp') else ''}"
     key = key.replace(f"k{K}s", f"k{Kd}s")
     neff = p.neffs._get(key, lambda d: bt.emit(d, c, name=key, layers=Kd))
