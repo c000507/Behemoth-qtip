@@ -13,7 +13,7 @@ from pathlib import Path
 
 def load(d):
     out = defaultdict(list)
-    for p in sorted(Path(d).glob("*.json"), key=lambda p: p.stat().st_mtime):
+    for p in sorted(Path(d).glob("chatcmpl-*.json"), key=lambda p: p.stat().st_mtime):
         j = json.loads(p.read_text())
         key = j["request"]["messages"][-1]["content"]
         n = j["prompt_tokens"]

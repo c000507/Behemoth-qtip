@@ -874,7 +874,8 @@ struct Engine::Impl {
                 const auto t_sample0 = Clock::now(); // sample_ms = the sampling block only (excludes the forward)
                 std::exception_ptr sampling_error;
                 std::mutex error_mutex;
-#pragma omp parallel for schedule(dynamic, 1)
+// a greedy step on device tokens has nothing to spread (the parallel region cost 1-7 ms per step on the direct backend)
+#pragma omp parallel for schedule(dynamic, 1) if (!greedy_step && sampling_steps.size() > 1)
                 for (long k = 0; k < long(sampling_steps.size()); ++k) {
                     const size_t i = sampling_steps[size_t(k)];
                     try {
