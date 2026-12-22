@@ -15,6 +15,8 @@ def load(d):
     out = defaultdict(list)
     for p in sorted(Path(d).glob("chatcmpl-*.json"), key=lambda p: p.stat().st_mtime):
         j = json.loads(p.read_text())
+        if j["request"].get("temperature", 0) != 0:               # sampled requests are not expected to repeat
+            continue
         key = j["request"]["messages"][-1]["content"]
         n = j["prompt_tokens"]
         out[key].append({"file": p.name, "prompt_tokens": n, "gen": j["tokens"][n:], "finish": j.get("finish_reason")})
