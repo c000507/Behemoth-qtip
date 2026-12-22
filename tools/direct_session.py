@@ -115,7 +115,9 @@ class DirectSession:
         for b in range(NB):
             cs = ps.rope_cs(pp.cfg(128 * b))
             self.d.wmany([(f"CS{b}_r{r}", cs, 0) for r in range(TPn)])
-        self.hd = lh.HeadDev(self.d, B)
+        self.hd = lh.make_head(self.d, B, plan, L, host=self.head_emb)
+        log(f"head: {self.hd.mode}")
+        self.pos2tok = getattr(self.hd, "pos2tok", None)       # candidate head: device vocabulary positions are permuted
         log("head weights to device %.1f s" % self.hd.load())
         self.rows = lb.Rows(self.d, c, L, B, S, self.head_emb)
         si_f = Path(plan).parent / "si.json"
@@ -148,11 +150,15 @@ class DirectSession:
         return {"prefill_dev": us / 1e6, "host_in": t_in, "copy": time.time() - t0}
 
     def _read(self, rows, logits):
-        toks, _ = self.hd.read_tokens()
+        toks, _ = self.hd.read_tokens(rows=list(rows))
         lg = None
         if logits:
-            full = self.hd.read_logits()
-            lg = full[list(rows)]
+            full = self.hd.read_logits()[list(rows)]
+            if self.pos2tok is not None:             # position order -> token order
+                lg = np.empty_like(full)
+                lg[:, self.pos2tok] = full
+            else:
+                lg = full
         return [int(toks[r]) for r in rows], lg
 
     def head(self, rows, logits=False):

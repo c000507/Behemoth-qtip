@@ -273,7 +273,7 @@ def head_steps(p, L, B, dbglog, second=False):
             p.buf(f"HRES_r{r}", 8 * B)
         if dbglog:
             p.buf(f"HDBG_r{r}", 4 * B * hc.NV)
-        if hc.hcand:
+        if hc.hcand and not second:
             p.buf(f"HCAND_r{r}", 12 * B * hs[6][1])              # hs[6] = (1, NG)
     p.lines.append("par on")
     for r in range(2):
