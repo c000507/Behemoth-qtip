@@ -6,6 +6,7 @@ W=$ENG_W
 case $PH in
   b2) PLAN=serve2; B=2; CONCS="2";;
   b8) PLAN=serve;  B=8; CONCS="2 4 8";;
+  b2l) PLAN=serve2; B=2; CONCS="";;      # B = 2 plan, only the 1952-token prompt (the b2 run of 2026-12-22 17:08 lost it to a calibration bug)
 esac
 OUT=$W/e2_$PH                       # kept on the box (diag dir = exact prompts and tokens per request)
 rm -rf "$OUT"; mkdir -p "$OUT/diag" "$OUT/loopout"
@@ -28,8 +29,9 @@ BN="python3 $ENG_SRC/neuron/tests/engine_http_bench.py --text-dir $W/corpus --ur
 R=$OUT/res; mkdir -p $R
 $BN --conc 1 --lens 224 --max-tokens 16 --out $R/warm.json
 # single stream (B=1 served as one row of the plan): TTFT per prompt length + per-token latency
-n=100; for L in 224 704 1312 1952; do n=$((n+7)); $BN --conc 1 --lens $L --rounds 3 --salt $n --out $R/c1_$L.json; done
-$BN --conc 1 --lens 224 --max-tokens 256 --rounds 2 --salt 190 --out $R/c1_long.json
+LENS="224 704 1312 1952"; [ $PH = b2l ] && LENS="1952"
+n=100; for L in $LENS; do n=$((n+7)); $BN --conc 1 --lens $L --rounds 3 --salt $n --out $R/c1_$L.json; done
+[ $PH = b2l ] || $BN --conc 1 --lens 224 --max-tokens 256 --rounds 2 --salt 190 --out $R/c1_long.json
 for C in $CONCS; do
   $BN --conc $C --lens 224,704,1312,1952 --rounds 3 --salt $((200 + C)) --out $R/mix_c$C.json
   $BN --conc $C --lens 224 --max-tokens 256 --rounds 2 --salt $((300 + C)) --out $R/long_c$C.json

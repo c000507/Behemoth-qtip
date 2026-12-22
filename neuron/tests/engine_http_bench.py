@@ -48,9 +48,7 @@ def calibrated_prompt(url, corpus, i, n_tokens, rd, cpt, tol=0.015):
         n = probe_tokens(url, p)
         if n is not None and n_tokens * (1 - tol) <= n <= n_tokens:
             return p
-        if not n:
-            break
-        cpt = cpt * (n_tokens * (1 - tol / 2) / n)
+        cpt = cpt * (n_tokens * (1 - tol / 2) / n) if n else cpt * 0.75       # None: the server refused the probe (context limit)
     return p
 
 
