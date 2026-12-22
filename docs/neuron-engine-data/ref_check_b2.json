@@ -1,0 +1,44 @@
+[
+ {
+  "diag": "chatcmpl-77-1604579735199.json",
+  "prompt_tokens": 167,
+  "top1_agree": 63,
+  "steps": 64,
+  "first_divergence": 62,
+  "gap_ref_top1_top2": 0.06440162658691406,
+  "gap_ref_top1_vs_engine_token": 0.06440162658691406,
+  "rank_of_engine_token_in_ref": 1,
+  "disagreement_gaps": [
+   0.06440162658691406
+  ]
+ },
+ {
+  "diag": "chatcmpl-16-1521779838128.json",
+  "prompt_tokens": 208,
+  "top1_agree": 64,
+  "steps": 64,
+  "first_divergence": null,
+  "disagreement_gaps": []
+ },
+ {
+  "diag": "chatcmpl-34-1538681440934.json",
+  "prompt_tokens": 619,
+  "top1_agree": 64,
+  "steps": 64,
+  "first_divergence": null,
+  "disagreement_gaps": []
+ },
+ {
+  "diag": "chatcmpl-102-1620188340845.json",
+  "prompt_tokens": 759,
+  "top1_agree": 63,
+  "steps": 64,
+  "first_divergence": 53,
+  "gap_ref_top1_top2": 0.006526947021484375,
+  "gap_ref_top1_vs_engine_token": 0.006526947021484375,
+  "rank_of_engine_token_in_ref": 1,
+  "disagreement_gaps": [
+   0.006526947021484375
+  ]
+ }
+]

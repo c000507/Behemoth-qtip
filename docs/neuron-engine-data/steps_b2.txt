@@ -1,0 +1,5 @@
+pure decode steps by decode rows: n | wall p50/p90/p99 | ipc p50 | worker keys p50
+1 959 [53.07 53.4  53.81] 0.077 {'decode': 52.95, 'total': 52.96}
+2 688 [53.1  53.47 54.52] 0.083 {'decode': 52.96, 'total': 52.97}
+prefill-only steps 75 mixed prefill+decode steps 5 [521.  521.9 522.1 522.2]
+prefill worker keys p50: {'copy': 11.2, 'head1': 2.6, 'host_in': 35.5, 'prefill_dev': 114.9, 'total': 166.3}

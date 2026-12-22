@@ -1,0 +1,61 @@
+[
+ {
+  "diag": "chatcmpl-276-2055017175965.json",
+  "prompt_tokens": 162,
+  "top1_agree": 64,
+  "steps": 64,
+  "first_divergence": null,
+  "disagreement_gaps": []
+ },
+ {
+  "diag": "chatcmpl-241-2032240936222.json",
+  "prompt_tokens": 224,
+  "top1_agree": 63,
+  "steps": 64,
+  "first_divergence": 48,
+  "gap_ref_top1_top2": 0.020336151123046875,
+  "gap_ref_top1_vs_engine_token": 0.020336151123046875,
+  "rank_of_engine_token_in_ref": 1,
+  "disagreement_gaps": [
+   0.020336151123046875
+  ]
+ },
+ {
+  "diag": "chatcmpl-244-2032301037785.json",
+  "prompt_tokens": 503,
+  "top1_agree": 64,
+  "steps": 64,
+  "first_divergence": null,
+  "disagreement_gaps": []
+ },
+ {
+  "diag": "chatcmpl-445-2152267776704.json",
+  "prompt_tokens": 626,
+  "top1_agree": 64,
+  "steps": 64,
+  "first_divergence": null,
+  "disagreement_gaps": []
+ },
+ {
+  "diag": "chatcmpl-489-2176806899592.json",
+  "prompt_tokens": 700,
+  "top1_agree": 62,
+  "steps": 64,
+  "first_divergence": 28,
+  "gap_ref_top1_top2": 0.10512351989746094,
+  "gap_ref_top1_vs_engine_token": 0.16629981994628906,
+  "rank_of_engine_token_in_ref": 2,
+  "disagreement_gaps": [
+   0.16629981994628906,
+   0.1454334259033203
+  ]
+ },
+ {
+  "diag": "chatcmpl-449-2152507386840.json",
+  "prompt_tokens": 791,
+  "top1_agree": 64,
+  "steps": 64,
+  "first_divergence": null,
+  "disagreement_gaps": []
+ }
+]

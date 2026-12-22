@@ -1,0 +1,4 @@
+c1_1952 conc 1 wall 4.64 agg 13.8 ttft [1289] ptok [1930] tok/s [18.8] err []
+c1_1952 conc 1 wall 4.62 agg 13.8 ttft [1282] ptok [1947] tok/s [18.9] err []
+c1_1952 conc 1 wall 4.63 agg 13.8 ttft [1285] ptok [1940] tok/s [18.9] err []
+warm conc 1 wall 0.97 agg 16.5 ttft [170] ptok [222] tok/s [18.7] err []

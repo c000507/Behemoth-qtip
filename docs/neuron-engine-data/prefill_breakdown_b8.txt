@@ -1,0 +1,4 @@
+224 n 24 prompt tok 222 {'host_in': 34.8, 'prefill_dev': 114.7, 'copy': 11.3, 'head1': 3.4, 'total': 166.3}
+704 n 15 prompt tok 696 {'host_in': 104.0, 'prefill_dev': 348.1, 'copy': 11.3, 'head1': 3.4, 'total': 469.3}
+1312 n 14 prompt tok 1322 {'host_in': 195.2, 'prefill_dev': 647.1, 'copy': 11.3, 'head1': 3.5, 'total': 859.6}
+1952 n 10 prompt tok 1934 {'host_in': 283.9, 'prefill_dev': 952.0, 'copy': 11.3, 'head1': 3.4, 'total': 1253.2}
