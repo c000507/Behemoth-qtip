@@ -1167,19 +1167,13 @@ bound; the PE and the DVE have slack.
 | 6 | 6 | 6 / 6 (another order) | |
 | 12 | 8 + 4 | 12 / 12 (another order; rows 8-11 repeat rows 0-3 in the second group) | |
 | 16 | 8 + 8 | 16 / 16 | `60b043b3e2c1dd96` for row-group AND per-row path |
-| 5, 7 | 5, 7 | **odd B is broken on BOTH paths** (see below) | |
+| 3, 5, 7, 9 .. 15, 32 | | all rows equal, both paths (20.11, fixed 2026-12-22) | |
 
   So a row's hidden states do not depend on the batch size, on its position in the group, on the group it is in or on the
   other rows. Logits vs the f32 reference over all rows of the B = 12 / 16 runs: rel-L2 0.0343 / 0.0341, top-1 98.7 / 98.8 %.
-- **Odd batch sizes are wrong, and were before this branch** (never run before: B was 2 / 4 / 8 / 16 / 32): at B = 7 the
-  per-row path AND the row-group path give exactly rows 0, 2, 4 bitwise right and rows 1, 3, 5, 6 wrong; at B = 5 the
-  row-group path has rows 0, 2 right, the per-row path of section 19 returns NaN (with fp8 GEMM inputs: finite, all rows
-  wrong). One-layer repro on the oldest path: `python3 tools/batch_tp.py WORK 5 1 1 --kv8` (rows 0, 2 bitwise equal to the
-  B = 16 run, rows 1, 3, 4 off by 0.7 .. 74 rel-L2; B = 6: all rows bitwise equal; a B = 5 layer also takes 2.13 ms
-  instead of 1.36). Pattern: the second row of every pair and the unpaired last row. NOT the cause (probe C): odd element
-  counts on the Pool rsqrt or the ACT. Suspect, unverified: the f32 two-pass matmuls that write [128, M] PSUM tiles at
-  4 M t bytes (4 mod 8 for odd M and odd t). `loop_tp.dec_plan` warns on odd B; serve with an even B (an idle row costs
-  nothing measurable). Raw: `odd_b.txt`.
+- **Odd batch sizes** were wrong before this branch (never run: B was 2 / 4 / 8 / 16 / 32) and are FIXED, see 20.11: ROOT CAUSE
+  = the PE transposes of `to_tiles` (fp32, mode 2) wrote odd-count tiles at a stride of 4 M bytes. Found: rows 0, 2 right, 1, 3 (and
+  the last row) wrong at B = 5 / 7 on both attention paths, per-row path NaN at B = 5 with bf16 GEMM inputs.
 
 - **Soak** (`rowgroup_job.py soak`, B = 8, S = 2,048, one process, clamp, watchdog, `SOAK_DEV_HASH=1`):
 
@@ -1227,13 +1221,76 @@ bound; the PE and the DVE have slack.
   would take 9 % off the stream (444 KB of 4.7 MB per group-chunk), 0.25 us per row-chunk.
 - B < 8 groups: per gc the chain is DVE bound (about 5.7 us of DVE per gc whatever nb); B = 2 is not faster than the
   per-row path.
-- Odd B (20.6): the shared decode graph is wrong for odd M; not fixed here.
 - Not measured: contexts beyond 2,048 with real weights (the long-context numbers are zero-weight timing plans, as in 19.5),
   10^5-step soak, B = 16 / 32 soak.
 
 ### 20.10 Raw data
 
 `docs/neuron-loop-data/rowgroup/`: `probe_a.txt`, `probe_b.txt`, `bench_final.txt` (the table of 20.1), `bench_variants.txt`
-(20.4, ring sizes), `acc.txt` (hashes, accuracy, ROWSHA of every serve run), `odd_b.txt`, `soak.txt`, `profile_b8_s2048_rowgroup.txt` + `window_b8_s2048_rowgroup.txt`,
+(20.4, ring sizes), `acc.txt` (hashes, accuracy, ROWSHA of every serve run), `odd_b.txt` (the bug), `odd_b_fixed.txt` (20.11), `soak.txt`, `profile_b8_s2048_rowgroup.txt` + `window_b8_s2048_rowgroup.txt`,
 `profile_b8_s32768_rowgroup.txt` + `window_b8_s32768_rowgroup.txt`, `window_b8_s2048_kfirst.txt` (the K-first append
 experiment).
+
+### 20.11 Odd batch sizes: root cause and fix (branch neff-oddb off neff-rowgroup, 2026-12-22) - MEASURED
+
+**Root cause.** The PE transposes of `to_tiles` (row layout [M, 128 nt] -> [128, nt M] tiles: the x input, every projection output
+that goes back to tile layout, i.e. q/k/v, o-proj, gate / up, down) are fp32 mode-2 matmuls with the identity as the moving
+operand, writing M columns per tile into PSUM at a stride of 4 M bytes. With odd M the device loses columns of these writes. Found
+by the stage check of `batch_tp.py WORK 5 1 1 --kv8 --dbg` (first wrong stage: `xT`, the x input transposed, rank 0 and 1
+alike; rows 0, 2 exact, 1, 3, 4 off by 0.7 .. 1.2 rel-L2) and by comparing the dumped `xT` tile by tile with the B = 6 run of
+the same prompts (bitwise equal count out of 20 tiles per column, B = 5):
+
+| column (= row) | even tiles (byte offset 20 t = 0 mod 8) | odd tiles (4 mod 8) |
+|---|---|---|
+| 0 | 20 / 20 | 20 / 20 |
+| 1 | 20 / 20 | **0 / 20** |
+| 2 | 20 / 20 | 20 / 20 |
+| 3 | 20 / 20 | **0 / 20** (reads back zero) |
+| 4 (last, unpaired) | **0 / 20** | **0 / 20** (zero) |
+
+So the bad rows (1, 3 and the last) came from the writes of a tile that do not start, or do not end, on an 8-byte PSUM word
+(columns 1, 3 of odd tiles and the odd tail of every tile); everything downstream of `xT` was wrong for those rows (the attention, the append and the head
+were only fed wrong data), and B = 4 / 6 / 8 / 16 never has odd tiles or an odd tail. Same-M evidence that this is specific to the transposes: the rope matmuls (fp32 mode 3, [128, M] tiles
+at the same 4 M stride, odd tiles included), the rms ones-matmul ([128, M] at a bank start) and the quantise broadcast all write
+odd-count PSUM tiles correctly (their stage checks `rq`, `xn`, `hn` are exact at B = 5), as do the probe-C Pool / ACT
+element counts of 20.6 (not the cause). Also not the cause: the attention paths (both are right once their inputs are), the
+append, the head, the row-group groups (NP = 16 nb is always even), the masks / positions.
+
+**Fix** (`batch_stream.build.to_tiles`): the transposes write `Mp = M + (M & 1)` columns at a stride of 4 Mp bytes (the identity
+supplies the extra zero column), and the ACT copy out of PSUM compacts [nt, Mp] -> [nt, M] with a 2-D access pattern (source steps
+(1, Mp), counts (M, nt); destination steps (1, M)). Even M: Mp = M, the instruction bytes are the old ones (the 29 golden stream
+hashes of 20.7 did not change). Cost: none measurable (one extra PE column per tile, one 2-D ACT pattern); a B = 5 layer takes
+1.54 ms (2.13 before the fix: the broken graph was also slower; B = 4 / 6 take 1.36 ms, one-layer fp8-input plans, `neuron-batch-decode.md` section 2).
+
+**Evidence** (`rowgroup_job.py acc --B n`, serve plan = prefill + decode + device head, real weights, S = 2,048, K = 5, 64
+teacher-forced steps per row; `loop_acc.py` ROWSHA: sha256 of each row's 64 hidden states vs the B = 8 per-row-path hash of the
+same (prompt, continuation); rows of one run are always in a different order than at B = 8, the `perm` runs rotate / reverse
+them again; raw: `odd_b_fixed.txt`):
+
+| B | attention | row order | rows equal to the B = 8 reference |
+|---|---|---|---|
+| 2 | per-row (default) | default | 2 / 2 |
+| 3 | row-group and per-row | default | 3 / 3, 3 / 3 |
+| 4, 6, 8, 10, 12, 14, 16 | default (row-group; B = 8 sha `799264741bd8240b` as before the fix) | default | 4 / 4, 6 / 6, 8 / 8, 10 / 10, 12 / 12, 14 / 14, 16 / 16 |
+| 5 | row-group and per-row | default; rotated + reversed (perm 2) | 5 / 5 and 5 / 5 in both orders |
+| 7 | row-group and per-row | default; perm 3 | 7 / 7 and 7 / 7 in both orders |
+| 9, 11, 13 | row-group and per-row | default | all rows, both paths |
+| 15 | row-group and per-row | default; perm 4 (row-group) | 15 / 15 in each |
+| 6 | default | perm 2 | 6 / 6 |
+| 32 | row-group, `LOOP_ALIAS=1` | default | 32 / 32 |
+
+For the two paths the all-rows hidden-state sha256 is identical at every odd B (e.g. B = 7 `5c27a54bf5fd87a3`, B = 5
+`e0ff62c02f7d74d9`). Logits vs the f32 reference over the same fp8 weights: rel-L2 0.0327 (B = 5, 7), top-1 98.1 / 98.7 %, as the
+even B. Teacher-forced step (decode + head + host, ms): B = 3 54.1, 5 56.0, 7 58.4, 9 61.1, 11 63.3, 13 65.2, 15 67.6 (row-group;
+per-row 54.3, 57.4, 60.7, 63.8, 67.0, 70.4, 74.6) vs B = 2 52.7, 4 54.8, 6 57.3, 8 59.6, 10 62.5, 12 64.3, 14 66.3, 16 68.7: an odd B
+costs what its neighbours cost. The fp8-GEMM-input graph (`batch_tp.py WORK 5 1 1 --kv8`, f32 PSUM transposes at every site) was
+re-run at B = 5 as well: rows bitwise equal to the B = 2 / 6 / 16 runs (before: rows 0, 2 only).
+
+**B = 1** is still not a batched graph (`batch_stream` asserts 2 <= M; section 1 of neuron-batch-decode.md): `loop_tp.dec_plan` now
+refuses it with a message ("serve one stream as B = 2 with an idle row"); an idle row is free. M = 1 was not tried.
+
+**Safety**: `batch_stream.emit` calls `check_psum_transposes`: it scans the PE stream of every graph it writes and raises if a
+mode-2 transpose has an odd element count or a PSUM address that is not 8-byte aligned (so a future emitter edit cannot bring the bug
+back silently); `guards.py` runs the same check over 16 odd-M builds (B = 3, 5, 7, 9, 15, 31; per-row fp8 inputs, per-row bf16, row-group;
+14,362 transposes; it fails on the pre-fix emitter, checked), 5 odd-M golden stream configs were added (29 -> 34, the 29 old ones
+unchanged) and 4 odd-M shapes (B = 3, 7, 15, 31) to the happens-before check. The loop_tp odd-B warning is gone.

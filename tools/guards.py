@@ -18,6 +18,8 @@
                          - the weight ring: the chunk DMAs of every weight tensor cover it exactly once (no hole, no
                            byte streamed twice), <= 8,192 elements each
                          - head argmax indicator max(1 + 2^30 (y - max), 0) * index: exact in f32, ties -> highest index
+ 4b. odd batch sizes     every PE transpose of odd-M graphs writes an 8-byte aligned, even-count PSUM tile (batch_stream.check_psum_transposes,
+                         also run by emit(); docs/neuron-loop.md 20.11)
  5. older emitter gates  mm_synth_check, hip_frontend_test, no_cc_check (class-A emitters, fp8 codec, no compiler import)
 """
 import subprocess
