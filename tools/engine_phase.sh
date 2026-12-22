@@ -36,6 +36,11 @@ for C in $CONCS; do
 done
 if [ $PH = b8 ]; then
   $BN --conc 8 --lens 704 --rounds 2 --salt 400 --out $R/same704_c8.json
+  # row independence: the same 8 greedy prompts all together, then one of them alone (another row and another batch): equal streams
+  $BN --conc 8 --lens 224,704,1312,1952 --max-tokens 64 --salt 600 --out $R/ind_all.json
+  $BN --conc 8 --lens 224,704,1312,1952 --max-tokens 64 --salt 600 --only 3 --out $R/ind_3.json
+  $BN --conc 8 --lens 224,704,1312,1952 --max-tokens 64 --salt 600 --only 6 --out $R/ind_6.json
+  python3 $ENG_SRC/neuron/tests/engine_compare.py --self $OUT/diag > $R/self_check.txt 2>&1; tail -12 $R/self_check.txt
   # host sampling path (logits through the second head), cancel, structured output
   $BN --conc 4 --lens 224,704 --temperature 0.8 --top-p 0.9 --rounds 2 --salt 500 --out $R/sampled_c4.json
   $BN --conc 4 --lens 704 --max-tokens 128 --cancel 1:5,3:20 --salt 510 --out $R/cancel_c4.json
