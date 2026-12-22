@@ -29,14 +29,15 @@ def self_check(d):
         if len(rs) < 2:
             continue
         n += 1
+        rs = sorted(rs, key=lambda r: -len(r["gen"]))          # the longest stream is the reference; shorter ones (probes with max_tokens 1, cancelled requests, EOS) are compared on their common prefix
         ref = rs[0]["gen"]
         for r in rs[1:]:
             m = min(len(ref), len(r["gen"]))
             dv = next((i for i in range(m) if ref[i] != r["gen"][i]), None)
-            if dv is not None or len(ref) != len(r["gen"]):
+            if dv is not None:
                 bad += 1
                 print(f"MISMATCH prompt_tokens {r['prompt_tokens']}: {rs[0]['file']} vs {r['file']} diverge at {dv} (lengths {len(ref)} {len(r['gen'])})")
-    print(f"repeated prompts: {n}, mismatching repeats: {bad}")
+    print(f"repeated prompts: {n}, mismatching repeats (equal on the common prefix): {bad}")
 
 
 def main():
