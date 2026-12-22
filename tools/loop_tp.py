@@ -68,9 +68,10 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
     c.alias = os.environ.get("LOOP_ALIAS", "0") == "1"                              # in-place all-reduce / residual tiles (SB)
     c.kvopt = set(x for x in os.environ.get("LOOP_KV", LOOP_KV_DEFAULT).split(",") if x and x != "none")   # ord,mp,ra
     c.attn = os.environ.get("LOOP_ATTN", attn_default(B))                            # row | rowgroup (docs section 20)
-    if B % 2:        # device finding 2026-12-21 (docs section 20.6): odd B gives wrong hidden states on BOTH attention paths
-        print(f"WARNING: B = {B} is odd: the decode graph is wrong for odd batch sizes (rows 1, 3, .. and the last row); "
-              "use an even B (an idle row is free)", file=sys.stderr)
+    if B < 2:         # batch_stream needs M >= 2 (a single stream: B = 2 with an idle row, or the block_stream graph)
+        raise ValueError(f"B = {B}: the batched decode graph needs B >= 2 (serve one stream as B = 2 with an idle row)")
+    # odd B (3, 5, 7, ..) is supported since 2026-12-22 (docs section 20.6): the PE transposes write even-stride PSUM tiles;
+    # batch_stream.emit refuses any graph whose PE transposes would not (check_psum_transposes), so odd B cannot run wrong silently
     assert c.attn in ("row", "rowgroup"), c.attn
     if os.environ.get("LOOP_RING"):                                                  # weight ring slot size in KB (4 slots)
         c.ring = (1024 * int(os.environ["LOOP_RING"]), 4)

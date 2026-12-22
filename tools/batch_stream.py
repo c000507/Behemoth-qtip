@@ -1565,8 +1565,24 @@ def dbg_regions(c: Cfg):
             ("y", KT * M), ("qs0", 1), ("qs1", 1), ("qs2", 1), ("qs3", 1), ("bcs", M)]
 
 
+def check_psum_transposes(streams, name=""):
+    """Every PE transpose (fp32 mode 2 matmul) must write PSUM at an 8-byte aligned address and an even element count: the
+    device loses columns of odd-count transposes at 4 mod 8 bytes (odd batch sizes, docs/neuron-loop.md 20.6). Returns the count."""
+    pe, k = streams["PE0.bin"], 0
+    for i in range(len(pe) // 64):
+        b = pe[64 * i:64 * i + 64]
+        if b[0] == 2 and b[33] == 2:
+            dst, dn = struct.unpack_from("<I", b, 48)[0], struct.unpack_from("<H", b, 58)[0]
+            if dst % 8 or dn % 2:
+                raise ValueError(f"{name}: PE transpose #{i} writes {dn} elements at PSUM byte {dst:#x} (odd count / 4 mod 8: wrong "
+                                 "results on the device)")
+            k += 1
+    return k
+
+
 def emit(outdir, c: Cfg, name="batch", layers=1, dbg=()):
     streams, sp_dma, info = build(c, layers=layers, dbg=dbg)
+    check_psum_transposes(streams, f"batch_stream {name}")
     import stream_check
     stream_check.assert_caps(streams, f"batch_stream {name}")
     outs = [(c.M, c.H)] + ([] if c.kv8 else [(c.M, 2 * c.NKV * 128)] * layers) + ([(128, sum(nf for _, nf in dbg))] if dbg else [])

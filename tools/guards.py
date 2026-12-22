@@ -175,8 +175,7 @@ def _cfg(bt, M, S, **kw):
 def t_odd_transposes():
     """odd batch sizes (docs/neuron-loop.md 20.6): every PE transpose (fp32 mode 2 matmul) writes PSUM at an 8-byte aligned
     address and an even element count. The device loses columns of odd-count transposes at 4 mod 8 bytes (B = 5: columns 1, 3 of
-    odd tiles and column 4 of every tile came out zero); this is the structural guard, tools/odd_b_job.py the device one."""
-    import struct
+    odd tiles and column 4 of every tile came out zero); this is the structural guard, tools/rowgroup_job.py acc (ROWSHA, every B) the device one."""
     import batch_stream as bt
     n_tr = 0
     shapes = [(M, kw) for M in (3, 5, 7, 9, 15, 31) for kw in ({}, {"gin16": {"q", "o", "h", "d"}}, {"gin16": {"q", "o", "h", "d"}, "attn": "rowgroup"})
@@ -186,12 +185,7 @@ def t_odd_transposes():
         for nm, st in bt.build(c, layers=1)[0].items():
             if nm != "PE0.bin":
                 continue
-            for i in range(len(st) // 64):
-                b = st[64 * i:64 * i + 64]
-                if b[0] == 2 and b[33] == 2:
-                    dst, dn = struct.unpack_from("<I", b, 48)[0], struct.unpack_from("<H", b, 58)[0]
-                    assert dst % 8 == 0 and dn % 2 == 0, f"M={M} {kw}: PE transpose #{i} writes {dn} elements at PSUM byte {dst:#x}"
-                    n_tr += 1
+            n_tr += bt.check_psum_transposes({"PE0.bin": st}, f"M={M} {kw}")
     return f"{n_tr} PE transposes of {len(shapes)} odd-M graphs write 8-byte aligned, even-count PSUM tiles"
 
 
