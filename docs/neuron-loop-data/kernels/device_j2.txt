@@ -1,0 +1,27 @@
++ export NEFFCHAIN=/home/ubuntu/work/nd_direct_k/neffchain
++ NEFFCHAIN=/home/ubuntu/work/nd_direct_k/neffchain
+22:48:28 job acc_base: prefill+copy 7.10 s, decode 4.20 s, mean step in 3.37 ms dev 62.58 ms rd 0.22 ms step 66.22 ms
+22:48:30 BENCH B=8 layers (d0->d1): mean 60.96 ms  min 60.86  max 61.11
+22:48:30 BENCH B=8 head (d1->h1): mean 1.43 ms  min 1.43  max 1.45
+22:48:33 BENCH B=8 layers+head (d0->h1): mean 62.54 ms  min 62.48  max 62.62
+22:50:44 job acc_oldpf: prefill+copy 6.22 s, decode 4.17 s, mean step in 2.95 ms dev 62.61 ms rd 0.25 ms step 65.85 ms
+22:50:46 BENCH B=8 layers (d0->d1): mean 60.97 ms  min 60.84  max 61.26
+22:50:46 BENCH B=8 head (d1->h1): mean 1.45 ms  min 1.44  max 1.47
+22:50:49 BENCH B=8 layers+head (d0->h1): mean 62.54 ms  min 62.44  max 63.15
+22:52:59 job acc_gd: prefill+copy 6.24 s, decode 4.14 s, mean step in 2.80 ms dev 62.18 ms rd 0.22 ms step 65.26 ms
+22:53:02 BENCH B=8 layers (d0->d1): mean 60.66 ms  min 60.47  max 60.83
+22:53:02 BENCH B=8 head (d1->h1): mean 1.43 ms  min 1.42  max 1.45
+22:53:04 BENCH B=8 layers+head (d0->h1): mean 62.22 ms  min 62.08  max 62.40
+22:55:17 job acc_gall: prefill+copy 6.21 s, decode 4.08 s, mean step in 2.72 ms dev 61.39 ms rd 0.20 ms step 64.36 ms
+22:55:20 BENCH B=8 layers (d0->d1): mean 59.88 ms  min 59.67  max 60.07
+22:55:20 BENCH B=8 head (d1->h1): mean 1.43 ms  min 1.42  max 1.44
+22:55:22 BENCH B=8 layers+head (d0->h1): mean 61.33 ms  min 61.24  max 61.41
+22:57:37 job acc_k10: prefill+copy 6.20 s, decode 4.14 s, mean step in 2.82 ms dev 62.23 ms rd 0.26 ms step 65.36 ms
+22:57:39 BENCH B=8 layers (d0->d1): mean 60.60 ms  min 60.49  max 60.75
+22:57:39 BENCH B=8 head (d1->h1): mean 1.44 ms  min 1.43  max 1.45
+22:57:42 BENCH B=8 layers+head (d0->h1): mean 62.21 ms  min 62.08  max 62.36
+ACC base     y sha 32df953bb6ad4784  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.1297 p50 0.0999 p95 0.3359 max 1.111  KL 0.01196  top-1 96.9 %  (n=512)
+ACC oldpf    y sha 32df953bb6ad4784  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.1297 p50 0.0999 p95 0.3359 max 1.111  KL 0.01196  top-1 96.9 %  (n=512)
+ACC gd       y sha be9c8a75ebe4bc6b  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.1202 p50 0.0927 p95 0.3107 max 0.841  KL 0.00866  top-1 95.9 %  (n=512)
+ACC gall     y sha 630ea8f53dd4f942  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0997 p50 0.0741 p95 0.2583 max 0.701  KL 0.00766  top-1 97.3 %  (n=512)
+ACC k10      y sha 32df953bb6ad4784  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.1297 p50 0.0999 p95 0.3359 max 1.111  KL 0.01196  top-1 96.9 %  (n=512)

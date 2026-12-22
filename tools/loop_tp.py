@@ -34,17 +34,63 @@ import real_layer as rl  # noqa: E402
 from direct_plan import ChainPlan  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
+# default bf16 GEMM input sites of the decode graph (batch_stream Cfg.gin16): all four since 2026-12-21 (faster and more
+# accurate, soaked: docs/neuron-loop.md sections 18, 19); LOOP_G16=none = the fp8-input graph (byte-identical streams).
+# The head's 'lm' site stays opt-in (LOOP_G16=q,o,h,d,lm): no speed or accuracy gain measured, larger flipped gaps.
+LOOP_G16_DEFAULT = "q,o,h,d"
+# streamed-attention schedule switches (batch_stream Cfg.kvopt): same operations on the same operands (hidden states bitwise
+# equal on device), B = 8 S = 2048 59.66 -> 57.81 ms, B = 4 S = 32768 119.6 -> 99.7 ms; LOOP_KV=none = the old schedule
+LOOP_KV_DEFAULT = "ord,mp,ra"
+# decode attention (batch_stream Cfg.attn): 'row' = one row at a time (LOOP_KV schedule), 'rowgroup' = up to 8 rows x 16
+# heads on the 128 partitions, group DMAs (docs/neuron-loop.md section 20). Hidden states bitwise equal on device (B = 4,
+# 6, 8, 12, 16); rowgroup is the default from B = 4 on (S = 2048, p10: B = 4 -1.8 %, 8 -4.5 %, 16 -10.6 %; B = 4 / S = 32768
+# -21.8 %); at B = 2 the two are equal (+0.2 % for rowgroup), so B < 4 keeps the per-row graph. LOOP_ATTN = row | rowgroup.
+LOOP_ATTN_MIN_B = 4
+
+
+def attn_default(B):
+    return "rowgroup" if B >= LOOP_ATTN_MIN_B else "row"
 MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
-                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "direct_session.py", "direct_worker.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
+                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_soak.py", "direct_session.py", "direct_worker.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
 
 
-def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False, serve=False, NB=16, logits_head=False):
+def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False, serve=False, NB=16, Kdec=None,
+             share=False, logits_head=False):
+    """Kdec: layers per DECODE graph when it differs from the prefill's K (serve plans).
+    share: every layer uses layer 0's buffers (weights, scales, KV cache): a TIMING-ONLY plan (loop_bench.py, zero
+    buffers) whose device memory does not grow with L - the only way a 32k-context cache fits next to 40 layers."""
+    Kd = Kdec or K
     c = bt.Cfg(B, kv8=True, CH=512, H=5120, NQ=16, NKV=4, S=S, I=16384, POS=S - 1, eps=1e-5, theta=1e9)
     c.pmask = True
     c.dapp = dapp
+    import os
+    c.b16 = set(x for x in os.environ.get("LOOP_B16", "").split(",") if x)       # bf16 transients (bisect knob), default none
+    c.gin16 = set(x for x in os.environ.get("LOOP_G16", LOOP_G16_DEFAULT).split(",") if x and x not in ("lm", "none"))   # bf16 GEMM inputs (q,o,h,d)
+    c.alias = os.environ.get("LOOP_ALIAS", "0") == "1"                              # in-place all-reduce / residual tiles (SB)
+    c.kvopt = set(x for x in os.environ.get("LOOP_KV", LOOP_KV_DEFAULT).split(",") if x and x != "none")   # ord,mp,ra
+    c.attn = os.environ.get("LOOP_ATTN", attn_default(B))                            # row | rowgroup (docs section 20)
+    if B < 2:         # batch_stream needs M >= 2 (a single stream: B = 2 with an idle row, or the block_stream graph)
+        raise ValueError(f"B = {B}: the batched decode graph needs B >= 2 (serve one stream as B = 2 with an idle row)")
+    # odd B (3, 5, 7, ..) is supported since 2026-12-22 (docs section 20.6): the PE transposes write even-stride PSUM tiles;
+    # batch_stream.emit refuses any graph whose PE transposes would not (check_psum_transposes), so odd B cannot run wrong silently
+    assert c.attn in ("row", "rowgroup"), c.attn
+    if os.environ.get("LOOP_RING"):                                                  # weight ring slot size in KB (4 slots)
+        c.ring = (1024 * int(os.environ["LOOP_RING"]), 4)
+    if os.environ.get("LOOP_RG_DMA"):
+        c.rg_dma = os.environ["LOOP_RG_DMA"]
+    if os.environ.get("LOOP_DAPP_BATCH"):
+        c.dapp_batch = int(os.environ["LOOP_DAPP_BATCH"])
+    if os.environ.get("LOOP_NSLOT"):
+        c.NSLOT = int(os.environ["LOOP_NSLOT"])
+    g_ = os.environ.get("LOOP_DAPP_GUARD", "clamp")                                         # clamp (default) | check | none
+    c.dapp_guard = None if g_ == "none" else g_
     p = ChainPlan(root)
-    key = f"{name}{'d' if dapp else ''}{B}k{K}s{S}"
-    neff = p.neffs._get(key, lambda d: bt.emit(d, c, name=key, layers=K))
+    key = f"{name}{'d' if dapp else ''}{B}k{K}s{S}{'al' if c.alias else ''}{'b' + ''.join(sorted(c.b16)) if c.b16 else ''}" \
+          f"{('rg' + (c.rg_dma if c.rg_dma != bt.RG_DMA_DEFAULT else '')) if c.attn == 'rowgroup' else ('v' + ''.join(sorted(x[0] for x in c.kvopt)) if c.kvopt else '')}" \
+          f"{'r' + str(c.ring[0] // 1024) if c.ring else ''}" \
+          f"{'g' + ''.join(sorted(c.gin16)) if c.gin16 else ''}{(c.dapp_guard or 'noguard') if (dapp and c.dapp_guard != 'clamp') else ''}"
+    key = key.replace(f"k{K}s", f"k{Kd}s")
+    neff = p.neffs._get(key, lambda d: bt.emit(d, c, name=key, layers=Kd))
     sh = bt.in_shapes(c)
     SHR = (2, 21, 22) if dapp else (2, 21)
     RB = 4 * B * c.H
@@ -66,7 +112,7 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
                 p.view(f"C_r{r}_{i}", f"SI_r{r}", off_si[i], 4 * int(np.prod(sh[i])))
             else:
                 p.buf(f"C_r{r}_{i}", 4 * int(np.prod(sh[i])))
-        for l in range(L):
+        for l in range(1 if share else L):
             for i, s_ in enumerate(sh):
                 if i in SHR or (i == 0 and l > 0):
                     continue
@@ -74,8 +120,9 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
                     p.view(f"L0_r{r}_0", f"SI_r{r}", off_si[0], 4 * int(np.prod(s_)))
                     continue
                 p.buf(f"L{l}_r{r}_{i}", 4 * int(np.prod(s_)))
+        for l in range(L):
             p.buf(f"Y{l}_{r}", RB)
-    gsz = [K] * (L // K) + ([L % K] if L % K else [])
+    gsz = [Kd] * (L // Kd) + ([L % Kd] if L % Kd else [])
     if serve:
         pf_serve(p, L, K, B, S, NB, sh)
     p.lines.append("mark d0")
@@ -85,7 +132,8 @@ def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=F
         for r in range(2):
             p.lines.append(f"core {r}")
             ins = [f"L0_r{r}_0" if g == 0 else f"Y{l0 - 1}_{r}"] + \
-                [f"C_r{r}_{i}" if i in SHR else f"L{l}_r{r}_{i}" for l in range(l0, l0 + kg) for i in range(1, len(sh))]
+                [f"C_r{r}_{i}" if i in SHR else f"L{0 if share else l}_r{r}_{i}" for l in range(l0, l0 + kg)
+                 for i in range(1, len(sh))]
             p.step(neff, [f"input{i}={nm}" for i, nm in enumerate(ins)], [f"output0=Y{l0 + kg - 1}_{r}"])
         p.lines.append("par off")
         l0 += kg
@@ -114,7 +162,8 @@ def pf_serve(p, L, K, B, S, NB, dsh):
     own buffers only for the block activations, the one-row prefill cache, the causal mask and the sel8 constant; after
     each prompt `cp{b}a` -> `cp{b}b` copies its cache (device -> device) into row b of the decode cache."""
     cs_ = {b: ps.Cfg(T0=128 * b, kv8=True, S=S) for b in range(NB)}
-    neffs = {b: p.neffs._get(f"pf8c{b}k{K}s{S}", lambda d, b=b: ps.emit_layers(d, cs_[b], K, f"pf8c{b}k{K}s{S}"))
+    neffs = {b: p.neffs._get(f"pf8c{b}k{K}s{S}{cs_[b].tag()}",
+                             lambda d, b=b: ps.emit_layers(d, cs_[b], K, f"pf8c{b}k{K}s{S}{cs_[b].tag()}"))
              for b in range(NB)}
     na, shA = ps.attn_inputs(cs_[0])
     nm_, shM = ps.mlp_inputs(cs_[0])
@@ -179,6 +228,9 @@ def pf_serve(p, L, K, B, S, NB, dsh):
 def head_cfg(B, dbglog=False):
     hc = bt.Cfg(B, H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
     hc.head, hc.dbglog = True, dbglog
+    import os
+    if "lm" in os.environ.get("LOOP_G16", "").split(","):      # bf16 normed hidden state into the fp8 lm_head matmul
+        hc.gin16 = {"lm"}
     return hc
 
 
@@ -187,7 +239,7 @@ def head_steps(p, L, B, dbglog, second=False):
     L == 0: a head-only plan). Buffers HW (fp8 lm_head shard [H, NV]), HG / HWS / HIO / HGB / HONES (constants), HRES
     (out0 [B, 2] = max logit, 1-based shard index), HDBG (dbglog: logits [B, NV])."""
     hc = head_cfg(B, dbglog)
-    neff = p.neffs._get(f"head{B}{'g' if dbglog else ''}", lambda d: bt.emit_head(d, hc, name=f"head{B}"))
+    neff = p.neffs._get(f"head{B}{'g' if dbglog else ''}{'lm16' if hc.gin16 else ''}", lambda d: bt.emit_head(d, hc, name=f"head{B}"))
     hs = bt.head_in_shapes(hc)
     if not second:          # the second head NEFF reuses the first one's buffers (weights, constants, HRES) and adds HDBG
         p.lines.append("ccload off")
@@ -214,7 +266,8 @@ def head_steps(p, L, B, dbglog, second=False):
 def pf_plan(root: Path, L, K, S, NB):
     p = ChainPlan(root)
     cs_ = {b: ps.Cfg(T0=128 * b, kv8=True, S=S) for b in range(NB)}
-    neffs = {b: p.neffs._get(f"pf8c{b}k{K}s{S}", lambda d, b=b: ps.emit_layers(d, cs_[b], K, f"pf8c{b}k{K}s{S}"))
+    neffs = {b: p.neffs._get(f"pf8c{b}k{K}s{S}{cs_[b].tag()}",
+                             lambda d, b=b: ps.emit_layers(d, cs_[b], K, f"pf8c{b}k{K}s{S}{cs_[b].tag()}"))
              for b in range(NB)}
     na, shA = ps.attn_inputs(cs_[0])
     nm_, shM = ps.mlp_inputs(cs_[0])

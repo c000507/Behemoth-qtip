@@ -41,13 +41,22 @@ from block_synth import D, _align  # noqa: E402
 FP8 = bst.FP8
 M = 128
 CC_OUT, CC_IN = 22, 23
+BF = 6                          # bf16 dtype code
+# Defaults of the kv8 prefill kernel switches (docs/neuron-loop.md section 19; validated 2026-12-21: logits rel-L2 vs the
+# f32 reference 0.130 -> 0.034 with the bf16-input decode graph, prefill of 1,952 tokens 1,090 -> 952 ms).
+# The previous path stays byte-identical behind PF_G16=none PF_CSA=0 PF_ARSPLIT=0 PF_RMSA=0.
+# PF_AR16 stays opt-in: -3.7 % prefill time, but the only switch whose accuracy cost is not zero within the sample
+# (rel-L2 0.0341 -> 0.0360, KL 0.0016 -> 0.0020 on 512 steps).
+PF_AR16_DEFAULT = "0"
+PF_CSA_DEFAULT, PF_ARSPLIT_DEFAULT, PF_RMSA_DEFAULT = "2", "1", "1"
+PF_G16_DEFAULT = "q,o,h,d"      # default bf16 GEMM input sites of the kv8 prefill (Cfg.gin16)
 GC = 3072                       # MLP column group (6 PSUM banks of [128, 512])
 DH = 2560                       # down-projection column half (5 banks)
 
 
 class Cfg:
     def __init__(self, H=5120, NQ=16, NKV=4, I=16384, T0=0, eps=1e-5, theta=1e9, chain=False, kv8=False, S=None,
-                 MR=1, NSLK=2, dq=None):
+                 MR=1, NSLK=2, dq=None, gin16=None, ar16=None, csa=None, arsplit=None, rmsa=None):
         """chain: the KV cache arrives as the earlier blocks' own outputs (one new-K^T
         [128 d, (j, s)] and one new-V [128 s, (j, d)] tensor per earlier block) instead
         of one K^T [j*d, T0] / V [j*T0, d] pair."""
@@ -56,6 +65,28 @@ class Cfg:
         self.kv8, self.MR, self.NSLK = kv8, MR, NSLK
         import os
         self.dq = bool(kv8 and (os.environ.get('PF_DQ', '1') == '1' if dq is None else dq))
+        # gin16 (kv8, build_layers): GEMM inputs that go to the PE as bf16 tiles instead of per-row fp8 codes (the weights
+        # stay fp8, moving), as batch_stream's Cfg.gin16: 'q' (xn -> q/k/v), 'o' (attention output -> o-proj), 'h' (hn ->
+        # gate / up), 'd' (silu(g) u -> down-proj; no per-(row, group) scale any more). No quantise chain for the site.
+        # PF_G16=q,o,h,d | none
+        g16 = os.environ.get('PF_G16', PF_G16_DEFAULT) if gin16 is None else gin16
+        self.gin16 = set(x for x in (g16.split(',') if isinstance(g16, str) else g16) if x and x != 'none') if kv8 else set()
+        assert self.gin16 <= {'q', 'o', 'h', 'd'} and (('h' in self.gin16) == ('d' in self.gin16)), self.gin16
+        # ar16 (kv8, build_layers): the two all-reduces carry bf16 (the column-scale multiply writes the bf16 payload, the
+        # residual add widens it): half the collective bytes. PF_AR16=1
+        env = lambda k, dflt, v: (os.environ.get(k, dflt) if v is None else str(int(v)))
+        self.ar16 = bool(kv8 and env('PF_AR16', PF_AR16_DEFAULT, ar16) == '1')
+        # csa (kv8, build_layers): per-column weight scales applied by the ACT copy that evacuates the transposed tiles
+        # (one ACT instruction per tile, scale_ptr = the tile's column of the [128, NT] scale tile) instead of a DVE
+        # multiply over all tiles afterwards: 1 = o-proj / down-proj (the all-reduce payloads) and q/k/v, 2 = also gate / up
+        self.csa = int(env('PF_CSA', PF_CSA_DEFAULT, csa)) if kv8 else 0
+        # arsplit (needs csa): the SB -> send-buffer DMA of each all-reduce is issued per column part as soon as the
+        # part's tiles are final (o-proj: per 3072-column group; down-proj: per pass of the last group), overlapping
+        # the remaining matmuls
+        self.arsplit = bool(self.csa and env('PF_ARSPLIT', PF_ARSPLIT_DEFAULT, arsplit) == '1')
+        # rmsa (needs the bf16 GEMM input of the site): the norm-weight multiply on the ACT (per tile), in parallel with
+        # the DVE square / the PE row sums; one DVE multiply (by the per-row 1/rms) writes the bf16 tiles
+        self.rmsa = bool(kv8 and {'q', 'h'} <= self.gin16 and env('PF_RMSA', PF_RMSA_DEFAULT, rmsa) == '1')
         self.S = S or max(512, -(-(T0 + 128) // 512) * 512)     # kv8: cache capacity (keys), multiple of CHL = 512 (or < 512)
         assert not kv8 or (T0 + 128 <= self.S and (self.S % 512 == 0 or self.S < 512))
         assert T0 % 128 == 0
@@ -63,6 +94,11 @@ class Cfg:
         self.RT, self.VT = NQ + NKV, NKV
         self.NC = (self.RT + self.VT) * 128
         self.CT = T0 // 128                       # cache key tiles
+
+    def tag(self):
+        """NEFF-name suffix of the kernel switches (two builds with different switches must not share a NEFF name)."""
+        return ("g" + "".join(sorted(self.gin16)) if self.gin16 else "") + ("a" if self.ar16 else "") + \
+            (f"c{self.csa}" if self.csa else "") + ("s" if self.arsplit else "") + ("r" if self.rmsa else "")
 
 
 def plan_sub(ring, w, idx, N, ks, col0, ncols):
@@ -93,13 +129,29 @@ class Ctx:
         self.B = [n.PSUM + n.BANK * i for i in range(n.NBANKS)]
         self.VV0 = nin + nout + 1
         self.qn = 0
+        self.cc_out = 0                # DMAs issued on the CC_OUT queue
+
+    def actx(self, src, dst, k_, func, nch=128, in_b=0xAA, out_dt=n.FP32, wait=None, **kw):
+        b_ = bytearray(n.act(src, dst, k_, func, nch=nch, wait=wait, upd=n.SEM_ACT, **kw))
+        b_[32], b_[33] = in_b, out_dt
+        self.P.act += b_
+        self.P.c["act"] += 1
+        return self.P.c["act"]
+
+    def ve_wait(self, ext):
+        """DVE carrier: everything emitted after it on the DVE is behind `ext` (and all earlier DVE ops)."""
+        self.ve._emit(n.ts(n.IDENT, self.ve.scratch, 1, n.ALU_BYPASS, 0.0, n.ALU_BYPASS, 0.0, wait=ext, upd=n.SEM_DVE))
+        return self.ve.n
 
     def tile(self, base, t):
         return base + 4 * M * t
 
-    def to_tiles(self, src_row, nt, dst, bank, first_wait=None, row_stride=512):
+    def to_tiles(self, src_row, nt, dst, bank, first_wait=None, row_stride=512, ws=None, odt=None):
+        """ws: [128, nt] f32 scale tile - tile t is multiplied by its column on the ACT copy (one ACT instruction per
+        tile); odt = BF: the tiles are written as bf16 (2 * M bytes each)."""
         P, B, bk = self.P, self.B, self.bk
         per = n.BANK // (4 * M)
+        es = 2 if odt == BF else 4
         a = None
         for w0 in range(0, nt, per):
             w1 = min(nt, w0 + per)
@@ -107,7 +159,14 @@ class Ctx:
             for tt in range(w0, w1):
                 cpe = P.pe_group([(src_row + row_stride * tt + 0x1FC, n.IDENT)], first_wait if tt == 0 else None,
                                  M, 128, M, B[bank] + 4 * M * (tt - w0), M, 2, True, signal=tt == w1 - 1)
-            a = P.act_op(B[bank], self.tile(dst, w0), (w1 - w0) * M, n.F_COPY, wait=(n.SEM_PE, cpe))
+            if ws is not None:
+                for tt in range(w0, w1):
+                    a = self.actx(B[bank] + 4 * M * (tt - w0), dst + es * M * tt, M, n.F_COPY, out_dt=odt or n.FP32,
+                                  wait=(n.SEM_PE, cpe) if tt == w0 else None, scale_ptr=ws + 4 * tt)
+            elif odt is not None:
+                a = self.actx(B[bank], dst + es * M * w0, (w1 - w0) * M, n.F_COPY, out_dt=odt, wait=(n.SEM_PE, cpe))
+            else:
+                a = P.act_op(B[bank], self.tile(dst, w0), (w1 - w0) * M, n.F_COPY, wait=(n.SEM_PE, cpe))
             bk.read(bank, n.SEM_ACT, a)
         return a
 
@@ -157,11 +216,27 @@ class Ctx:
         P.c["act"] += 1
         return P.c["act"], qs
 
-    def colscale(self, dst, ws, NT, ext=None):
-        self.ve.op(lambda wait=None, upd=None: tt3(dst, flat(NT * M), ws, rep_t(M, NT), dst, flat(NT * M),
-                                                   n.ALU_MUL, wait, upd), ext=ext)
+    def colscale(self, dst, ws, NT, ext=None, dst16=None):
+        """dst16: the scaled tiles go there as bf16 (the all-reduce payload) instead of in place."""
+        def op(wait=None, upd=None):
+            b_ = bytearray(tt3(dst, flat(NT * M), ws, rep_t(M, NT), dst if dst16 is None else dst16, flat(NT * M),
+                               n.ALU_MUL, wait, upd))
+            if dst16 is not None:
+                b_[13] = BF
+            return bytes(b_)
+        self.ve.op(op, ext=ext)
 
-    def rms(self, src, dst, gw, NT, bank, ext):
+    def resadd(self, src, dst, NT, ext, s16=False):
+        """dst += src (src bf16 when s16)."""
+        def op(wait=None, upd=None):
+            b_ = bytearray(tt3(src, flat(NT * M), dst, flat(NT * M), dst, flat(NT * M), n.ALU_ADD, wait, upd))
+            if s16:
+                b_[12] = 0xA6
+            return bytes(b_)
+        self.ve.op(op, ext=ext)
+
+    def rms(self, src, dst, gw, NT, bank, ext, dst16=None):
+        """dst16: the normed tiles as bf16 at dst16 (dst = f32 scratch of the first multiply)."""
         P, ve, L, B, bk, c = self.P, self.ve, self.L, self.B, self.bk, self.c
         ve.op(n.tensor_tensor, src, src, L["sq"], NT * M, n.ALU_MUL, ext=ext)
         bk.claim(bank)
@@ -172,11 +247,47 @@ class Ctx:
         pr = P.pool_rsqrt(L["ms"], L["r1"], M, wait=(n.SEM_ACT, am))
         ve.op(lambda wait=None, upd=None: tt3(src, flat(NT * M), L["r1"], rep_m(M, NT), dst, flat(NT * M), n.ALU_MUL,
                                               wait, upd), ext=(n.SEM_POOL, pr))
+        if dst16 is not None:
+            def op2(wait=None, upd=None):
+                b_ = bytearray(tt3(dst, flat(NT * M), gw, rep_t(M, NT), dst16, flat(NT * M), n.ALU_MUL, wait, upd))
+                b_[13] = BF
+                return bytes(b_)
+            ve.op(op2)
+            return ve.n
         ve.op(lambda wait=None, upd=None: tt3(dst, flat(NT * M), gw, rep_t(M, NT), dst, flat(NT * M), n.ALU_MUL,
                                               wait, upd))
         return ve.n
 
-    def proj_rows(self, w, ks, col0, ncols, stat, banks, first_wait, qs, dst_row):
+    def rms_b_pre(self, src, gw, NT, ext, dst16):
+        """rms norm, split (Cfg.rmsa). Here: the bf16 GEMM input tiles dst16 = src * gw on the ACT (one instruction per
+        tile, scale_ptr = the tile's norm-weight column) - UNNORMALISED: matmuls are linear in the row, so the per-row
+        1 / rms is applied by the projections' PSUM -> SB copies (rms_b_scale gives the scale register). The DVE only
+        squares src meanwhile. Returns (ACT count per tile, DVE count of the square)."""
+        ve = self.ve
+        for e_ in ext:             # everything the ACT tile ops need (residual ready, gw loaded, arena free)
+            if e_ is not None:
+                self.ve_wait(e_)
+        w0 = (n.SEM_DVE, ve.n) if ve.n else None
+        acts = [self.actx(self.tile(src, kt), dst16 + 2 * M * kt, M, n.F_COPY, out_dt=BF, wait=w0 if kt == 0 else None,
+                          scale_ptr=gw + 4 * kt) for kt in range(NT)]
+        ve.op(n.tensor_tensor, src, src, self.L["sq"], NT * M, n.ALU_MUL)
+        return acts, ve.n
+
+    def rms_b_scale(self, NT, bank, reg, d_sq):
+        """row sums of the squares straight in row layout (stationary = the square tiles, moving = one ones column:
+        PSUM [M rows, 1]), mean + eps on the ACT copy, rsqrt on the Pool -> L[reg] = 1 / rms per row (partition = row),
+        the scale_ptr of the projections' row-layout copies. Ends with an ACT carrier behind the Pool op."""
+        P, L, B, bk, c = self.P, self.L, self.B, self.bk, self.c
+        bk.claim(bank)
+        cx = P.pe_group([(self.tile(L["sq"], kt) + 4 * M - 4, L["ones"]) for kt in range(NT)], (n.SEM_DVE, d_sq),
+                        128, M, 1, B[bank], 1, 3, False)
+        am = P.act_op(B[bank], L["ms"], 1, n.F_COPY, nch=M, wait=(n.SEM_PE, cx), scale=1.0 / c.H, bias=c.eps)
+        bk.read(bank, n.SEM_ACT, am)
+        pr = P.pool_rsqrt(L["ms"], L[reg], 1, wait=(n.SEM_ACT, am))
+        P.act_op(L["gmax"], L["gmax"], 1, n.F_COPY, nch=1, wait=(n.SEM_POOL, pr))
+        return L[reg]
+
+    def proj_rows(self, w, ks, col0, ncols, stat, banks, first_wait, qs, dst_row, sdt=FP8, kwait=None, post=None):
         """row-layout result [128 rows, ncols] at dst_row = (act W)[:, col0:col0+ncols] with the
         per-row dequant scale; weights-moving, accumulation over ks. Returns the ACT count."""
         P, R, B, bk = self.P, self.ring, self.B, self.bk
@@ -189,8 +300,9 @@ class Ctx:
             if ch["i"] not in P.waited:
                 P.pe_wait(R.sems[ch["slot"]], 16 * (ch["gen"] + 1))
                 P.waited.add(ch["i"])
-            ins = bytearray(n.ldweights(stat(k) + M - 1, M, 128, M, 0, wait=first_wait if ki == 0 else None))
-            ins[32], ins[33] = FP8, 0
+            ins = bytearray(n.ldweights(stat(k) + (2 if sdt == BF else 1) * (M - 1), M, 128, M, 0,
+                                        wait=kwait[ki] if kwait else (first_wait if ki == 0 else None)))
+            ins[32], ins[33] = sdt, 0
             P.pe += ins
             last_k_of_chunk = k == ch["k0"] + ch["kc"] - 1
             for j, (c0, nc) in enumerate(runs):
@@ -206,17 +318,40 @@ class Ctx:
                 jn = ch["i"] + R.R
                 if jn < len(R.chunks):
                     P.pool_items += R.dma(R.chunks[jn], wait=(n.SEM_PE, P.c["pe"]))
-        a = P.act_op(B[banks[0]], dst_row, ncols, n.F_COPY, nch=M, wait=(n.SEM_PE, P.c["pe"]), scale_ptr=qs)
+        w_evac = (n.SEM_PE, P.c["pe"])
+        if post is not None:          # e.g. the row-scale chain of rms_b_scale: PE / ACT / Pool work queued behind the matmuls
+            post()
+        a = P.act_op(B[banks[0]], dst_row, ncols, n.F_COPY, nch=M, wait=w_evac,
+                     **({} if qs is None else {"scale_ptr": qs}))
         for j in range(len(runs)):
             bk.read(banks[j], n.SEM_ACT, a)
         return a
 
-    def allreduce(self, src, dst, k, wait, nt):
-        rb = 4 * nt * M
+    def ar_out(self, src, k, wait, t0, ntp, nt, b16=False):
+        """tiles t0 .. t0+ntp-1 of all-reduce k's payload ([128, nt * M] at src): SB -> the collective's send buffer."""
+        es = 2 if b16 else 4
+        self.P.pool_items += n.dma(CC_OUT, n.sbuf(src + es * M * t0), (n.PART_STRIDE, 1, 128, 1),
+                                   cc.vaddr(self.VV0 + 2 * k, es * M * t0), (es * nt * M, 1, 128, 1), es * ntp * M,
+                                   wait=wait)
+        self.cc_out += 1
+
+    def ar_run(self, dst, k, nt, b16=False):
+        """the collective (behind every send-buffer DMA issued so far) and the receive-buffer -> SB DMA."""
+        rb = (2 if b16 else 4) * nt * M
+        b_ = cc.allreduce(cc.vaddr(self.VV0 + 2 * k), cc.vaddr(self.VV0 + 2 * k + 1), 128 * nt * M,
+                          upd=cc.CC_SEM + k, wait=(CC_OUT, 16 * self.cc_out),
+                          dtype=cc.DT_BF16 if b16 else cc.DT_F32)
+        b_ += n.dma(CC_IN, cc.vaddr(self.VV0 + 2 * k + 1), (rb, 1, 128, 1), n.sbuf(dst), (n.PART_STRIDE, 1, 128, 1),
+                    rb, wait=(cc.CC_SEM + k, 1))
+        self.P.pool_items += b_
+
+    def allreduce(self, src, dst, k, wait, nt, b16=False):
+        rb = (2 if b16 else 4) * nt * M
+        self.cc_out += 1
         b_ = n.dma(CC_OUT, n.sbuf(src), (n.PART_STRIDE, 1, 128, 1), cc.vaddr(self.VV0 + 2 * k), (rb, 1, 128, 1), rb,
                    wait=wait)
         b_ += cc.allreduce(cc.vaddr(self.VV0 + 2 * k), cc.vaddr(self.VV0 + 2 * k + 1), 128 * nt * M,
-                           upd=cc.CC_SEM + k, wait=(CC_OUT, 16 * (k + 1)))
+                           upd=cc.CC_SEM + k, wait=(CC_OUT, 16 * (k + 1)), dtype=cc.DT_BF16 if b16 else cc.DT_F32)
         b_ += n.dma(CC_IN, cc.vaddr(self.VV0 + 2 * k + 1), (rb, 1, 128, 1), n.sbuf(dst), (n.PART_STRIDE, 1, 128, 1),
                     rb, wait=(cc.CC_SEM + k, 1))
         self.P.pool_items += b_
@@ -512,7 +647,8 @@ def _finish_pool(X, c, names, sh, idx, consts, outs, out_dmas, a_end, dbg, load_
 
 def emit(outdir, c: Cfg, kind, name, dbg=()):
     streams, sp_dma, info = (build_attn if kind == "attn" else build_mlp)(c, dbg)
-    assert max(len(v) for v in streams.values()) // 64 <= 65536
+    import stream_check
+    stream_check.assert_caps(streams, "prefill_stream")
     outs = info["outs"] + ([(128, sum(nf for _, nf in dbg))] if dbg else [])
     nb = 4 * 128 * c.KT * M
     ccd = {"vvars": [(f"{name}_cc{i}", i * ((nb + 4095) // 4096 * 4096), nb) for i in range(2)], "groups": [[0, 1]]}
@@ -591,6 +727,10 @@ import os as _os
 GCP = int(_os.environ.get('PF_GCP', 1536))      # pipelined MLP column group (double-buffered g / u / a8)
 
 
+def DH2_ok():
+    return int(_os.environ.get("PF_DH2", "1024")) > 0
+
+
 def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
     """K consecutive layers (attention half + MLP half each) in one graph; layer l+1
     reads layer l's y^T in place, h1 never leaves SB. Outputs: y rows of the last layer,
@@ -607,6 +747,19 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
                ("wsq", 4 * NTq), ("wso", 4 * KT), ("gw1", 4 * KT), ("wsg", 4 * c.FT), ("wsu", 4 * c.FT),
                ("wsd", 4 * KT), ("gw2", 4 * KT), ("cs", 4 * 2 * M)] + QREGS
     assert 4 * NG * M <= 4 * NTq * M
+    G16 = c.gin16
+    if not (c.kv8 and pipe and mlp and DH2_ok()):      # test builds (attention only, unpipelined MLP): the plain path
+        c.gin16, c.ar16, c.csa, c.arsplit, c.rmsa = set(), False, 0, False, False
+        G16 = c.gin16
+    assert not c.rmsa or {"q", "h"} <= G16
+    # bf16 GEMM input tiles: xn16 / hn16 in the quantise scratch (absn: no quantise chain any more), the down-proj
+    # input (double-buffered, 2 x NGP tiles) over xq8 | o8 | a8 (contiguous; dead codes regions)
+    regions += [("xn16", "absn+0"), ("hn16", f"absn+{2 * KT * M}"), ("a16", "xq8+0")]
+    # bf16 all-reduce payloads: the o-proj result next to the cache-append sources in the xn arena (below the o tiles),
+    # the down-proj result in the quantise scratch
+    regions += [("Po16", "xn+2048"), ("dn16", "absn+0")]
+    assert 2048 + 2 * KT * M <= 4 * (KT - NQ) * M
+    assert 2 * 2 * NGP * M <= KT * M + NQ * M + NG * M and 4 * NGP * M <= 2 * KT * M
     top = [("x", 4 * H), ("ones", 512), ("rot", 512), ("mask", 512)]
     if c.kv8:
         import prefill_kv8 as k8m
@@ -670,21 +823,36 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
         else:
             ext_x = None
         P.pe_wait(SD["const"], CW0 + CWl * (l + 1))
-        d_xn = X.rms(L["xT"], L["xn"], L["gw1"], KT, 1, ext_x)
-        a_q, s_q = X.quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, reg="qs3")
-        if l > 0 and not c.kv8:
-            P.pe_wait(SD["kvo"], 32 * l)          # the previous layer's K/V rows have left PT / vnew
-        a_r = X.proj_rows(f"wcat#{l}", list(range(KT)), 0, c.NC, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7],
-                          (n.SEM_ACT, a_q), s_q, L["rowbuf"])
-        a_P = X.to_tiles(L["rowbuf"], NTq, L["PT"], 0, first_wait=(n.SEM_ACT, a_r))
-        X.colscale(L["PT"], L["wsq"], NTq, (n.SEM_ACT, a_P))
-        d_pt = ve.n
+        if "q" in G16 and c.rmsa:
+            acts, d_sq = X.rms_b_pre(L["xT"], L["gw1"], KT, (ext_x, (SD["const"], CW0 + CWl * (l + 1))), L["xn16"])
+            a_r = X.proj_rows(f"wcat#{l}", list(range(KT)), 0, c.NC, lambda k: L["xn16"] + 2 * M * k,
+                              [2, 3, 4, 5, 6, 7], None, L["qs3"], L["rowbuf"], sdt=BF,
+                              kwait=[(n.SEM_ACT, a) for a in acts],
+                              post=lambda d_sq=d_sq: X.rms_b_scale(KT, 1, "qs3", d_sq))
+        elif "q" in G16:
+            d_xn = X.rms(L["xT"], L["xn"], L["gw1"], KT, 1, ext_x, dst16=L["xn16"])
+            a_r = X.proj_rows(f"wcat#{l}", list(range(KT)), 0, c.NC, lambda k: L["xn16"] + 2 * M * k,
+                              [2, 3, 4, 5, 6, 7], (n.SEM_DVE, d_xn), None, L["rowbuf"], sdt=BF)
+        else:
+            d_xn = X.rms(L["xT"], L["xn"], L["gw1"], KT, 1, ext_x)
+            a_q, s_q = X.quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, reg="qs3")
+            if l > 0 and not c.kv8:
+                P.pe_wait(SD["kvo"], 32 * l)          # the previous layer's K/V rows have left PT / vnew
+            a_r = X.proj_rows(f"wcat#{l}", list(range(KT)), 0, c.NC, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7],
+                              (n.SEM_ACT, a_q), s_q, L["rowbuf"])
+        if c.csa:           # the q/k/v column scales on the ACT copy of the transposed tiles
+            a_P = X.to_tiles(L["rowbuf"], NTq, L["PT"], 0, first_wait=(n.SEM_ACT, a_r), ws=L["wsq"])
+            w_pt = (n.SEM_ACT, a_P)
+        else:
+            a_P = X.to_tiles(L["rowbuf"], NTq, L["PT"], 0, first_wait=(n.SEM_ACT, a_r))
+            X.colscale(L["PT"], L["wsq"], NTq, (n.SEM_ACT, a_P))
+            w_pt = (n.SEM_DVE, ve.n)
         a_rot = None
         for w0 in range(0, RT, 4):
             bi = 1 if (w0 // 4) % 2 == 0 else 0
             bk.claim(bi)
             for t in range(w0, min(RT, w0 + 4)):
-                c_rot = P.pe_group([(L["rot"] + 0x1FC, tile(L["PT"], t))], (n.SEM_DVE, d_pt) if t == 0 else None,
+                c_rot = P.pe_group([(L["rot"] + 0x1FC, tile(L["PT"], t))], w_pt if t == 0 else None,
                                    128, 128, M, B[bi] + 4 * M * (t - w0), M, 3, False,
                                    signal=t == min(RT, w0 + 4) - 1)
             a_rot = P.act_op(B[bi], tile(L["PTr"], w0), (min(RT, w0 + 4) - w0) * M, n.F_COPY,
@@ -757,17 +925,39 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
                 ve.op(n.tensor_tensor, B[ob_] + 512, L["rsum"], tile(L["o"], h), M, n.ALU_MUL)
                 bk.read(ob_, n.SEM_DVE, ve.n)
         d_o = ve.n
-        a_q, s_o = X.quantize(L["o"], NQ, L["o8"], (n.SEM_ACT, k8st["o_act"]) if c.kv8 else (n.SEM_DVE, d_o), 1,
-                              reg="qs2")
+        if "o" in G16:        # the o tiles are bf16 (written by the attention's last ACT copy per head)
+            a_q, s_o, ost, osd = k8st["o_act"], None, (lambda h_: L["o"] + 2 * M * h_), BF
+        else:
+            a_q, s_o = X.quantize(L["o"], NQ, L["o8"], (n.SEM_ACT, k8st["o_act"]) if c.kv8 else (n.SEM_DVE, d_o), 1,
+                                  reg="qs2")
+            ost, osd = (lambda h_: L["o8"] + M * h_), FP8
         a_last = None
         for g0 in range(0, H, GC):
             nc_ = min(GC, H - g0)
-            a_r = X.proj_rows(f"wo#{l}", list(range(NQ)), g0, nc_, lambda h_: L["o8"] + M * h_, [2, 3, 4, 5, 6, 7],
-                              (n.SEM_ACT, a_q) if g0 == 0 else None, s_o, L["rowbuf"])
-            a_last = X.to_tiles(L["rowbuf"], nc_ // 128, tile(L["Po"], g0 // 128), 0, first_wait=(n.SEM_ACT, a_r))
-        X.colscale(L["Po"], L["wso"], KT, (n.SEM_ACT, a_last))
-        X.allreduce(L["Po"], L["Po"], 2 * l, (n.SEM_DVE, ve.n), KT)
-        ve.op(n.tensor_tensor, L["Po"], L["xT"], L["xT"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 1)))
+            a_r = X.proj_rows(f"wo#{l}", list(range(NQ)), g0, nc_, ost, [2, 3, 4, 5, 6, 7],
+                              (n.SEM_ACT, a_q) if g0 == 0 else None, s_o, L["rowbuf"], sdt=osd)
+            if c.csa:       # column scale (and the bf16 cast of the all-reduce payload) on the ACT copy
+                pay = L["Po16"] if c.ar16 else L["Po"]
+                a_last = X.to_tiles(L["rowbuf"], nc_ // 128, pay + (2 if c.ar16 else 4) * M * (g0 // 128), 0,
+                                    first_wait=(n.SEM_ACT, a_r), ws=L["wso"] + 4 * (g0 // 128),
+                                    odt=BF if c.ar16 else None)
+                if c.arsplit:
+                    X.ar_out(pay, 2 * l, (n.SEM_ACT, a_last), g0 // 128, nc_ // 128, KT, c.ar16)
+            else:
+                a_last = X.to_tiles(L["rowbuf"], nc_ // 128, tile(L["Po"], g0 // 128), 0, first_wait=(n.SEM_ACT, a_r))
+        if c.csa:
+            if not c.arsplit:
+                X.ar_out(pay, 2 * l, (n.SEM_ACT, a_last), 0, KT, KT, c.ar16)
+            X.ar_run(pay, 2 * l, KT, c.ar16)
+            X.resadd(pay, L["xT"], KT, (CC_IN, 16 * (2 * l + 1)), s16=c.ar16)
+        elif c.ar16:
+            X.colscale(L["Po"], L["wso"], KT, (n.SEM_ACT, a_last), dst16=L["Po16"])
+            X.allreduce(L["Po16"], L["Po16"], 2 * l, (n.SEM_DVE, ve.n), KT, b16=True)
+            X.resadd(L["Po16"], L["xT"], KT, (CC_IN, 16 * (2 * l + 1)), s16=True)
+        else:
+            X.colscale(L["Po"], L["wso"], KT, (n.SEM_ACT, a_last))
+            X.allreduce(L["Po"], L["Po"], 2 * l, (n.SEM_DVE, ve.n), KT)
+            ve.op(n.tensor_tensor, L["Po"], L["xT"], L["xT"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 1)))
         # ---------------- MLP half (input h1^T in xT)
         if not mlp:
             d_y = ve.n
@@ -775,49 +965,87 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
             dys.append(d_y)
             continue
         # kv8: the cache-write DMAs read xn-arena buffers that hn overwrites
-        d_hn = X.rms(L["xT"], L["hn"], L["gw2"], KT, 1, (SD["kvo"], 16 * k8st["nw"] * (l + 1)) if c.kv8 else None)
-        a_q, s_h = X.quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 1, reg="qs0")
+        HD16 = "h" in G16
+        ext_h = (SD["kvo"], 16 * k8st["nw"] * (l + 1)) if c.kv8 else None
+        g0_kw = {}
+        if HD16 and c.rmsa:
+            acts, d_sq = X.rms_b_pre(L["xT"], L["gw2"], KT, (ext_h,), L["hn16"])
+            w_h, s_h, hst, hsd = None, L["qs0"], (lambda k: L["hn16"] + 2 * M * k), BF
+            g0_kw = dict(kwait=[(n.SEM_ACT, a) for a in acts], post=lambda d_sq=d_sq: X.rms_b_scale(KT, 6, "qs0", d_sq))
+        elif HD16:
+            d_hn = X.rms(L["xT"], L["hn"], L["gw2"], KT, 1, ext_h, dst16=L["hn16"])
+            w_h, s_h, hst, hsd = (n.SEM_DVE, d_hn), None, (lambda k: L["hn16"] + 2 * M * k), BF
+        else:
+            d_hn = X.rms(L["xT"], L["hn"], L["gw2"], KT, 1, ext_h)
+            a_q, s_h = X.quantize(L["hn"], KT, L["hn8"], (n.SEM_DVE, d_hn), 1, reg="qs0")
+            w_h, hst, hsd = (n.SEM_ACT, a_q), (lambda k: L["hn8"] + M * k), FP8
         gbuf = lambda gi: L["g"] + (4 * NGP * M if pipe else 0) * (gi % 2)
         ubuf = lambda gi: L["u"] + (4 * NGP * M if pipe else 0) * (gi % 2)
-        abuf = lambda gi: L["a8"] + (NGP * M if pipe else 0) * (gi % 2)
+        abuf = (lambda gi: L["a16"] + 2 * NGP * M * (gi % 2)) if HD16 else \
+            (lambda gi: L["a8"] + (NGP * M if pipe else 0) * (gi % 2))
+        aes, asd = (2, BF) if HD16 else (1, FP8)
 
         def stage_g(gi, first_wait):
             g0, ng = groups[gi]
             nt = ng // 128
-            ag = X.proj_rows(f"wg#{l}", list(range(KT)), g0, ng, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5],
-                             first_wait, s_h, L["rowbuf"])
-            return X.to_tiles(L["rowbuf"], nt, gbuf(gi), 6, first_wait=(n.SEM_ACT, ag))
+            ag = X.proj_rows(f"wg#{l}", list(range(KT)), g0, ng, hst, [0, 1, 2, 3, 4, 5],
+                             first_wait, s_h, L["rowbuf"], sdt=hsd, **(g0_kw if gi == 0 else {}))
+            return X.to_tiles(L["rowbuf"], nt, gbuf(gi), 6, first_wait=(n.SEM_ACT, ag),
+                              ws=L["wsg"] + 4 * (g0 // 128) if c.csa >= 2 else None)
 
         def stage_u(gi):
             g0, ng = groups[gi]
             nt = ng // 128
-            au = X.proj_rows(f"wu#{l}", list(range(KT)), g0, ng, lambda k: L["hn8"] + M * k, [0, 1, 2, 3, 4, 5],
-                             None, s_h, L["rowbuf"])
-            return X.to_tiles(L["rowbuf"], nt, ubuf(gi), 7, first_wait=(n.SEM_ACT, au))
+            au = X.proj_rows(f"wu#{l}", list(range(KT)), g0, ng, hst, [0, 1, 2, 3, 4, 5],
+                             None, s_h, L["rowbuf"], sdt=hsd)
+            return X.to_tiles(L["rowbuf"], nt, ubuf(gi), 7, first_wait=(n.SEM_ACT, au),
+                              ws=L["wsu"] + 4 * (g0 // 128) if c.csa >= 2 else None)
 
         def stage_a(gi, first_wait):
             ag = stage_g(gi, first_wait)
             return ag, stage_u(gi)
 
-        a_gu = stage_a(0, (n.SEM_ACT, a_q))
+        a_gu = stage_a(0, w_h)
         first = True
+        dn_pay = L["dn16"] if c.ar16 else L["dn"]
+        dn_es = 2 if c.ar16 else 4
+        dn_pend = []
+
+        def dn_part(h0, nc_, d_acc):
+            a = X.to_tiles(L["dnr"] + 4 * h0, nc_ // 128, dn_pay + dn_es * M * (h0 // 128), 6,
+                           first_wait=(n.SEM_DVE, d_acc), ws=L["wsd"] + 4 * (h0 // 128), odt=BF if c.ar16 else None)
+            X.ar_out(dn_pay, 2 * l + 1, (n.SEM_ACT, a), h0 // 128, nc_ // 128, KT, c.ar16)
         for gi, (g0, ng) in enumerate(groups):
             nt = ng // 128
             # B(g), part 1: column scales and tanh (ACT) ahead of A(g+1) in the ACT queue
-            X.colscale(gbuf(gi), L["wsg"] + 4 * (g0 // 128), nt, (n.SEM_ACT, a_gu[0]))
-            X.colscale(ubuf(gi), L["wsu"] + 4 * (g0 // 128), nt, (n.SEM_ACT, a_gu[1]))
+            if c.csa >= 2:      # g / u are scaled by their ACT copies (in order before the tanh in the ACT queue);
+                w_th = (n.SEM_DVE, ve.n) if ve.n else None      # the tanh keeps the later ACT copies behind the DVE so far
+            else:
+                X.colscale(gbuf(gi), L["wsg"] + 4 * (g0 // 128), nt, (n.SEM_ACT, a_gu[0]))
+                X.colscale(ubuf(gi), L["wsu"] + 4 * (g0 // 128), nt, (n.SEM_ACT, a_gu[1]))
+                w_th = (n.SEM_DVE, ve.n)
             # tanh temp after the quant scratch (absn[0 : nt*M]): ACT has no interlock between
             # g's fp8 cast (reads the scratch) and g+1's tanh
-            th = L["absn"] + 4 * NGP * M
-            a_th = P.act_op(gbuf(gi), th, nt * M, n.F_TANH, wait=(n.SEM_DVE, ve.n), scale=0.5)
+            th = L["absn"] + (0 if HD16 else 4 * NGP * M)
+            a_th = P.act_op(gbuf(gi), th, nt * M, n.F_TANH, wait=w_th, scale=0.5)
             if pipe and gi + 1 < len(groups):
                 ng_ = stage_g(gi + 1, None)          # A(g+1): PE matmuls overlap the DVE chain of g
             # B(g), part 2: silu * up, per-(row, group) quant
             ve.op(n.ts, th, th, nt * M, n.ALU_ADD, 1.0, n.ALU_MUL, 0.5, ext=(n.SEM_ACT, a_th))
             ve.op(n.tensor_tensor, th, gbuf(gi), th, nt * M, n.ALU_MUL)
-            ve.op(n.tensor_tensor, th, ubuf(gi), ubuf(gi), nt * M, n.ALU_MUL)
-            a_qa, s_a = X.quantize(ubuf(gi), nt, abuf(gi), (n.SEM_DVE, ve.n), 7 if not pipe else 5,
-                                   reg=f"qs{1 + gi % 2}")
+            if HD16:          # silu(g) u straight into the bf16 down-proj input tiles
+                def op_a(wait=None, upd=None, gi=gi, nt=nt):
+                    b_ = bytearray(tt3(th, flat(nt * M), ubuf(gi), flat(nt * M), abuf(gi), flat(nt * M), n.ALU_MUL,
+                                       wait, upd))
+                    b_[13] = BF
+                    return bytes(b_)
+                ve.op(op_a)
+                w_a, s_a = (n.SEM_DVE, ve.n), None
+            else:
+                ve.op(n.tensor_tensor, th, ubuf(gi), ubuf(gi), nt * M, n.ALU_MUL)
+                a_qa, s_a = X.quantize(ubuf(gi), nt, abuf(gi), (n.SEM_DVE, ve.n), 7 if not pipe else 5,
+                                       reg=f"qs{1 + gi % 2}")
+                w_a = (n.SEM_ACT, a_qa)
             if pipe and gi + 1 < len(groups):
                 nxt = (ng_, stage_u(gi + 1))         # the up projection after the quantisation chain in the PE / ACT queues
             # C(g): down partial
@@ -829,9 +1057,10 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
                     rbh = L["rowbuf"] + 4 * DH2 * (hh % DNS)
                     if dacc[hh % DNS]:
                         P.pe_wait(n.SEM_DVE, dacc[hh % DNS])
-                    a_d = X.proj_rows(f"wd#{l}", list(range(k0, k0 + nt)), h0, nc_, lambda k: abuf(gi) + M * (k - k0),
-                                      dbanks[hh % DNS], (n.SEM_ACT, a_qa) if hh == 0 else None, s_a,
-                                      rbh)
+                    a_d = X.proj_rows(f"wd#{l}", list(range(k0, k0 + nt)), h0, nc_,
+                                      lambda k: abuf(gi) + aes * M * (k - k0),
+                                      dbanks[hh % DNS], w_a if hh == 0 else None, s_a,
+                                      rbh, sdt=asd)
                     if first:
                         ve.op(n.ts, rbh, L["dnr"] + 4 * h0, nc_, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0,
                               ext=(n.SEM_ACT, a_d))
@@ -839,6 +1068,14 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
                         ve.op(n.tensor_tensor, rbh, L["dnr"] + 4 * h0, L["dnr"] + 4 * h0, nc_, n.ALU_ADD,
                               ext=(n.SEM_ACT, a_d))
                     dacc[hh % DNS] = ve.n
+                    if c.arsplit and gi == len(groups) - 1:
+                        # last group: the columns of this pass are final after the accumulate -> transpose + column
+                        # scale (ACT) + send-buffer DMA of the part, queued on the PE behind the NEXT pass's matmuls
+                        dn_pend.append((h0, nc_, ve.n))
+                        if len(dn_pend) > 1:
+                            dn_part(*dn_pend.pop(0))
+                while c.arsplit and gi == len(groups) - 1 and dn_pend:
+                    dn_part(*dn_pend.pop(0))
                 first = False
                 if not pipe and gi + 1 < len(groups):
                     nxt = stage_a(gi + 1, None)
@@ -846,8 +1083,9 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
                     a_gu = nxt
                 continue
             for hh, h0 in enumerate(range(0, H, DH)):
-                a_d = X.proj_rows(f"wd#{l}", list(range(k0, k0 + nt)), h0, DH, lambda k: abuf(gi) + M * (k - k0),
-                                  [0, 1, 2, 3, 4], (n.SEM_ACT, a_qa) if hh == 0 else None, s_a, L["rowbuf"])
+                a_d = X.proj_rows(f"wd#{l}", list(range(k0, k0 + nt)), h0, DH,
+                                  lambda k: abuf(gi) + aes * M * (k - k0),
+                                  [0, 1, 2, 3, 4], w_a if hh == 0 else None, s_a, L["rowbuf"], sdt=asd)
                 if first:
                     ve.op(n.ts, L["rowbuf"], L["dnr"] + 4 * h0, DH, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0,
                           ext=(n.SEM_ACT, a_d))
@@ -860,10 +1098,26 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
                 nxt = stage_a(gi + 1, None)
             if gi + 1 < len(groups):
                 a_gu = nxt
+        if c.csa:
+            if not c.arsplit:
+                a_dn = X.to_tiles(L["dnr"], KT, dn_pay, 0, first_wait=(n.SEM_DVE, ve.n), ws=L["wsd"],
+                                  odt=BF if c.ar16 else None)
+                X.ar_out(dn_pay, 2 * l + 1, (n.SEM_ACT, a_dn), 0, KT, KT, c.ar16)
+            X.ar_run(dn_pay, 2 * l + 1, KT, c.ar16)
+            X.resadd(dn_pay, L["xT"], KT, (CC_IN, 16 * (2 * l + 2)), s16=c.ar16)
+            d_y = ve.n
+            segs.append(len(P.pool_items))
+            dys.append(d_y)
+            continue
         a_dn = X.to_tiles(L["dnr"], KT, L["dn"], 0, first_wait=(n.SEM_DVE, ve.n))
-        X.colscale(L["dn"], L["wsd"], KT, (n.SEM_ACT, a_dn))
-        X.allreduce(L["dn"], L["dn"], 2 * l + 1, (n.SEM_DVE, ve.n), KT)
-        ve.op(n.tensor_tensor, L["dn"], L["xT"], L["xT"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 2)))
+        if c.ar16:
+            X.colscale(L["dn"], L["wsd"], KT, (n.SEM_ACT, a_dn), dst16=L["dn16"])
+            X.allreduce(L["dn16"], L["dn16"], 2 * l + 1, (n.SEM_DVE, ve.n), KT, b16=True)
+            X.resadd(L["dn16"], L["xT"], KT, (CC_IN, 16 * (2 * l + 2)), s16=True)
+        else:
+            X.colscale(L["dn"], L["wsd"], KT, (n.SEM_ACT, a_dn))
+            X.allreduce(L["dn"], L["dn"], 2 * l + 1, (n.SEM_DVE, ve.n), KT)
+            ve.op(n.tensor_tensor, L["dn"], L["xT"], L["xT"], KT * M, n.ALU_ADD, ext=(CC_IN, 16 * (2 * l + 2)))
         d_y = ve.n
         segs.append(len(P.pool_items))
         dys.append(d_y)
@@ -907,7 +1161,8 @@ def build_layers(c: Cfg, K: int, dbg=(), pipe=True, mlp=True):
 
 def emit_layers(outdir, c: Cfg, K, name, dbg=(), mlp=True):
     streams, sp_dma, info = build_layers(c, K, dbg, mlp=mlp)
-    assert max(len(v) for v in streams.values()) // 64 <= 65536, {k: len(v) // 64 for k, v in streams.items()}
+    import stream_check
+    stream_check.assert_caps(streams, "prefill_stream")
     outs = info["outs"] + ([(128, sum(nf for _, nf in dbg))] if dbg else [])
     nb = 4 * 128 * c.KT * M
     ccd = {"vvars": [(f"{name}_cc{i}", (i % 4) * ((nb + 4095) // 4096 * 4096), nb) for i in range(4 * K)],

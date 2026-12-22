@@ -1,0 +1,361 @@
+  100.84 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=3 setter=0   
+  102.66 ?      ACTIVATE           0.27  S[5] (Tensor)>=12 S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x2000800[1,1,1][160,1,1] dst=fp32@
+  102.86 ?      ACTIVATE           0.18  S[24] (qSyncSpillReload0)>=16 S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x2fe00[1,1,1][128,1,1]
+  103.01 ?      TENSOR_SCALAR      0.22  S[4] (Scalar)>=5 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION src=fp32@0
+  103.26 ?      TENSOR_TENSOR      0.50  S[6] (Vector)>=8 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x5540[1,1,1][160,1,1] src1=fp32@0x5040[1,1,1]
+  103.79 ?      TENSOR_TENSOR      0.50  S[6] (Vector)>=9 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x5840[1,1,1][160,1,1] src1=fp32@0x52c0[1,1,1]
+  104.32 ?      TENSOR_TENSOR      0.50  S[6] (Vector)>=10 S[6] (Vector)++@complete op=ADD src0=fp32@0x5ac0[1,1,1][160,1,1] src1=fp32@0x5d40[1,1,1][160
+  104.80 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=11 setter=0   
+  104.88 PE   burst    0.37 us,    8 LW/MM, busy   1.13
+  105.34 ?      TENSOR_SCALAR      0.22  S[5] (Tensor)>=13 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION src=fp32@
+  105.59 ?      TENSOR_SCALAR      0.39  S[6] (Vector)>=12 S[6] (Vector)++@complete ops=MULTIPLY,BYPASS imm=-1,0 imm_src=INSTRUCTION,INSTRUCTION src=fp
+  106.01 ?      TENSOR_TENSOR      0.41  S[6] (Vector)>=13 S[6] (Vector)++@complete op=MAX src0=fp32@0x2001000[1,1,1][256,1,1] src1=fp32@0x11b00[1,1,1]
+  106.45 ?      TENSOR_REDUCE      0.30  S[6] (Vector)>=14 S[6] (Vector)++@complete op=MAX dim=X src=fp32@0x11b00[1,1,1,1][128,1,1,1] dst=fp32@0x11f00[
+  106.78 ?      TENSOR_REDUCE      0.30  S[6] (Vector)>=15 S[6] (Vector)++@complete op=MAX dim=X src=fp32@0x11d00[1,1,1,1][128,1,1,1] dst=fp32@0x11f04[
+  107.12 ?      TENSOR_SCALAR      0.19  S[6] (Vector)>=16 S[6] (Vector)++@complete ops=MULTIPLY,MAX imm=0.004464286,0.00000000000000000000000000000000
+  107.34 ?      RECIPROCAL         0.20  S[6] (Vector)>=17 S[6] (Vector)++@complete src=fp32@0x11f40[1,1,1,1][2,1,1,1] dst=fp32@0x11f80[1,1,1,1][2,1,1,
+  107.56 ?      TENSOR_SCALAR      0.19  S[6] (Vector)>=18 S[6] (Vector)++@complete ops=MULTIPLY,BYPASS imm=-1,0 imm_src=INSTRUCTION,INSTRUCTION src=fp
+  107.78 ?      TENSOR_TENSOR      0.30  S[6] (Vector)>=19 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2001000[1,1,1][128,1,1] src1=fp32@0x11f80[0
+  108.11 ?      TENSOR_TENSOR      0.30  S[6] (Vector)>=20 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2001200[1,1,1][128,1,1] src1=fp32@0x11f84[0
+  108.33 ?      TENSOR_SCALAR      0.10  S[10] (qGpSimdDynamic)>=192 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION
+  108.38 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=21 setter=0   
+  108.39 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee60[1,1][1,1] data=$R[61] 
+  108.46 ?      TENSOR_TENSOR      1.35  S[6] (Vector)>=22 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x5fc0[8,0,1][16,4,8] src1=fp32@0x15600[1,16,
+  108.66 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[61] src1=0 dst=$R[61] 
+  108.71 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[61] src1=1048064 dst=$R[61] 
+  109.46 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee80[1,1][1,1] data=$R[62] 
+  109.73 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[62] src1=0 dst=$R[62] 
+  109.78 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[62] src1=8188 dst=$R[62] 
+  110.42 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000eea0[1,1][1,1] data=$R[63] 
+  110.44 ?      DMA_DIRECT2D       0.00  S[6] (Vector)>=21 semaphore=13 sem_increment=16  src_elem_size=1 dst_elem_size=1 src_pattern=[1,2097152][128,4
+  110.69 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[63] src1=0 dst=$R[63] 
+  110.74 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[63] src1=32752 dst=$R[63] 
+  111.37 ?      TENSOR_LOAD        0.44   addr=int32@0xfffc000ee44[1,1][1,1] data=$R[60] 
+  111.56 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=128 dst_elem_size=128 src_pattern=[262144,2097152][1,4] dst_patt
+  111.84 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[60] src1=1048576 dst=$R[60] 
+  111.89 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[60] src1=1835519 dst=$R[60] 
+  112.44 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  112.53 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee64[1,1][1,1] data=$R[61] 
+  112.80 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[61] src1=1048576 dst=$R[61] 
+  112.85 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[61] src1=2096640 dst=$R[61] 
+  113.32 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  113.47 ?      TENSOR_LOAD        0.23   addr=int32@0xfffc000ee84[1,1][1,1] data=$R[62] 
+  113.73 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[62] src1=32768 dst=$R[62] 
+  113.79 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[62] src1=40956 dst=$R[62] 
+  114.41 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000eea4[1,1][1,1] data=$R[63] 
+  114.68 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[63] src1=32768 dst=$R[63] 
+  114.73 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[63] src1=65520 dst=$R[63] 
+  115.36 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee48[1,1][1,1] data=$R[60] 
+  115.62 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[60] src1=2097152 dst=$R[60] 
+  115.67 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[60] src1=2884095 dst=$R[60] 
+  115.68 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=1 dst_elem_size=1 src_pattern=[1,2097152][128,4] dst_pattern=[20
+  116.32 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee68[1,1][1,1] data=$R[61] 
+  116.61 ?      ALU_OP             0.05   op=MAX dtype=int32 src0=$R[61] src1=2097152 dst=$R[61] 
+  116.71 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[61] src1=3145216 dst=$R[61] 
+  117.47 ?      TENSOR_LOAD        0.36   addr=int32@0xfffc000ee88[1,1][1,1] data=$R[62] 
+  117.51 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=128 dst_elem_size=128 src_pattern=[262144,2097152][1,4] dst_patt
+  117.86 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[62] src1=65536 dst=$R[62] 
+  117.91 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[62] src1=73724 dst=$R[62] 
+  118.48 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  118.53 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000eea8[1,1][1,1] data=$R[63] 
+  118.80 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[63] src1=65536 dst=$R[63] 
+  118.85 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[63] src1=98288 dst=$R[63] 
+  119.45 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  119.48 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee4c[1,1][1,1] data=$R[60] 
+  119.74 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[60] src1=3145728 dst=$R[60] 
+  119.79 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[60] src1=3932671 dst=$R[60] 
+  120.44 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee6c[1,1][1,1] data=$R[61] 
+  120.62 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=1 dst_elem_size=1 src_pattern=[1,2097152][128,4] dst_pattern=[20
+  120.70 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[61] src1=3145728 dst=$R[61] 
+  120.75 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[61] src1=4193792 dst=$R[61] 
+  121.38 ?      TENSOR_LOAD        0.40   addr=int32@0xfffc000ee8c[1,1][1,1] data=$R[62] 
+  121.63 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=128 dst_elem_size=128 src_pattern=[262144,2097152][1,4] dst_patt
+  121.80 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[62] src1=98304 dst=$R[62] 
+  121.85 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[62] src1=106492 dst=$R[62] 
+  122.48 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000eeac[1,1][1,1] data=$R[63] 
+  122.74 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[63] src1=98304 dst=$R[63] 
+  122.79 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[63] src1=131056 dst=$R[63] 
+  122.85 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  123.42 ?      TENSOR_LOAD        0.23   addr=int32@0xfffc000ee50[1,1][1,1] data=$R[60] 
+  123.68 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[60] src1=4194304 dst=$R[60] 
+  123.73 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[60] src1=4981247 dst=$R[60] 
+  124.38 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee70[1,1][1,1] data=$R[61] 
+  124.47 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  124.64 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[61] src1=4194304 dst=$R[61] 
+  124.70 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[61] src1=5242368 dst=$R[61] 
+  125.32 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee90[1,1][1,1] data=$R[62] 
+  125.59 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[62] src1=131072 dst=$R[62] 
+  125.64 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[62] src1=139260 dst=$R[62] 
+  126.27 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000eeb0[1,1][1,1] data=$R[63] 
+  126.53 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[63] src1=131072 dst=$R[63] 
+  126.58 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[63] src1=163824 dst=$R[63] 
+  127.02 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=1 dst_elem_size=1 src_pattern=[1,2097152][128,4] dst_pattern=[20
+  127.21 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee54[1,1][1,1] data=$R[60] 
+  127.47 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[60] src1=5242880 dst=$R[60] 
+  127.52 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[60] src1=6029823 dst=$R[60] 
+  128.00 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=128 dst_elem_size=128 src_pattern=[262144,2097152][1,4] dst_patt
+  128.17 ?      TENSOR_LOAD        0.34   addr=int32@0xfffc000ee74[1,1][1,1] data=$R[61] 
+  128.53 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[61] src1=5242880 dst=$R[61] 
+  128.59 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[61] src1=6290944 dst=$R[61] 
+  129.21 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee94[1,1][1,1] data=$R[62] 
+  129.32 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  129.47 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[62] src1=163840 dst=$R[62] 
+  129.53 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[62] src1=172028 dst=$R[62] 
+  130.15 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000eeb4[1,1][1,1] data=$R[63] 
+  130.42 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[63] src1=163840 dst=$R[63] 
+  130.47 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[63] src1=196592 dst=$R[63] 
+  131.00 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  131.09 ?      TENSOR_LOAD        0.23   addr=int32@0xfffc000ee58[1,1][1,1] data=$R[60] 
+  131.36 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[60] src1=6291456 dst=$R[60] 
+  131.41 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[60] src1=7078399 dst=$R[60] 
+  132.05 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee78[1,1][1,1] data=$R[61] 
+  132.21 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=1 dst_elem_size=1 src_pattern=[1,2097152][128,4] dst_pattern=[20
+  132.32 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[61] src1=6291456 dst=$R[61] 
+  132.37 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[61] src1=7339520 dst=$R[61] 
+  132.99 ?      TENSOR_LOAD        0.23   addr=int32@0xfffc000ee98[1,1][1,1] data=$R[62] 
+  133.25 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[62] src1=196608 dst=$R[62] 
+  133.31 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[62] src1=204796 dst=$R[62] 
+  133.31 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=128 dst_elem_size=128 src_pattern=[262144,2097152][1,4] dst_patt
+  133.93 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000eeb8[1,1][1,1] data=$R[63] 
+  134.20 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[63] src1=196608 dst=$R[63] 
+  134.25 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[63] src1=229360 dst=$R[63] 
+  134.42 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  134.88 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee5c[1,1][1,1] data=$R[60] 
+  135.02 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  135.14 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[60] src1=7340032 dst=$R[60] 
+  135.19 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[60] src1=8126975 dst=$R[60] 
+  135.84 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000ee7c[1,1][1,1] data=$R[61] 
+  136.10 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[61] src1=7340032 dst=$R[61] 
+  136.15 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[61] src1=8388096 dst=$R[61] 
+  136.19 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=1 dst_elem_size=1 src_pattern=[1,2097152][128,4] dst_pattern=[20
+  136.78 ?      TENSOR_LOAD        0.26   addr=int32@0xfffc000ee9c[1,1][1,1] data=$R[62] 
+  136.79 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=128 dst_elem_size=128 src_pattern=[262144,2097152][1,4] dst_patt
+  137.06 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[62] src1=229376 dst=$R[62] 
+  137.11 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[62] src1=237564 dst=$R[62] 
+  137.45 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  137.74 ?      TENSOR_LOAD        0.24   addr=int32@0xfffc000eebc[1,1][1,1] data=$R[63] 
+  138.00 ?      ALU_OP             0.04   op=MAX dtype=int32 src0=$R[63] src1=229376 dst=$R[63] 
+  138.04 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  138.06 ?      ALU_OP             0.04   op=MIN dtype=int32 src0=$R[63] src1=262128 dst=$R[63] 
+  139.22 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=1 dst_elem_size=1 src_pattern=[1,2097152][128,4] dst_pattern=[20
+  139.81 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=128 dst_elem_size=128 src_pattern=[262144,2097152][1,4] dst_patt
+  140.41 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  141.01 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  142.18 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=1 dst_elem_size=1 src_pattern=[1,2097152][128,4] dst_pattern=[20
+  142.78 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=128 dst_elem_size=128 src_pattern=[262144,2097152][1,4] dst_patt
+  143.37 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  143.97 ?      DMA_DIRECT2D       0.00   semaphore=13 sem_increment=16  src_elem_size=4 dst_elem_size=4 src_pattern=[262144,2097152][1,4] dst_pattern=
+  182.50 ?      DMA_DIRECT2D       0.00  S[13] (qGpSimdDynamic)>=512 semaphore=9 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[1
+  183.54 ?      DMA_DIRECT2D       0.00   semaphore=18 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[1048576,2048][8,128] dst_pa
+  184.55 ?      DMA_DIRECT2D       0.00   semaphore=20 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[1048576,2048][8,128] dst_pa
+  185.20 ?      DMA_DIRECT2D       0.00   semaphore=8 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[0,8192][4,32] dst_pattern=[2
+  186.22 ?      DMA_DIRECT2D       0.00   semaphore=8 sem_increment=16  src_elem_size=64 dst_elem_size=64 src_pattern=[32768,64][8,128] dst_pattern=[64
+  186.91 ?      DMA_DIRECT2D       0.00   semaphore=8 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[0,8192][16,8] dst_pattern=[2
+  187.55 ?      DMA_DIRECT2D       0.00   semaphore=8 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[0,8192][4,32] dst_pattern=[2
+  188.57 ?      DMA_DIRECT2D       0.00   semaphore=8 sem_increment=16  src_elem_size=64 dst_elem_size=64 src_pattern=[32768,64][8,128] dst_pattern=[64
+  189.26 ?      DMA_DIRECT2D       0.00   semaphore=8 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[0,8192][16,8] dst_pattern=[2
+  192.63 ?      EVENT_SEMAPHORE    0.01  S[9] (qGpSimdDynamic)>=16 setter=0   
+  213.90 ?      EVENT_SEMAPHORE    0.01  S[8] (qGpSimdDynamic)>=112 setter=0   
+  213.98 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=23 setter=0   
+  214.06 PE   burst    6.57 us,   64 LW/MM, busy  14.23
+  216.96 ?      EVENT_SEMAPHORE    0.01  S[8] (qGpSimdDynamic)>=112 setter=0   
+  217.06 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=3 setter=0   
+  220.73 ?      TENSOR_TENSOR      0.67  S[5] (Tensor)>=14 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2001000[1,1,1][512,1,1] src1=fp32@0x16600[1
+  221.43 ?      TENSOR_TENSOR      1.31  S[6] (Vector)>=24 S[6] (Vector)++@complete op=ADD src0=fp32@0x16600[1,1,1][512,1,1] src1=fp32@0x12100[1,1,1][5
+  221.88 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=14 semaphore=9 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[1048576,204
+  222.77 ?      TENSOR_REDUCE      0.67  S[6] (Vector)>=25 S[6] (Vector)++@complete op=MIN dim=X src=fp32@0x16600[1,1,1,1][512,1,1,1] dst=fp32@0x113c0[
+  223.42 ?      ACTIVATE           0.52  S[6] (Vector)>=26 S[4] (Scalar)++@complete EXP bias_ptr=fp32@0x113c0 src=fp32@0x16600[1,1,1][512,1,1] dst=bflo
+  223.97 PE   burst   20.77 us,  404 LW/MM, busy  70.20
+  224.02 ?      TENSOR_REDUCE      0.67  S[4] (Scalar)>=7 S[6] (Vector)++@complete op=ADD dim=X src=bfloat16@0xf7c0[1,1,1,1][512,1,1,1] dst=fp32@0x1164
+  224.04 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=3 setter=0   
+  224.12 ?      EVENT_SEMAPHORE    0.01  S[18] (qGpSimdDynamic)>=16 setter=0   
+  224.58 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=15 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002000[1,4,16][4,4,8] src1=fp32@0x16400[0,
+  224.71 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=15 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002200[1,4,16][4,4,8] src1=fp32@0x16410[0,
+  224.85 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=15 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002400[1,4,16][4,4,8] src1=fp32@0x16420[0,
+  224.98 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=15 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002600[1,4,16][4,4,8] src1=fp32@0x16430[0,
+  225.82 ?      DMA_DIRECT2D       0.00  S[6] (Vector)>=31 semaphore=8 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[0,8192][4,3
+  226.83 ?      DMA_DIRECT2D       0.00   semaphore=8 sem_increment=16  src_elem_size=64 dst_elem_size=64 src_pattern=[32768,64][8,128] dst_pattern=[64
+  227.08 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=3 setter=0   
+  227.17 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=31 setter=0   
+  227.25 ?      EVENT_SEMAPHORE    0.01  S[20] (qGpSimdDynamic)>=16 setter=0   
+  227.51 ?      DMA_DIRECT2D       0.00   semaphore=8 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[0,8192][16,8] dst_pattern=[2
+  230.96 ?      TENSOR_TENSOR      0.67  S[5] (Tensor)>=16 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2001800[1,1,1][512,1,1] src1=fp32@0x15c00[1
+  231.65 ?      TENSOR_TENSOR      1.31  S[6] (Vector)>=32 S[6] (Vector)++@complete op=ADD src0=fp32@0x15c00[1,1,1][512,1,1] src1=fp32@0x12900[1,1,1][5
+  232.11 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=16 semaphore=18 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[1048576,20
+  232.99 ?      TENSOR_REDUCE      0.67  S[6] (Vector)>=33 S[6] (Vector)++@complete op=MIN dim=X src=fp32@0x15c00[1,1,1,1][512,1,1,1] dst=fp32@0x11500[
+  233.69 ?      TENSOR_TENSOR      0.22  S[6] (Vector)>=34 S[6] (Vector)++@complete op=MIN src0=fp32@0x11500[1,1,1][1,1,1] src1=fp32@0x113c0[1,1,1][1,1
+  233.89 ?      ACTIVATE           0.16  S[6] (Vector)>=35 S[4] (Scalar)++@complete EXP bias_ptr=fp32@0x11400 src=fp32@0x113c0[1,1,1][1,1,1] dst=fp32@0
+  233.98 ?      ACTIVATE           0.45  S[4] (Scalar)++@complete EXP bias_ptr=fp32@0x11400 src=fp32@0x15c00[1,1,1][512,1,1] dst=bfloat16@0xfbc0[1,1,1]
+  234.36 ?      ACTIVATE           0.18  S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x15800[1,1,1][128,1,1] dst=fp32@0x109c0[1,1,1][128,1
+  237.59 ?      EVENT_SEMAPHORE    0.01  S[8] (qGpSimdDynamic)>=160 setter=0   
+  237.69 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=3 setter=0   
+  237.84 ?      TENSOR_SCALAR      0.31  S[5] (Tensor)>=17 S[6] (Vector)++@complete ops=MULTIPLY,BYPASS imm=1,0 imm_src=INSTRUCTION,INSTRUCTION src=fp3
+  237.91 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=3 setter=0   
+  238.04 ?      TENSOR_REDUCE      0.80  S[4] (Scalar)>=9 S[6] (Vector)++@complete op=ADD dim=X src=bfloat16@0xfbc0[1,1,1,1][512,1,1,1] dst=fp32@0x1160
+  238.07 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=24 setter=0   
+  238.15 ?      EVENT_SEMAPHORE    0.01  S[9] (qGpSimdDynamic)>=32 setter=0   
+  238.79 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=17 semaphore=20 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[1048576,20
+  238.87 ?      TENSOR_TENSOR      0.22  S[6] (Vector)>=37 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x11640[1,1,1][1,1,1] src1=fp32@0x11580[1,1,1
+  239.12 ?      TENSOR_TENSOR      0.22  S[6] (Vector)>=38 S[6] (Vector)++@complete op=ADD src0=fp32@0x11640[1,1,1][1,1,1] src1=fp32@0x11600[1,1,1][1,1
+  239.22 ?      TENSOR_SCALAR      0.13  S[5] (Tensor)>=19 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION src=fp32@
+  239.39 ?      TENSOR_TENSOR      0.32  S[6] (Vector)>=40 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x10dc0[1,1,1][128,1,1] src1=fp32@0x2003a00[1
+  239.60 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=18 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002800[1,4,16][4,4,8] src1=fp32@0x15a00[0,
+  239.74 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=18 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002a00[1,4,16][4,4,8] src1=fp32@0x15a10[0,
+  239.87 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=18 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002c00[1,4,16][4,4,8] src1=fp32@0x15a20[0,
+  240.00 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=18 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002e00[1,4,16][4,4,8] src1=fp32@0x15a30[0,
+  240.84 ?      DMA_DIRECT2D       0.00  S[6] (Vector)>=45 semaphore=8 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[0,8192][4,3
+  241.11 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=41 setter=0   
+  241.21 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=45 setter=0   
+  241.86 ?      DMA_DIRECT2D       0.00   semaphore=8 sem_increment=16  src_elem_size=64 dst_elem_size=64 src_pattern=[32768,64][8,128] dst_pattern=[64
+  242.53 ?      DMA_DIRECT2D       0.00   semaphore=8 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[0,8192][16,8] dst_pattern=[2
+  244.84 ?      TENSOR_TENSOR      0.67  S[5] (Tensor)>=20 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2001000[1,1,1][512,1,1] src1=fp32@0x16600[1
+  245.00 ?      EVENT_SEMAPHORE    0.01  S[18] (qGpSimdDynamic)>=32 setter=0   
+  245.09 PE   burst    7.12 us,  256 LW/MM, busy  38.56
+  245.53 ?      TENSOR_TENSOR      1.31  S[6] (Vector)>=46 S[6] (Vector)++@complete op=ADD src0=fp32@0x16600[1,1,1][512,1,1] src1=fp32@0x12100[1,1,1][5
+  245.99 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=20 semaphore=9 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[1048576,204
+  246.87 ?      TENSOR_REDUCE      0.67  S[6] (Vector)>=47 S[6] (Vector)++@complete op=MIN dim=X src=fp32@0x16600[1,1,1,1][512,1,1,1] dst=fp32@0x114c0[
+  247.58 ?      TENSOR_TENSOR      0.22  S[6] (Vector)>=48 S[6] (Vector)++@complete op=MIN src0=fp32@0x114c0[1,1,1][1,1,1] src1=fp32@0x11400[1,1,1][1,1
+  247.77 ?      ACTIVATE           0.16  S[6] (Vector)>=49 S[4] (Scalar)++@complete EXP bias_ptr=fp32@0x11440 src=fp32@0x11400[1,1,1][1,1,1] dst=fp32@0
+  247.86 ?      ACTIVATE           0.45  S[4] (Scalar)++@complete EXP bias_ptr=fp32@0x11440 src=fp32@0x16600[1,1,1][512,1,1] dst=bfloat16@0xf7c0[1,1,1]
+  248.24 ?      ACTIVATE           0.18  S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x15800[1,1,1][128,1,1] dst=fp32@0x107c0[1,1,1][128,1
+  252.30 ?      TENSOR_TENSOR      0.32  S[5] (Tensor)>=21 S[6] (Vector)++@complete op=ADD src0=fp32@0x10dc0[1,1,1][128,1,1] src1=fp32@0x2003800[1,1,1]
+  252.51 ?      TENSOR_REDUCE      0.78  S[4] (Scalar)>=12 S[6] (Vector)++@complete op=ADD dim=X src=bfloat16@0xf7c0[1,1,1,1][512,1,1,1] dst=fp32@0x115
+  253.24 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=21 semaphore=18 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[1048576,20
+  253.32 ?      TENSOR_TENSOR      0.22  S[6] (Vector)>=51 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x11640[1,1,1][1,1,1] src1=fp32@0x11540[1,1,1
+  253.57 ?      TENSOR_TENSOR      0.22  S[6] (Vector)>=52 S[6] (Vector)++@complete op=ADD src0=fp32@0x11640[1,1,1][1,1,1] src1=fp32@0x115c0[1,1,1][1,1
+  257.44 ?      EVENT_SEMAPHORE    0.01  S[8] (qGpSimdDynamic)>=208 setter=0   
+  257.54 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=31 setter=0   
+  257.62 PE   burst   14.95 us,  344 LW/MM, busy  57.97
+  257.77 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=36 setter=0   
+  257.92 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=32 setter=0   
+  258.00 ?      EVENT_SEMAPHORE    0.01  S[20] (qGpSimdDynamic)>=32 setter=0   
+  258.32 ?      TENSOR_SCALAR      0.22  S[5] (Tensor)>=23 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION src=fp32@
+  258.57 ?      TENSOR_TENSOR      0.32  S[6] (Vector)>=54 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x10dc0[1,1,1][128,1,1] src1=fp32@0x2003200[1
+  258.78 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=22 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002000[1,4,16][4,4,8] src1=fp32@0x16400[0,
+  258.92 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=22 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002200[1,4,16][4,4,8] src1=fp32@0x16410[0,
+  259.05 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=22 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002400[1,4,16][4,4,8] src1=fp32@0x16420[0,
+  259.18 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=22 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002600[1,4,16][4,4,8] src1=fp32@0x16430[0,
+  261.06 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=55 setter=0   
+  261.16 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=59 setter=0   
+  264.77 ?      EVENT_SEMAPHORE    0.01  S[9] (qGpSimdDynamic)>=48 setter=0   
+  265.17 ?      TENSOR_TENSOR      0.67  S[5] (Tensor)>=24 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2001800[1,1,1][512,1,1] src1=fp32@0x15c00[1
+  265.86 ?      TENSOR_TENSOR      1.14  S[6] (Vector)>=60 S[6] (Vector)++@complete op=ADD src0=fp32@0x15c00[1,1,1][512,1,1] src1=fp32@0x12900[1,1,1][5
+  267.03 ?      TENSOR_REDUCE      0.67  S[6] (Vector)>=61 S[6] (Vector)++@complete op=MIN dim=X src=fp32@0x15c00[1,1,1,1][512,1,1,1] dst=fp32@0x11500[
+  267.74 ?      TENSOR_TENSOR      0.22  S[6] (Vector)>=62 S[6] (Vector)++@complete op=MIN src0=fp32@0x11500[1,1,1][1,1,1] src1=fp32@0x11440[1,1,1][1,1
+  267.93 ?      ACTIVATE           0.16  S[6] (Vector)>=63 S[4] (Scalar)++@complete EXP bias_ptr=fp32@0x11480 src=fp32@0x11440[1,1,1][1,1,1] dst=fp32@0
+  268.02 ?      ACTIVATE           0.45  S[4] (Scalar)++@complete EXP bias_ptr=fp32@0x11480 src=fp32@0x15c00[1,1,1][512,1,1] dst=bfloat16@0xfbc0[1,1,1]
+  268.40 ?      ACTIVATE           0.18  S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x15800[1,1,1][128,1,1] dst=fp32@0x109c0[1,1,1][128,1
+  271.13 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=45 setter=0   
+  271.37 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=50 setter=0   
+  272.23 ?      TENSOR_TENSOR      0.32  S[5] (Tensor)>=25 S[6] (Vector)++@complete op=ADD src0=fp32@0x10dc0[1,1,1][128,1,1] src1=fp32@0x2003000[1,1,1]
+  272.45 ?      TENSOR_REDUCE      0.59  S[4] (Scalar)>=15 S[6] (Vector)++@complete op=ADD dim=X src=bfloat16@0xfbc0[1,1,1,1][512,1,1,1] dst=fp32@0x116
+  273.07 ?      TENSOR_TENSOR      0.22  S[6] (Vector)>=65 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x11640[1,1,1][1,1,1] src1=fp32@0x11580[1,1,1
+  273.32 ?      TENSOR_TENSOR      0.22  S[6] (Vector)>=66 S[6] (Vector)++@complete op=ADD src0=fp32@0x11640[1,1,1][1,1,1] src1=fp32@0x11600[1,1,1][1,1
+  273.42 ?      TENSOR_SCALAR      0.13  S[5] (Tensor)>=27 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION src=fp32@
+  273.58 ?      TENSOR_TENSOR      0.32  S[6] (Vector)>=68 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x10dc0[1,1,1][128,1,1] src1=fp32@0x2003a00[1
+  273.80 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=26 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002800[1,4,16][4,4,8] src1=fp32@0x15a00[0,
+  273.88 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=69 setter=0   
+  273.94 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=26 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002a00[1,4,16][4,4,8] src1=fp32@0x15a10[0,
+  274.07 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=26 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002c00[1,4,16][4,4,8] src1=fp32@0x15a20[0,
+  274.20 ?      TENSOR_TENSOR      0.24  S[5] (Tensor)>=26 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002e00[1,4,16][4,4,8] src1=fp32@0x15a30[0,
+  274.41 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=73 setter=0   
+  274.49 ?      EVENT_SEMAPHORE    0.01  S[18] (qGpSimdDynamic)>=48 setter=0   
+  274.57 PE   burst    7.11 us,  256 LW/MM, busy  38.55
+  281.77 ?      TENSOR_TENSOR      0.32  S[5] (Tensor)>=28 S[6] (Vector)++@complete op=ADD src0=fp32@0x10dc0[1,1,1][128,1,1] src1=fp32@0x2003800[1,1,1]
+  282.07 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=74 setter=0   
+  282.13 ?      RECIPROCAL         0.22  S[6] (Vector)>=74 S[6] (Vector)++@complete src=fp32@0x11640[1,1,1,1][1,1,1,1] dst=fp32@0x116c0[1,1,1,1][1,1,1,
+  282.33 ?      ACTIVATE           0.25  S[6] (Vector)>=75 S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x15800[1,1,1][128,1,1] dst=fp32@0x
+  282.61 PE   burst    0.38 us,    4 LW/MM, busy   0.84
+  282.65 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=46 setter=0   
+  282.74 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=60 setter=0   
+  282.82 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=59 setter=0   
+  282.90 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=73 setter=0   
+  282.98 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=64 setter=0   
+  283.08 ?      TENSOR_SCALAR      0.22  S[5] (Tensor)>=29 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION src=fp32@
+  283.33 ?      TENSOR_TENSOR      0.32  S[6] (Vector)>=76 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x10dc0[1,1,1][128,1,1] src1=fp32@0x2003c00[1
+  283.63 ?      EVENT_SEMAPHORE    0.01  S[6] (Vector)>=77 setter=0   
+  283.63 ?      ACTIVATE           0.18  S[6] (Vector)>=77 S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x111c0[1,1,1][16,1,1] dst=bfloat16
+  283.71 ?      EVENT_SEMAPHORE    0.01  S[14] (qGpSimdDynamic)>=48 setter=0   
+  283.73 ?      ACTIVATE           0.11  S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x11200[1,1,1][16,1,1] dst=bfloat16@0x6442[8,1,1][16,
+  283.76 ?      ACTIVATE           0.16  S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x11240[1,1,1][16,1,1] dst=bfloat16@0x6444[8,1,1][16,
+  283.83 ?      ACTIVATE           0.11  S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x11280[1,1,1][16,1,1] dst=bfloat16@0x6446[8,1,1][16,
+  283.86 ?      ACTIVATE           0.16  S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x112c0[1,1,1][16,1,1] dst=bfloat16@0x6448[8,1,1][16,
+  283.93 ?      ACTIVATE           0.11  S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x11300[1,1,1][16,1,1] dst=bfloat16@0x644a[8,1,1][16,
+  283.96 ?      ACTIVATE           0.16  S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x11340[1,1,1][16,1,1] dst=bfloat16@0x644c[8,1,1][16,
+  284.03 ?      ACTIVATE           0.11  S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x11380[1,1,1][16,1,1] dst=bfloat16@0x644e[8,1,1][16,
+  284.22 ?      TENSOR_SCALAR      0.22  S[4] (Scalar)>=25 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION src=fp32@
+  284.47 ?      TENSOR_SCALAR      0.22  S[6] (Vector)>=78 S[6] (Vector)++@complete ops=MULTIPLY,BYPASS imm=1,0 imm_src=INSTRUCTION,INSTRUCTION src=fp3
+  284.67 PE   burst   20.02 us,  112 LW/MM, busy  35.04
+  285.17 ?      EVENT_SEMAPHORE    0.01  S[15] (qGpSimdDynamic)>=48 setter=0   
+  290.62 ?      EVENT_SEMAPHORE    0.01  S[16] (qGpSimdDynamic)>=48 setter=0   
+  291.51 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=30 semaphore=14 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[655360,512
+  297.23 ?      EVENT_SEMAPHORE    0.01  S[17] (qGpSimdDynamic)>=48 setter=0   
+  298.15 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=31 semaphore=15 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pattern=[655360,512
+  298.49 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=4 setter=0   
+  304.37 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=32 semaphore=16 sem_increment=16  src_elem_size=3072 dst_elem_size=3072 src_pattern=[2097152,16
+  304.73 ?      ACTIVATE           2.35  S[5] (Tensor)>=33 S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x2001000[1,1,1][3072,1,1] dst=fp32
+  305.63 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=33 semaphore=17 sem_increment=16  src_elem_size=3072 dst_elem_size=3072 src_pattern=[2097152,16
+  307.11 PE   burst   18.24 us,  176 LW/MM, busy  42.50
+  310.27 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=26 setter=0   
+  310.38 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=26 setter=0   
+  310.46 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=26 setter=0   
+  310.54 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=26 setter=0   
+  310.62 ?      EVENT_SEMAPHORE    0.01  S[14] (qGpSimdDynamic)>=64 setter=0   
+  312.08 ?      ACTIVATE           0.29  S[5] (Tensor)>=34 S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x2000000[1,1,1][192,1,1] dst=fp32@
+  312.90 ?      EVENT_SEMAPHORE    0.01  S[15] (qGpSimdDynamic)>=64 setter=0   
+  319.48 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=35 semaphore=14 sem_increment=16  src_elem_size=3072 dst_elem_size=3072 src_pattern=[2097152,16
+  319.58 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=27 setter=0   
+  325.40 ?      ACTIVATE           1.62  S[5] (Tensor)>=36 S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x2001000[1,1,1][2048,1,1] dst=fp32
+  326.30 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=36 semaphore=15 sem_increment=16  src_elem_size=3072 dst_elem_size=3072 src_pattern=[2097152,16
+  327.05 PE   burst    3.41 us,   64 LW/MM, busy  12.62
+  328.74 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=5 setter=0   
+  330.50 ?      ACTIVATE           0.25  S[5] (Tensor)>=37 S[4] (Scalar)++@complete COPY bias_imm=0.000000 src=fp32@0x2000000[1,1,1][128,1,1] dst=fp32@
+  330.83 ?      TENSOR_SCALAR      0.22  S[4] (Scalar)>=29 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION src=fp32@
+  331.07 ?      TENSOR_TENSOR      0.78  S[6] (Vector)>=80 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x6540[1,1,1][320,1,1] src1=fp32@0xf0c0[0,1,1
+  332.46 ?      DMA_DIRECT2D       0.00  S[6] (Vector)>=81 semaphore=22 sem_increment=16  src_elem_size=1280 dst_elem_size=1280 src_pattern=[262144,1][
+  343.23 ?      WRITE              0.10  S[22] (qGpSimdDynamic)>=16 data=0x1 size=4 dst=0xfffd0001800 
+  343.37 ?      None               0.01  None
+  343.53 ?      None               0.01  None
+  343.70 ?      None               0.01  None
+  343.79 ?      None               0.01  None
+  343.93 ?      None               0.23  None
+  343.97 ?      None               0.01  None
+  344.23 ?      None              13.50  None
+  357.78 ?      None               0.01  None
+  357.80 ?      None               0.01  None
+  358.04 ?      None               0.01  None
+  358.33 ?      None               3.77  None
+  362.15 ?      None               0.01  None
+  362.32 ?      None               0.01  None
+  362.43 ?      None               0.14  None
+  363.16 ?      DMA_DIRECT2D       0.00  $S[40]>=1 semaphore=23 sem_increment=16  src_elem_size=1280 dst_elem_size=1280 src_pattern=[1280,1][128,1] dst
+  364.89 ?      TENSOR_SCALAR      0.22  S[23] (qGpSimdDynamic)>=16 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION 
+  365.14 ?      TENSOR_TENSOR      0.79  S[6] (Vector)>=82 S[6] (Vector)++@complete op=ADD src0=fp32@0x6a40[1,1,1][320,1,1] src1=fp32@0x4080[1,1,1][320
+  365.96 ?      TENSOR_TENSOR      0.78  S[6] (Vector)>=83 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x6f40[1,1,1][320,1,1] src1=fp32@0x6f40[1,1,1
+  366.73 PE   burst    8.07 us,  160 LW/MM, busy  31.22
+  373.03 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=29 setter=0   
+  374.84 ?      ACTIVATE           0.16  S[5] (Tensor)>=38 S[4] (Scalar)++@complete COPY bias_imm=0.000010 src=fp32@0x2000800[1,1,1][8,1,1] dst=fp32@0x
+  375.02 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=30 setter=0   
+  375.11 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=28 setter=0   
+  375.13 ?      TENSOR_SCALAR      0.24  S[4] (Scalar)>=30 S[3] (GpSimd)++@complete ops=RSQRT,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION src=fp32@0
+  375.19 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=28 setter=0   
+  375.27 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=28 setter=0   
+  375.35 ?      EVENT_SEMAPHORE    0.01  S[4] (Scalar)>=28 setter=0   
+  375.43 ?      EVENT_SEMAPHORE    0.01  S[16] (qGpSimdDynamic)>=64 setter=0   
+  375.45 ?      TENSOR_SCALAR      0.22  S[3] (GpSimd)>=2 S[6] (Vector)++@complete ops=BYPASS,BYPASS imm=0,0 imm_src=INSTRUCTION,INSTRUCTION src=fp32@0
+  375.69 ?      TENSOR_TENSOR      0.79  S[6] (Vector)>=85 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x6f40[1,1,1][320,1,1] src1=fp32@0x4b00[1,0,1
+  376.51 ?      TENSOR_TENSOR      0.78  S[6] (Vector)>=86 S[6] (Vector)++@complete op=MULTIPLY src0=bfloat16@0x4dc0[1,1,1][320,1,1] src1=fp32@0xf700[0
+  377.28 PE   burst   50.60 us,  280 LW/MM, busy  88.63
+  377.79 ?      EVENT_SEMAPHORE    0.01  S[17] (qGpSimdDynamic)>=64 setter=0   
+  383.80 ?      EVENT_SEMAPHORE    0.01  S[14] (qGpSimdDynamic)>=80 setter=0   
+  384.63 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=39 semaphore=16 sem_increment=16  src_elem_size=3072 dst_elem_size=3072 src_pattern=[2097152,16
+  390.11 ?      EVENT_SEMAPHORE    0.01  S[15] (qGpSimdDynamic)>=80 setter=0   
+  390.94 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=40 semaphore=17 sem_increment=16  src_elem_size=3072 dst_elem_size=3072 src_pattern=[2097152,16
+  396.43 ?      EVENT_SEMAPHORE    0.01  S[16] (qGpSimdDynamic)>=80 setter=0   
+  397.25 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=41 semaphore=14 sem_increment=16  src_elem_size=3072 dst_elem_size=3072 src_pattern=[2097152,16
+  402.74 ?      EVENT_SEMAPHORE    0.01  S[17] (qGpSimdDynamic)>=80 setter=0   
+  403.57 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=42 semaphore=15 sem_increment=16  src_elem_size=3072 dst_elem_size=3072 src_pattern=[2097152,16
+  409.89 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=43 semaphore=16 sem_increment=16  src_elem_size=3072 dst_elem_size=3072 src_pattern=[2097152,16
+  410.70 ?      EVENT_SEMAPHORE    0.01  S[14] (qGpSimdDynamic)>=96 setter=0   
+  416.20 ?      DMA_DIRECT2D       0.00  S[5] (Tensor)>=44 semaphore=17 sem_increment=16  src_elem_size=3072 dst_elem_size=3072 src_pattern=[2097152,16
+  419.35 ?      EVENT_SEMAPHORE    0.01  S[15] (qGpSimdDynamic)>=96 setter=0   

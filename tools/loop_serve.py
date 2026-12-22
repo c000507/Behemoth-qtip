@@ -51,6 +51,7 @@ def run_serve(job):
         names = jb["rows"]
         t_req = time.time()
         y0 = np.zeros((B, rp.H), np.float32)
+        ylay0 = {g * K + K - 1: np.zeros((B, rp.H), np.float32) for g in range(ng)} if jb.get("ylayers") else None
         pf_info = []
         for b, nm in enumerate(names):
             toks = json.loads((tokdir / f"{nm}.json").read_text())
@@ -68,6 +69,9 @@ def run_serve(job):
             t0 = time.time()
             ylast = d.rmany([(f"YG{ng - 1}_r0", 0, 4 * 128 * rp.H)])[0].view(np.float32).reshape(128, rp.H)
             y0[b] = ylast[(n - 1) % 128]
+            if ylay0 is not None:            # the prefill's output at every layer-group boundary, last prompt row
+                for g_, a_ in enumerate(d.rmany([(f"YG{g}_r0", 0, 4 * 128 * rp.H) for g in range(ng)])):
+                    ylay0[g_ * K + K - 1][b] = a_.view(np.float32).reshape(128, rp.H)[(n - 1) % 128]
             t_rd = time.time() - t0
             t0 = time.time()
             ucp = d.run(f"cp{b}a", f"cp{b}b")
@@ -79,14 +83,25 @@ def run_serve(job):
                 f"cache copy to row {b}: {t_cp * 1e3:.0f} ms")
         t_pf = time.time() - t_req
         t0 = time.time()
-        toks, steps, flips = lb.generate_dev(rows, hd, jb.get("ngen", job["ngen"]), y0, None, verify=head if jb.get("verify") else None)
+        ylog = [] if jb.get("ylog") else None
+        force = None
+        if jb.get("force"):            # teacher forcing: per row the tokens fed at step j (j < ngen - 1)
+            force = [list(json.loads((tokdir / f"{fn}.json").read_text())) for fn in jb["force"]]
+        ylayers = {l_: [] for l_ in ylay0} if ylay0 is not None else None
+        toks, steps, flips = lb.generate_dev(rows, hd, jb.get("ngen", job["ngen"]), y0, force, verify=head if jb.get("verify") else None,
+                                             ylog=ylog, ylayers=ylayers, ylay0=ylay0)
         wall = time.time() - t0
         od = lb.OUT / jb["name"]
         od.mkdir(parents=True, exist_ok=True)
+        if ylog is not None:
+            np.save(od / "y.npy", np.stack(ylog, 1))          # [B, ngen, H] f32
+        if ylayers is not None:                               # [B, n_groups, ngen, H] f32 (layers K-1, 2K-1, ...)
+            np.save(od / "ylayers.npy", np.stack([np.stack(ylayers[l_], 1) for l_ in sorted(ylayers)], 1))
         keys = ("in", "dev", "rd", "step")
         agg = {k: float(np.mean([s_[k] for s_ in steps[1:]])) for k in keys}
         (od / "result.json").write_text(json.dumps({"rows": names, "tokens": toks, "steps": steps, "mean": agg, "wall": wall,
-                                                    "prefill": pf_info, "prefill_total_s": t_pf, "flips": flips}))
+                                                    "prefill": pf_info, "prefill_total_s": t_pf, "flips": flips,
+                                                    "force": jb.get("force")}))
         nfl = sum(1 for st in flips for (a, b_, g) in st if a != b_)
         log(f"job {jb['name']}: prefill+copy {t_pf:.2f} s, decode {wall:.2f} s, mean step " +
             " ".join(f"{k} {v * 1e3:.2f} ms" for k, v in agg.items()) + (f"; flips vs host f32 head {nfl}/{sum(len(s_) for s_ in flips)}" if flips else ""))

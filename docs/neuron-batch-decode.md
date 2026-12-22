@@ -67,6 +67,13 @@ which every 40-layer run showed. Cause not investigated.
   - DVE operands with zero strides broadcast correctly
     (`tools/pattern_probe.py`).
 
+- **Odd B (fixed 2026-12-22).** Until then only even B ran: at odd M the PE transposes of `to_tiles` (row layout -> [128, M]
+  tiles, fp32 mode 2) wrote M-column tiles at a stride of 4 M bytes, and the device loses columns of such odd-count / 4-mod-8
+  writes (B = 5: columns 1, 3 of odd tiles and column 4 of every tile read back zero). Now the PSUM tiles are Mp = M + (M & 1)
+  wide and the ACT copy compacts them with a 2-D pattern (even M: byte-identical streams). Every row is bitwise equal to its
+  result at an even B for B = 3 .. 16 and 32 (docs/neuron-loop.md 20.11); `batch_stream.emit` refuses any graph with an odd-count
+  or misaligned PE transpose. B = 1 is still not a batched graph (M >= 2): use B = 2 with an idle row.
+
 ## 4. Full model, 40 layers (K = 5 layers per graph, 8 launch pairs per step)
 
 4 distinct prompts (row b = prompt b mod 4; prompt 0 = real_tp.py's), 128

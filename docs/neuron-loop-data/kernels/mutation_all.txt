@@ -1,0 +1,81 @@
+silu_synth n=1024                OK
+silu_synth n=8192                OK
+qkv_rope_synth 2x512 RT5 VT1     OK
+proj_res_synth 2x512x512         OK
+glm_synth 2x512x512              ALLOWED (transitive)
+    op65@448 reads what op67@192 wrote (wait=(4, 2))
+    op65@448 reads what op67@256 wrote (wait=(4, 2))
+    op65@448 reads what op67@320 wrote (wait=(4, 2))
+    op65@448 reads what op67@384 wrote (wait=(4, 2))
+block_stream large               OK
+block_stream large fp8           OK
+block_synth small                OK
+block_synth large                OK
+batch_stream kv8 B2 S1024 K2             DVE x-engine RAW OK   ACT adjacent RAW OK
+batch_stream kv8 B2 S1024 K2 pmask       DVE x-engine RAW OK   ACT adjacent RAW OK
+batch_stream kv8 B2 S1024 K2 pmask dapp  DVE x-engine RAW OK   ACT adjacent RAW OK
+batch_stream HEAD B2                     DVE x-engine RAW OK   ACT adjacent RAW OK
+batch_stream HEAD B8 dbglog              DVE x-engine RAW OK   ACT adjacent RAW OK
+batch_stream f32 B2 S128 K2              DVE x-engine RAW OK   ACT adjacent RAW OK
+batch_stream kv8 B16 S512 K1 alias       DVE x-engine RAW OK   ACT adjacent RAW OK
+prefill_stream kv8 T0=0 K2               DVE x-engine RAW OK   ACT adjacent RAW OK
+prefill_stream kv8 T0=1920 K2            DVE x-engine RAW OK   ACT adjacent RAW OK
+prefill_stream kv8 T0=2048 K2            DVE x-engine RAW OK   ACT adjacent RAW OK
+self-test: ACT use moved behind its producer is detected
+batch kv8 B2 S2048 K5                      happens-before OK  PE  38331 ACT   375 DVE   915 Pool   915 instr, 130 carriers (0.8 s)
+batch kv8 B2 S2048 K1                      happens-before OK  PE   7927 ACT    87 DVE   183 Pool   187 instr, 26 carriers (0.1 s)
+batch kv8 B2 S2048 K5 pmask                happens-before OK  PE  38331 ACT   375 DVE   955 Pool   955 instr, 130 carriers (0.7 s)
+batch kv8 B2 S512 K2 pmask                 happens-before OK  PE  14896 ACT   135 DVE   246 Pool   324 instr, 52 carriers (0.2 s)
+batch kv8 B2 S2048 K5 pmask dapp           happens-before OK  PE  38331 ACT   375 DVE   955 Pool  1005 instr, 130 carriers (0.7 s)
+batch kv8 B8 S512 K2 pmask dapp            happens-before OK  PE  15720 ACT   171 DVE   330 Pool   617 instr, 52 carriers (0.3 s)
+head B2                                    happens-before OK  PE   6626 ACT    52 DVE   252 Pool   203 instr, 94 carriers (0.2 s)
+head B8 dbglog                             happens-before OK  PE   6626 ACT    52 DVE   294 Pool   226 instr, 136 carriers (0.1 s)
+batch kv8 B4 S512 K2                       happens-before OK  PE  15132 ACT   147 DVE   266 Pool   337 instr, 52 carriers (0.2 s)
+batch kv8 B16 S2048 K1 alias b16           happens-before OK  PE  11024 ACT   214 DVE   702 Pool   469 instr, 27 carriers (0.2 s)
+batch f32 B2 S128 K2                       happens-before OK  PE  15060 ACT   170 DVE   228 Pool   302 instr, 53 carriers (0.3 s)
+batch f32 B16 S128 K1                      happens-before OK  PE   9128 ACT   247 DVE   255 Pool   399 instr, 55 carriers (0.2 s)
+prefill kv8 T0=0 K5 S2048                  happens-before OK  PE  43693 ACT  1654 DVE  2497 Pool  1016 instr, 815 carriers (1.2 s)
+prefill kv8 T0=1920 K5 S2048               happens-before OK  PE  52033 ACT  3314 DVE  3537 Pool  1106 instr, 735 carriers (1.2 s)
+prefill kv8 T0=2048 K4 S2560               happens-before OK  PE  41949 ACT  2672 DVE  2830 Pool   887 instr, 588 carriers (0.9 s)
+block_stream large f32                     happens-before OK  PE   2067 ACT    24 DVE    43 Pool    25 instr, 9 carriers (0.0 s)
+block_stream large fp8                     happens-before OK  PE   1215 ACT    48 DVE    90 Pool    28 instr, 19 carriers (0.0 s)
+batch kv8 B32 S128 K1 alias b16 ar16       happens-before OK  PE   8654 ACT   181 DVE   304 Pool   500 instr, 27 carriers (0.2 s)
+batch kv8 B4 S8192 K1 pmask dapp           happens-before OK  PE  10926 ACT   201 DVE   801 Pool   522 instr, 26 carriers (0.2 s)
+batch kv8 B2 S2048 K8 pmask dapp           happens-before OK  PE  61134 ACT   591 DVE  1528 Pool  1605 instr, 208 carriers (1.1 s)
+batch kv8 B8 S2048 K5 pmask dapp           happens-before OK  PE  45131 ACT   645 DVE  2185 Pool  2135 instr, 130 carriers (1.0 s)
+prefill kv8 T0=640 K5 S2048                happens-before OK  PE  47063 ACT  2434 DVE  3017 Pool  1056 instr, 735 carriers (1.1 s)
+prefill kv8 T0=8064 K2 S8192               happens-before OK  PE  31405 ACT  3356 DVE  2664 Pool   569 instr, 294 carriers (0.8 s)
+prefill kv8 T0=0 K2 S2048 PF_DQ=0          happens-before OK  PE  17607 ACT   626 DVE  1080 Pool   413 instr, 318 carriers (0.4 s)
+prefill kv8 T0=1920 K2 S2048 PF_DQ=0       happens-before OK  PE  20399 ACT   914 DVE  2360 Pool   445 instr, 414 carriers (0.5 s)
+mutation batch kv8 B2 S512 K2 pmask          1043 cross-engine waits dropped:  268 redundant,  774 / 775 of the rest detected, 1 slack (180 s)
+    slack (no modelled data dependency needs it) ('Pool0.bin', 166, 6, 121, 'POOL')
+mutation batch kv8 B8 S512 K2 pmask dapp     1493 cross-engine waits dropped:  380 redundant, 1112 / 1113 of the rest detected, 1 slack (289 s)
+    slack (no modelled data dependency needs it) ('Pool0.bin', 312, 6, 163, 'POOL')
+mutation head B2                              589 cross-engine waits dropped:  125 redundant,  443 / 464 of the rest detected, 21 slack (51 s)
+    slack (no modelled data dependency needs it) ('Activation0.bin', 10, 6, 33, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 12, 6, 43, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 14, 6, 53, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 16, 6, 63, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 18, 6, 73, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 20, 6, 83, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 22, 6, 93, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 24, 6, 103, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 26, 6, 113, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 28, 6, 123, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 30, 6, 133, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 32, 6, 143, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 34, 6, 153, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 36, 6, 163, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 38, 6, 173, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 40, 6, 183, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 42, 6, 193, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 44, 6, 203, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 46, 6, 213, 'ACT')
+    slack (no modelled data dependency needs it) ('Activation0.bin', 48, 6, 223, 'ACT')
+    slack (no modelled data dependency needs it) ('DVE0.bin', 2, 10, 64, 'DVE')
+mutation prefill kv8 T0=640 K1 S2048         1892 cross-engine waits dropped:  582 redundant, 1309 / 1310 of the rest detected, 1 slack (278 s)
+    slack (no modelled data dependency needs it) ('PE0.bin', 820, 6, 26, 'PE')
+mutation prefill kv8 T0=0 K1 S2048           1458 cross-engine waits dropped:  389 redundant, 1068 / 1069 of the rest detected, 1 slack (187 s)
+    slack (no modelled data dependency needs it) ('PE0.bin', 820, 6, 26, 'PE')
+mutation total: 4706 / 4731 non-redundant dropped waits detected (1744 redundant of 6475)
+VE RAW CHECK PASS

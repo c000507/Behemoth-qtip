@@ -1,0 +1,15 @@
+BENCH b2s2k/plan.txt d0->d1: mean 51.30 ms  min 51.13  max 51.51 p50 51.26  p10 51.17  p90 51.45 (n=40)
+BENCH b2s2k_g/plan.txt d0->d1: mean 63.01 ms  min 50.27  max 108.99 p50 50.38  p10 50.32  p90 93.79 (n=40)
+BENCH b4s2k_g/plan.txt d0->d1: mean 53.59 ms  min 53.45  max 53.73 p50 53.59  p10 53.47  p90 53.69 (n=40)
+BENCH b4s32k_ba/plan.txt d0->d1: mean 129.54 ms  min 120.18  max 188.58 p50 120.50  p10 120.31  p90 153.54 (n=40)
+BENCH b4s32k_g/plan.txt d0->d1: mean 127.45 ms  min 119.44  max 197.28 p50 119.65  p10 119.53  p90 146.68 (n=40)
+BENCH b2s16k_g/plan.txt d0->d1: mean 74.42 ms  min 66.99  max 115.21 p50 68.18  p10 67.09  p90 93.13 (n=40)
+RuntimeError: daemon: ERR watchdog run exceeded 30000 ms (30001 ms so far)
+bench b16s2k_ga FAILED
+bench b16s16k_ba FAILED
+BENCH b2s2k/plan.txt d0->d1: mean 60.12 ms  min 51.21  max 99.55 p50 54.53  p10 51.25  p90 78.25 (n=40)
+BENCH b2s2k_g/plan.txt d0->d1: mean 50.34 ms  min 50.23  max 50.66 p50 50.32  p10 50.27  p90 50.43 (n=40)
+BENCH b4s2k_g/plan.txt d0->d1: mean 53.61 ms  min 53.40  max 53.83 p50 53.60  p10 53.45  p90 53.79 (n=40)
+BENCH b4s32k_ba/plan.txt d0->d1: mean 128.06 ms  min 120.06  max 186.99 p50 120.47  p10 120.09  p90 148.38 (n=40)
+BENCH b4s32k_g/plan.txt d0->d1: mean 121.65 ms  min 119.42  max 150.43 p50 119.58  p10 119.49  p90 125.47 (n=40)
+BENCH b2s16k_g/plan.txt d0->d1: mean 66.89 ms  min 66.57  max 67.16 p50 66.90  p10 66.67  p90 67.09 (n=40)

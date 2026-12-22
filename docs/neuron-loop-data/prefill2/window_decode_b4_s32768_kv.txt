@@ -1,0 +1,39 @@
+  300.02    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[6] (Vector)>=310 setter=0   '}
+  300.09    0.64 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=320 S[6] (Vector)++@complete op=ADD sr
+  300.68    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[18] (qGpSimdDynamic)>=704 setter=0   '}
+  300.75    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[19] (qGpSimdDynamic)>=176 setter=0   '}
+  300.76    0.67 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=321 S[6] (Vector)++@complete op=MULTIP
+  300.83    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[18] (qGpSimdDynamic)>=704 setter=0   '}
+  301.06    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[6] (Vector)>=311 setter=0   '}
+  301.22    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[6] (Vector)>=315 setter=0   '}
+  301.46    0.72 ?        TENSOR_REDUCE              {'operands': 'S[6] (Vector)>=322 S[6] (Vector)++@complete op=MIN di
+  301.49    0.00 ?        DMA_DIRECT2D               {'operands': 'S[5] (Tensor)>=134 semaphore=20 sem_increment=16  src
+  302.14    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=20 sem_increment=16  src_elem_size=2048 ds
+  302.21    0.19 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=323 S[6] (Vector)++@complete op=MIN sr
+  302.31    0.21 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=134 S[6] (Vector)++@complete op=ADD sr
+  302.40    0.16 ?        ACTIVATE                   {'operands': 'S[6] (Vector)>=324 S[4] (Scalar)++@complete EXP bias_
+  302.49    0.45 ?        ACTIVATE                   {'operands': 'S[4] (Scalar)++@complete EXP bias_ptr=fp32@0xf1c0 src
+  302.79    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=21 sem_increment=16  src_elem_size=2048 ds
+  302.87    0.18 ?        ACTIVATE                   {'operands': 'S[6] (Vector)>=325 S[4] (Scalar)++@complete COPY bias
+  303.00    0.65 ?        TENSOR_REDUCE              {'operands': 'S[4] (Scalar)>=96 S[6] (Vector)++@complete op=ADD dim
+  303.05    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[4] (Scalar)>=97 setter=0   '}
+  303.42    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=20 sem_increment=16  src_elem_size=64 dst_
+  303.67    0.22 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=326 S[6] (Vector)++@complete op=MULTIP
+  303.92    0.19 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=327 S[6] (Vector)++@complete op=ADD sr
+  304.01    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=20 sem_increment=16  src_elem_size=2048 ds
+  304.02    0.33 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=137 S[6] (Vector)++@complete op=MULTIP
+  304.27    0.55 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=136 S[6] (Vector)++@complete op=MULTIP
+  304.85    0.64 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=330 S[6] (Vector)++@complete op=ADD sr
+  304.93    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[6] (Vector)>=320 setter=0   '}
+  305.52    0.67 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=331 S[6] (Vector)++@complete op=MULTIP
+  305.57    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[20] (qGpSimdDynamic)>=704 setter=0   '}
+  305.65    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[21] (qGpSimdDynamic)>=176 setter=0   '}
+  305.73    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[20] (qGpSimdDynamic)>=704 setter=0   '}
+  305.96    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[6] (Vector)>=321 setter=0   '}
+  306.11    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[6] (Vector)>=325 setter=0   '}
+  306.22    0.72 ?        TENSOR_REDUCE              {'operands': 'S[6] (Vector)>=332 S[6] (Vector)++@complete op=MIN di
+  306.25    0.00 ?        DMA_DIRECT2D               {'operands': 'S[5] (Tensor)>=138 semaphore=9 sem_increment=16  src_
+  306.90    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=9 sem_increment=16  src_elem_size=2048 dst
+  306.97    0.19 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=333 S[6] (Vector)++@complete op=MIN sr
+  307.07    0.21 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=138 S[6] (Vector)++@complete op=ADD sr
+  307.16    0.16 ?        ACTIVATE                   {'operands': 'S[6] (Vector)>=334 S[4] (Scalar)++@complete EXP bias_

@@ -1,0 +1,109 @@
+# serve runs (real weights, S = 2048, K = 5, 64 teacher-forced steps per row): tools/rowgroup_job.py acc; loop_acc.py
+# ACC = sha256 of all hidden states + logits vs the f32 reference; ROWSHA = sha256 of each row's hidden states, keyed by its (prompt, forced continuation)
+# rows: B = 8: wiki_a, wiki_b, code_py, code_cpp with the E continuations, then the D continuations; other B: pair (3 i + 1) % 8 in row i
+## job a2
+09:04:44 job flip_rgp1: prefill+copy 5.46 s, decode 25.23 s, mean step in 3.84 ms dev 62.92 ms rd 0.32 ms step 67.38 ms; flips vs host f32 head 10/720
+09:04:46 BENCH B=8 layers (d0->d1): mean 54.87 ms  min 54.77  max 55.00
+09:04:46 BENCH B=8 head (d1->h1): mean 1.44 ms  min 1.43  max 1.45
+09:04:48 BENCH B=8 layers+head (d0->h1): mean 56.45 ms  min 56.33  max 56.54
+ACC rgp1     y sha 799264741bd8240b  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0341 p50 0.0250 p95 0.0964 max 0.382  KL 0.00161  top-1 98.8 %  (n=512)
+STEP rgp1: teacher-forced step mean ms {'in': 2.77, 'dev': 56.55, 'rd': 0.23, 'step': 59.6}
+FLIPS rgp1: 0 / 360 decisions; duplicate rows identical: True; free-run tokens sha c034c8973732e0b7; step mean ms {'in': 3.84, 'dev': 62.92, 'rd': 0.32, 'step': 67.38}
+## job a3
+09:36:21 BENCH B=8 layers (d0->d1): mean 69.35 ms  min 55.44  max 88.91
+09:36:22 BENCH B=8 head (d1->h1): mean 3.33 ms  min 1.45  max 6.44
+09:36:24 BENCH B=8 layers+head (d0->h1): mean 65.74 ms  min 57.08  max 92.40
+09:50:08 BENCH B=8 layers (d0->d1): mean 58.54 ms  min 57.70  max 63.55
+09:50:08 BENCH B=8 head (d1->h1): mean 1.44 ms  min 1.44  max 1.45
+09:50:10 BENCH B=8 layers+head (d0->h1): mean 60.29 ms  min 59.32  max 66.70
+ROWSHA rg8      code_cpp_D:664dd5c7d06ex1 code_cpp_E:f91b1a0d5166x1 code_py_D:c7c09ffbc7fcx1 code_py_E:c7c09ffbc7fcx1 wiki_a_D:0d32e2bac1b5x1 wiki_a_E:f1249f91cec0x1 wiki_b_D:7bc47da3ca9bx1 wiki_b_E:bfbb43ab1428x1
+ACC rg8      y sha 799264741bd8240b  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0341 p50 0.0250 p95 0.0964 max 0.382  KL 0.00161  top-1 98.8 %  (n=512)
+ROWSHA row8     code_cpp_D:664dd5c7d06ex1 code_cpp_E:f91b1a0d5166x1 code_py_D:c7c09ffbc7fcx1 code_py_E:c7c09ffbc7fcx1 wiki_a_D:0d32e2bac1b5x1 wiki_a_E:f1249f91cec0x1 wiki_b_D:7bc47da3ca9bx1 wiki_b_E:bfbb43ab1428x1
+ACC row8     y sha 799264741bd8240b  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0341 p50 0.0250 p95 0.0964 max 0.382  KL 0.00161  top-1 98.8 %  (n=512)
+STEP rg8: teacher-forced step mean ms {'in': 3.43, 'dev': 64.71, 'rd': 0.47, 'step': 68.69}
+STEP row8: teacher-forced step mean ms {'in': 3.32, 'dev': 65.42, 'rd': 0.46, 'step': 69.28}
+## job a7
+09:53:10 BENCH B=8 layers (d0->d1): mean 59.32 ms  min 55.29  max 94.95
+09:53:10 BENCH B=8 head (d1->h1): mean 1.50 ms  min 1.44  max 2.72
+09:53:12 BENCH B=8 layers+head (d0->h1): mean 58.34 ms  min 56.66  max 62.84
+ROWSHA rgq6     code_cpp_D:664dd5c7d06ex1 code_cpp_E:f91b1a0d5166x1 code_py_D:c7c09ffbc7fcx1 code_py_E:c7c09ffbc7fcx1 wiki_a_D:0d32e2bac1b5x1 wiki_a_E:f1249f91cec0x1 wiki_b_D:7bc47da3ca9bx1 wiki_b_E:bfbb43ab1428x1
+ACC rgq6     y sha 799264741bd8240b  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0341 p50 0.0250 p95 0.0964 max 0.382  KL 0.00161  top-1 98.8 %  (n=512)
+STEP rgq6: teacher-forced step mean ms {'in': 3.31, 'dev': 62.73, 'rd': 0.44, 'step': 66.56}
+## job a8
+10:07:34 BENCH B=8 layers (d0->d1): mean 55.70 ms  min 55.12  max 58.45
+10:07:34 BENCH B=8 head (d1->h1): mean 1.45 ms  min 1.44  max 1.47
+10:07:36 BENCH B=8 layers+head (d0->h1): mean 57.43 ms  min 56.62  max 61.52
+ROWSHA rgkf     code_cpp_D:664dd5c7d06ex1 code_cpp_E:f91b1a0d5166x1 code_py_D:c7c09ffbc7fcx1 code_py_E:c7c09ffbc7fcx1 wiki_a_D:0d32e2bac1b5x1 wiki_a_E:f1249f91cec0x1 wiki_b_D:7bc47da3ca9bx1 wiki_b_E:bfbb43ab1428x1
+ACC rgkf     y sha 799264741bd8240b  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0341 p50 0.0250 p95 0.0964 max 0.382  KL 0.00161  top-1 98.8 %  (n=512)
+STEP rgkf: teacher-forced step mean ms {'in': 3.55, 'dev': 60.26, 'rd': 0.46, 'step': 64.34}
+## job a9
+10:13:54 BENCH B=12 layers (d0->d1): mean 60.50 ms  min 58.59  max 64.89
+10:13:54 BENCH B=12 head (d1->h1): mean 1.45 ms  min 1.44  max 1.55
+10:13:57 BENCH B=12 layers+head (d0->h1): mean 68.59 ms  min 60.42  max 102.49
+ROWSHA rg12     code_cpp_D:664dd5c7d06ex2 code_cpp_E:f91b1a0d5166x1 code_py_D:c7c09ffbc7fcx1 code_py_E:c7c09ffbc7fcx2 wiki_a_D:0d32e2bac1b5x2 wiki_a_E:f1249f91cec0x1 wiki_b_D:7bc47da3ca9bx1 wiki_b_E:bfbb43ab1428x2
+ACC rg12     y sha 9f0cb600670749ab  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0343 p50 0.0250 p95 0.0968 max 0.382  KL 0.00167  top-1 98.7 %  (n=768)
+STEP rg12: teacher-forced step mean ms {'in': 4.87, 'dev': 62.68, 'rd': 0.46, 'step': 68.1}
+## job a13
+10:35:15 BENCH B=6 layers (d0->d1): mean 53.24 ms  min 52.97  max 53.87
+10:35:15 BENCH B=6 head (d1->h1): mean 1.44 ms  min 1.42  max 1.46
+10:35:17 BENCH B=6 layers+head (d0->h1): mean 54.84 ms  min 54.59  max 57.35
+ROWSHA rg6      code_cpp_D:664dd5c7d06ex1 code_py_E:c7c09ffbc7fcx1 wiki_a_D:0d32e2bac1b5x1 wiki_a_E:f1249f91cec0x1 wiki_b_D:7bc47da3ca9bx1 wiki_b_E:bfbb43ab1428x1
+ACC rg6      y sha 7e6b88b5b222c806  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0306 p50 0.0221 p95 0.0752 max 0.382  KL 0.00149  top-1 98.4 %  (n=384)
+STEP rg6: teacher-forced step mean ms {'in': 2.2, 'dev': 54.78, 'rd': 0.21, 'step': 57.23}
+## job a14
+10:37:28 BENCH B=4 layers (d0->d1): mean 51.42 ms  min 51.27  max 51.62
+10:37:28 BENCH B=4 head (d1->h1): mean 1.45 ms  min 1.44  max 1.46
+10:37:30 BENCH B=4 layers+head (d0->h1): mean 53.07 ms  min 52.94  max 53.29
+ROWSHA rg4      code_cpp_D:664dd5c7d06ex1 code_py_E:c7c09ffbc7fcx1 wiki_a_D:0d32e2bac1b5x1 wiki_b_E:bfbb43ab1428x1
+ACC rg4      y sha ee2169893dda98d9  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0349 p50 0.0250 p95 0.1051 max 0.382  KL 0.00181  top-1 98.4 %  (n=256)
+STEP rg4: teacher-forced step mean ms {'in': 1.53, 'dev': 53.06, 'rd': 0.2, 'step': 54.82}
+## job a11
+10:19:56 BENCH B=16 layers (d0->d1): mean 63.33 ms  min 61.61  max 70.42
+10:19:56 BENCH B=16 head (d1->h1): mean 1.47 ms  min 1.40  max 3.00
+10:19:58 BENCH B=16 layers+head (d0->h1): mean 64.26 ms  min 63.24  max 68.55
+10:39:54 BENCH B=16 layers (d0->d1): mean 69.39 ms  min 69.14  max 69.84
+10:39:54 BENCH B=16 head (d1->h1): mean 1.41 ms  min 1.40  max 1.43
+10:39:57 BENCH B=16 layers+head (d0->h1): mean 70.90 ms  min 70.67  max 71.29
+ROWSHA rg16     code_cpp_D:664dd5c7d06ex2 code_cpp_E:f91b1a0d5166x2 code_py_D:c7c09ffbc7fcx2 code_py_E:c7c09ffbc7fcx2 wiki_a_D:0d32e2bac1b5x2 wiki_a_E:f1249f91cec0x2 wiki_b_D:7bc47da3ca9bx2 wiki_b_E:bfbb43ab1428x2
+ACC rg16     y sha 60b043b3e2c1dd96  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0341 p50 0.0250 p95 0.0967 max 0.382  KL 0.00161  top-1 98.8 %  (n=1024)
+ROWSHA row16    code_cpp_D:664dd5c7d06ex2 code_cpp_E:f91b1a0d5166x2 code_py_D:c7c09ffbc7fcx2 code_py_E:c7c09ffbc7fcx2 wiki_a_D:0d32e2bac1b5x2 wiki_a_E:f1249f91cec0x2 wiki_b_D:7bc47da3ca9bx2 wiki_b_E:bfbb43ab1428x2
+ACC row16    y sha 60b043b3e2c1dd96  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.0341 p50 0.0250 p95 0.0967 max 0.382  KL 0.00161  top-1 98.8 %  (n=1024)
+STEP rg16: teacher-forced step mean ms {'in': 6.82, 'dev': 65.01, 'rd': 0.51, 'step': 72.42}
+STEP row16: teacher-forced step mean ms {'in': 5.1, 'dev': 70.88, 'rd': 0.25, 'step': 76.28}
+## job a10
+10:16:52 BENCH B=5 layers (d0->d1): mean 54.17 ms  min 52.33  max 59.55
+10:16:52 BENCH B=5 head (d1->h1): mean 1.48 ms  min 1.44  max 2.10
+10:16:55 BENCH B=5 layers+head (d0->h1): mean 55.12 ms  min 53.95  max 62.15
+ROWSHA rg5      code_cpp_D:664dd5c7d06ex1 code_py_E:63fa3280f5c2x1 wiki_a_D:ea90e52a4756x1 wiki_b_D:563460b2ed0cx1 wiki_b_E:bfbb43ab1428x1
+ACC rg5      y sha dd418e4a5e917016  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.6664 p50 0.8445 p95 1.4017 max 1.503  KL 5.93722  top-1 39.7 %  (n=320)
+STEP rg5: teacher-forced step mean ms {'in': 2.54, 'dev': 56.83, 'rd': 0.45, 'step': 59.89}
+## job a12
+10:33:03 BENCH B=5 layers (d0->d1): mean 53.77 ms  min 53.55  max 54.39
+10:33:03 BENCH B=5 head (d1->h1): mean 1.45 ms  min 1.44  max 1.46
+10:33:06 BENCH B=5 layers+head (d0->h1): mean 55.42 ms  min 55.23  max 55.63
+ROWSHA row5     code_cpp_D:652f70dcc2d8x1 code_py_E:621e131b9771x1 wiki_a_D:09e48a8078d4x1 wiki_b_D:55cb10e33c1bx1 wiki_b_E:55cb10e33c1bx1
+ACC row5     y sha ce22f571d82da498  logits rel-L2 vs f32 ref (same fp8 weights): mean nan p50 nan p95 nan max nan  KL nan  top-1 1.6 %  (n=320)
+STEP row5: teacher-forced step mean ms {'in': 1.97, 'dev': 55.33, 'rd': 0.24, 'step': 57.58}
+## job a15
+10:42:29 BENCH B=7 layers (d0->d1): mean 54.30 ms  min 53.96  max 54.70
+10:42:29 BENCH B=7 head (d1->h1): mean 1.43 ms  min 1.42  max 1.44
+10:42:31 BENCH B=7 layers+head (d0->h1): mean 55.66 ms  min 55.53  max 55.87
+10:47:09 BENCH B=7 layers (d0->d1): mean 56.23 ms  min 56.11  max 56.33
+10:47:09 BENCH B=7 head (d1->h1): mean 1.43 ms  min 1.43  max 1.44
+10:47:12 BENCH B=7 layers+head (d0->h1): mean 57.88 ms  min 57.76  max 57.99
+ROWSHA rg7      code_cpp_D:664dd5c7d06ex1 code_cpp_E:b88dfe00a479x1 code_py_E:ab4d6065d1b3x1 wiki_a_D:7a3b7439a0e8x1 wiki_a_E:6afdb6f27646x1 wiki_b_D:7bc47da3ca9bx1 wiki_b_E:bfbb43ab1428x1
+ACC rg7      y sha cb9e41f8ee5383f4  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.6768 p50 0.8104 p95 1.5870 max 2.238  KL 5.84266  top-1 42.4 %  (n=448)
+ROWSHA row7     code_cpp_D:664dd5c7d06ex1 code_cpp_E:af73aa68a8b4x1 code_py_E:39068e0a4014x1 wiki_a_D:f62c574c0c9ax1 wiki_a_E:c5a941f595c6x1 wiki_b_D:7bc47da3ca9bx1 wiki_b_E:bfbb43ab1428x1
+ACC row7     y sha 68e7efc7f39387c0  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.7636 p50 0.8270 p95 1.7399 max 2.187  KL 6.90459  top-1 42.4 %  (n=448)
+STEP rg7: teacher-forced step mean ms {'in': 2.47, 'dev': 55.69, 'rd': 0.2, 'step': 58.4}
+STEP row7: teacher-forced step mean ms {'in': 2.5, 'dev': 57.92, 'rd': 0.23, 'step': 60.7}
+## job a16
+10:44:42 BENCH B=5 layers (d0->d1): mean 54.84 ms  min 54.66  max 55.09
+10:44:42 BENCH B=5 head (d1->h1): mean 1.45 ms  min 1.44  max 1.46
+10:44:45 BENCH B=5 layers+head (d0->h1): mean 56.69 ms  min 56.37  max 59.59
+ROWSHA row5f8   code_cpp_D:3e739e7c036dx1 code_py_E:8cc31e2336fcx1 wiki_a_D:4ae4d9393737x1 wiki_b_D:de67ca4e3ff5x1 wiki_b_E:b493bb5e246ax1
+ACC row5f8   y sha f99aad81e7475f77  logits rel-L2 vs f32 ref (same fp8 weights): mean 0.7141 p50 0.9304 p95 1.4716 max 1.627  KL 6.89741  top-1 39.1 %  (n=320)
+STEP row5f8: teacher-forced step mean ms {'in': 2.0, 'dev': 56.45, 'rd': 0.25, 'step': 58.75}
+# a2: rowgroup p1 (B 8) + 90-step free run; a3: rowgroup and per-row path in one job (B 8); a7 / a8: the two removed append orders (K on 6 queues; K first)
+# a9: B 12 (groups 8 + 4); a13: B 6; a14: B 4; a11: B 16 rowgroup and per-row; a10: B 5 rowgroup; a12: B 5 per-row (NaN); a15: B 7 both; a16: B 5 per-row, fp8 GEMM inputs
+# (a2's FLIPS line was printed by a broken summary: the job line "flips vs host f32 head 10/720" is the count)

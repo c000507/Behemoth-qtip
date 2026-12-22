@@ -229,3 +229,10 @@ The fp8-KV prefill (section 6 lever 5b, docs/neuron-fp8kv.md section 7) now runs
 8192 / 16384 (was 1,768 / 1,548 / 1,130 / 827). Profile of the 128-row layer (attention half 0.40 ms, MLP half 1.38 ms: PE 65 % active in the
 MLP, weight DMA active 238 GB/s but idle ~25 % of the time), the dequantised-K/V attention with a 3-stage pipeline, the MLP stall fixes and
 the reasons 256 rows per pass was not built: docs/neuron-fp8kv.md section 10.
+
+## 8. Update (branch neff-prefill2): bf16 GEMM inputs, ACT column scales, split all-reduce send, rms split
+
+Default prefill now 2,257 / 2,073 / 1,684 / 1,329 tok/s at T0 = 0 / 2048 / 8192 / 16384 (was 1,961 / 1,820 / 1,509 / 1,218 in the
+same session; 2,350 / 2,149 / 1,734 / 1,354 with the opt-in bf16 all-reduce), and the logits error of prefill + decode against
+the f32 reference over the same fp8 weights went from 0.130 to 0.034: docs/neuron-loop.md section 19 (profile, lever table,
+accuracy, switches `PF_G16 / PF_AR16 / PF_CSA / PF_ARSPLIT / PF_RMSA`).

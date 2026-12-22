@@ -3,7 +3,7 @@
 
 Every serving builder is deterministic python: for a fixed config the five engine streams (PE / ACT / DVE / Pool / SP)
 are fixed bytes. A change to any of them can alter device numerics or timing without any off-device signal (there is no
-emulator), so the streams of ~15 representative configs are hashed (sha256) and committed in tools/stream_hashes.json.
+emulator), so the streams of ~20 representative configs are hashed (sha256) and committed in tools/stream_hashes.json.
 
   python3 tools/stream_hashes.py            compare against the committed file (exit 1 on any difference)
   python3 tools/stream_hashes.py --update   rewrite the file (do this in the same commit as an intended change,
@@ -51,9 +51,14 @@ def head(M, **kw):
     return f
 
 
-def pf(T0, K, S, mlp=True):
+# the prefill kernel switches (prefill_stream.Cfg): FP8IN = the pre-2026-12-21 path (fp8 GEMM inputs, f32 all-reduce, DVE
+# column scales, DVE rms) - kept byte-identical behind PF_G16=none PF_AR16=0 PF_CSA=0 PF_ARSPLIT=0 PF_RMSA=0
+FP8IN = dict(gin16="", ar16=0, csa=0, arsplit=0, rmsa=0)
+
+
+def pf(T0, K, S, mlp=True, **sw):
     def f():
-        return ps.build_layers(ps.Cfg(T0=T0, kv8=True, S=S), K, mlp=mlp)[0]
+        return ps.build_layers(ps.Cfg(T0=T0, kv8=True, S=S, **sw), K, mlp=mlp)[0]
     return f
 
 
@@ -70,7 +75,24 @@ CONFIGS = {
     "batch kv8 B2 S512 K2 pmask": dec(2, 512, 2, pmask=True),
     "batch kv8 B2 S2048 K5 pmask dapp": dec(2, 2048, 5, pmask=True, dapp=True),
     "batch kv8 B8 S512 K2 pmask dapp": dec(8, 512, 2, pmask=True, dapp=True),
+    "batch kv8 B2 S2048 K5 pmask dapp gin16": dec(2, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}),
+    "batch kv8 B8 S2048 K5 pmask dapp gin16": dec(8, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}),
+    # the serving default of tools/loop_tp.py since 2026-12-21: bf16 GEMM inputs + the streamed-attention schedule switches
+    "batch kv8 B2 S2048 K5 pmask dapp gin16 kv": dec(2, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
+    "batch kv8 B8 S2048 K5 pmask dapp gin16 kv": dec(8, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
+    "batch kv8 B8 S512 K2 pmask dapp noguard": dec(8, 512, 2, pmask=True, dapp=True, dapp_guard=None),
+    # row-group decode attention (Cfg.attn = "rowgroup", docs/neuron-loop.md section 20)
+    "batch kv8 B2 S2048 K5 pmask dapp gin16 rowgroup": dec(2, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+    "batch kv8 B8 S2048 K5 pmask dapp gin16 rowgroup": dec(8, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+    "batch kv8 B12 S1024 K2 pmask dapp gin16 rowgroup": dec(12, 1024, 2, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+    # odd batch sizes (docs/neuron-loop.md 20.6): the PE transposes of odd M write even-stride PSUM tiles
+    "batch kv8 B3 S512 K2 pmask dapp": dec(3, 512, 2, pmask=True, dapp=True),
+    "batch kv8 B5 S2048 K5 pmask dapp gin16 kv": dec(5, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
+    "batch kv8 B5 S2048 K5 pmask dapp gin16 rowgroup": dec(5, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+    "batch kv8 B7 S1024 K2 pmask dapp gin16 rowgroup": dec(7, 1024, 2, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+    "head B3": head(3),
     "head B2": head(2),
+    "head B8 lm16": head(8, gin16={"lm"}),
     "head B8 dbglog": head(8, dbglog=True),
     "batch kv8 B4 S512 K2": dec(4, 512, 2),
     "batch kv8 B16 S2048 K1 alias b16": dec(16, 2048, 1, alias=True, b16={"gu", "rms", "o"}),
@@ -79,6 +101,9 @@ CONFIGS = {
     "prefill kv8 T0=0 K5 S2048": pf(0, 5, 2048),
     "prefill kv8 T0=1920 K5 S2048": pf(1920, 5, 2048),
     "prefill kv8 T0=2048 K4 S2560": pf(2048, 4, 2560),
+    "prefill kv8 T0=0 K5 S2048 fp8in": pf(0, 5, 2048, **FP8IN),
+    "prefill kv8 T0=1920 K5 S2048 fp8in": pf(1920, 5, 2048, **FP8IN),
+    "prefill kv8 T0=2048 K4 S2560 fp8in": pf(2048, 4, 2560, **FP8IN),
     "block_stream large f32": blk(False),
     "block_stream large fp8": blk(True),
 }

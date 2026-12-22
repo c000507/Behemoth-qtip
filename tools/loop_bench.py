@@ -20,5 +20,6 @@ for i in range(N + 3):
     us = d.run(a, b)
     if i >= 3:
         ts.append(us)
-print(f"BENCH {plan} {a}->{b}: mean {np.mean(ts) / 1e3:.2f} ms  min {np.min(ts) / 1e3:.2f}  max {np.max(ts) / 1e3:.2f} (n={N})", flush=True)
+print(f"BENCH {plan} {a}->{b}: mean {np.mean(ts) / 1e3:.2f} ms  min {np.min(ts) / 1e3:.2f}  max {np.max(ts) / 1e3:.2f} "
+      f"p50 {np.median(ts) / 1e3:.2f}  p10 {np.percentile(ts, 10) / 1e3:.2f}  p90 {np.percentile(ts, 90) / 1e3:.2f} (n={N})", flush=True)
 d.close()

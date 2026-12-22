@@ -1,0 +1,59 @@
+  300.46    0.00 ?        DMA_DIRECT2D               {'operands': 'S[5] (Tensor)>=76 semaphore=20 sem_increment=16  src_elem_size=2048 dst_elem
+  300.58    0.64 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=77 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2001000[1
+  301.25    1.11 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=256 S[6] (Vector)++@complete op=ADD src0=fp32@0x13dc0[1,1,1][
+  301.32    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=20 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pa
+  302.39    0.67 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=257 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x13d80[0,
+  302.47    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=21 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pa
+  303.08    0.65 ?        TENSOR_REDUCE              {'operands': 'S[6] (Vector)>=258 S[6] (Vector)++@complete op=MIN dim=X src=fp32@0x13dc0[1,
+  303.16    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=20 sem_increment=16  src_elem_size=64 dst_elem_size=64 src_patter
+  303.74    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=20 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pa
+  303.77    0.19 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=259 S[6] (Vector)++@complete op=MIN src0=fp32@0xf280[1,1,1][1
+  303.87    0.56 ?        TENSOR_REDUCE              {'operands': 'S[4] (Scalar)>=49 S[6] (Vector)++@complete op=ADD dim=X src=bfloat16@0xdbc0[
+  303.99    0.16 ?        ACTIVATE                   {'operands': 'S[6] (Vector)>=260 S[4] (Scalar)++@complete EXP bias_ptr=fp32@0xf200 src=fp3
+  304.08    0.45 ?        ACTIVATE                   {'operands': 'S[4] (Scalar)++@complete EXP bias_ptr=fp32@0xf200 src=fp32@0x13dc0[1,1,1][51
+  304.46    0.19 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=261 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0xf400[1,1
+  304.68    0.19 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=262 S[6] (Vector)++@complete op=ADD src0=fp32@0xf400[1,1,1][1
+  304.90    0.41 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=263 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0xebc0[1,1
+  305.24    0.32 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=78 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002800[1
+  306.02    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[6] (Vector)>=245 setter=0   '}
+  306.11    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[20] (qGpSimdDynamic)>=512 setter=0   '}
+  306.19    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[21] (qGpSimdDynamic)>=128 setter=0   '}
+  306.27    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[20] (qGpSimdDynamic)>=512 setter=0   '}
+  306.51    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[6] (Vector)>=255 setter=0   '}
+  306.55    0.29 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=79 S[6] (Vector)++@complete op=ADD src0=fp32@0xebc0[1,1,1][12
+  307.17    0.00 ?        DMA_DIRECT2D               {'operands': 'S[5] (Tensor)>=79 semaphore=9 sem_increment=16  src_elem_size=2048 dst_elem_
+  307.29    0.64 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=80 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2001800[1
+  307.96    1.11 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=267 S[6] (Vector)++@complete op=ADD src0=fp32@0x12580[1,1,1][
+  308.03    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=9 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pat
+  309.10    0.67 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=268 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x12540[0,
+  309.18    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=11 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pa
+  309.80    0.65 ?        TENSOR_REDUCE              {'operands': 'S[6] (Vector)>=269 S[6] (Vector)++@complete op=MIN dim=X src=fp32@0x12580[1,
+  309.87    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=9 sem_increment=16  src_elem_size=64 dst_elem_size=64 src_pattern
+  310.45    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=9 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pat
+  310.48    0.19 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=270 S[6] (Vector)++@complete op=MIN src0=fp32@0xf2c0[1,1,1][1
+  310.58    0.56 ?        TENSOR_REDUCE              {'operands': 'S[4] (Scalar)>=51 S[6] (Vector)++@complete op=ADD dim=X src=bfloat16@0xd7c0[
+  310.70    0.16 ?        ACTIVATE                   {'operands': 'S[6] (Vector)>=271 S[4] (Scalar)++@complete EXP bias_ptr=fp32@0xf240 src=fp3
+  310.79    0.45 ?        ACTIVATE                   {'operands': 'S[4] (Scalar)++@complete EXP bias_ptr=fp32@0xf240 src=fp32@0x12580[1,1,1][51
+  311.18    0.19 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=272 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0xf400[1,1
+  311.40    0.19 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=273 S[6] (Vector)++@complete op=ADD src0=fp32@0xf400[1,1,1][1
+  311.62    0.41 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=274 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0xebc0[1,1
+  311.95    0.33 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=81 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2002000[1
+  312.74    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[6] (Vector)>=256 setter=0   '}
+  312.83    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[9] (qGpSimdDynamic)>=576 setter=0   '}
+  312.91    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[11] (qGpSimdDynamic)>=144 setter=0   '}
+  312.99    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[9] (qGpSimdDynamic)>=576 setter=0   '}
+  313.22    0.01 ?        EVENT_SEMAPHORE            {'operands': 'S[6] (Vector)>=266 setter=0   '}
+  313.26    0.29 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=82 S[6] (Vector)++@complete op=ADD src0=fp32@0xebc0[1,1,1][12
+  313.88    0.00 ?        DMA_DIRECT2D               {'operands': 'S[5] (Tensor)>=82 semaphore=18 sem_increment=16  src_elem_size=2048 dst_elem
+  314.02    0.64 ?        TENSOR_TENSOR              {'operands': 'S[5] (Tensor)>=83 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x2001000[1
+  314.68    1.11 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=278 S[6] (Vector)++@complete op=ADD src0=fp32@0x15600[1,1,1][
+  314.76    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=18 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pa
+  315.82    0.67 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=279 S[6] (Vector)++@complete op=MULTIPLY src0=fp32@0x155c0[0,
+  315.91    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=19 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pa
+  316.52    0.65 ?        TENSOR_REDUCE              {'operands': 'S[6] (Vector)>=280 S[6] (Vector)++@complete op=MIN dim=X src=fp32@0x15600[1,
+  316.60    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=18 sem_increment=16  src_elem_size=64 dst_elem_size=64 src_patter
+  317.18    0.00 ?        DMA_DIRECT2D               {'operands': ' semaphore=18 sem_increment=16  src_elem_size=2048 dst_elem_size=2048 src_pa
+  317.20    0.19 ?        TENSOR_TENSOR              {'operands': 'S[6] (Vector)>=281 S[6] (Vector)++@complete op=MIN src0=fp32@0xf280[1,1,1][1
+  317.31    0.56 ?        TENSOR_REDUCE              {'operands': 'S[4] (Scalar)>=53 S[6] (Vector)++@complete op=ADD dim=X src=bfloat16@0xdbc0[
+  317.43    0.16 ?        ACTIVATE                   {'operands': 'S[6] (Vector)>=282 S[4] (Scalar)++@complete EXP bias_ptr=fp32@0xf1c0 src=fp3
+  317.51    0.45 ?        ACTIVATE                   {'operands': 'S[4] (Scalar)++@complete EXP bias_ptr=fp32@0xf1c0 src=fp32@0x15600[1,1,1][51

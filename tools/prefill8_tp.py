@@ -70,7 +70,7 @@ def steps(p, nL, shA, shM, L, K, nm_, dbg_nf):
 
 
 def attn(work, T0, S=None):
-    c = ps.Cfg(T0=T0, kv8=True, S=S)
+    c = ps.Cfg(T0=T0, kv8=True, S=S, gin16="", ar16=0, csa=0, arsplit=0, rmsa=0)      # f32 o tiles for the dbg read-out
     NTq = c.RT + c.VT
     dbg = [("PT", NTq * 128), ("o", c.NQ * 128)]
     p, nL, shA, shM, na, nm_ = setup(work, c, 1, 1, False, dbg, False, f"pf8a{T0}")
@@ -160,10 +160,10 @@ def chain(work, L, NB, K, save=""):
 PROF_SH = """
 export PATH=/usr/local/bin:/opt/aws/neuron/bin:$PATH HOME=/home/ubuntu NEURON_RT_VISIBLE_CORES=0-1 NEURON_RT_ROOT_COMM_ID=127.0.0.1:62129
 mkdir -p prof.cap && cp {neff} prof.cap/graph.neff && cd prof.cap
-neuron-profile capture -n graph.neff -s ../prof.ntff --collectives-workers-per-node 2 --collectives-worker-count 2 --num-exec 3 --profile-nth-exec 3 > cap.log 2>&1 || echo capture rc $?
+$LOCK neuron-profile capture -n graph.neff -s ../prof.ntff --collectives-workers-per-node 2 --collectives-worker-count 2 --num-exec 3 --profile-nth-exec 3 > cap.log 2>&1 || echo capture rc $?
 for f in ../prof*.ntff; do b=${{f%.ntff}}; neuron-profile view -n graph.neff -s $f --output-format json --output-file $b.json > view.log 2>&1; done
 cd ..
-for j in prof*.json; do echo == $j; {py} ana.py $j --seg {seg} --bins {bins} --top 14; done
+for j in prof*.json; do echo == $j; {py} ana.py $j --seg {seg} --bins {bins} --top 14 --ar 4 --dmasz; done
 if [ -n "{win}" ]; then {py} prefill_win.py prof_rank_0_exec_3.json {win} | head -600; fi
 rm -f prof*.json prof*.ntff
 """

@@ -33,7 +33,9 @@ REG = os.environ.get("AWS_REGION", "us-east-1")
 AWS = "/snap/bin/aws" if Path("/snap/bin/aws").exists() else "aws"
 VENV_PY = "/tmp/opencode/venv/bin/python"
 SRC = Path(__file__).resolve().parent / "neurond" / "neffchain.cpp"
-BOXDIR = "/home/ubuntu/work/nd_direct"
+BOXDIR = os.environ.get("NEFFCHAIN_BOXDIR", "/home/ubuntu/work/nd_direct")      # per-agent dir: own neffchain build
+# device runs of several agents share the box: every device command takes this lock (released between runs)
+LOCK = os.environ.get("NEFFCHAIN_LOCK", "flock -w 7200 /home/ubuntu/work/DEVICE.lock")
 
 
 def presign_put(key: str) -> str:
@@ -102,10 +104,10 @@ if [ ! -x {BOXDIR}/neffchain ] || ! cmp -s neffchain.cpp {BOXDIR}/neffchain.cpp;
 fi
 mkdir -p out
 if [ -f plan/pre.sh ]; then (cd plan && timeout {pre_timeout} bash pre.sh) > out/pre.log 2>&1; echo "pre rc=$?"; tail -5 out/pre.log; fi
-NEFFCHAIN_VERBOSE=1 timeout {timeout} {BOXDIR}/neffchain plan/plan.txt out > stdout.txt 2> stderr.txt
+NEFFCHAIN_VERBOSE=1 {LOCK} timeout {timeout} {BOXDIR}/neffchain plan/plan.txt out > stdout.txt 2> stderr.txt
 echo "rc=$?"
 cp stdout.txt stderr.txt out/ 2>/dev/null
-if [ -f plan/post.sh ]; then (cd plan && timeout {timeout} bash post.sh ../out) > out/post.log 2>&1; echo "post rc=$?"; tail -40 out/post.log; fi
+if [ -f plan/post.sh ]; then (cd plan && LOCK="{LOCK}" timeout {timeout} bash post.sh ../out) > out/post.log 2>&1; echo "post rc=$?"; tail -40 out/post.log; fi
 tar czf out.tgz out
 U=$(echo {url_b64} | base64 -d)
 curl -sS -X PUT -T out.tgz "$U" >/dev/null && echo PUT_OK

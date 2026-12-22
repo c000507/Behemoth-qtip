@@ -13,6 +13,13 @@
   "Pool0.bin": "20874335d91ad12bb97c",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
+ "batch kv8 B12 S1024 K2 pmask dapp gin16 rowgroup": {
+  "Activation0.bin": "6c0d48c12a1814f33e2f",
+  "DVE0.bin": "b1137f3e11e7784c9211",
+  "PE0.bin": "26d28154db1d87c92029",
+  "Pool0.bin": "a679c7fe1f4244c52693",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
  "batch kv8 B16 S2048 K1 alias b16": {
   "Activation0.bin": "e2b43db5462ac7f65f22",
   "DVE0.bin": "7ee25d29cadf9cbaeeee",
@@ -45,7 +52,28 @@
   "Activation0.bin": "cf2c6a87c052cd63cfc4",
   "DVE0.bin": "79c3cdc009c69779ff3d",
   "PE0.bin": "a5e6aced4478f6f2acbf",
-  "Pool0.bin": "2078b4434d5e4ee64f1b",
+  "Pool0.bin": "50d233fc01a6c0750d8a",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B2 S2048 K5 pmask dapp gin16": {
+  "Activation0.bin": "024590557a7a1a4ba216",
+  "DVE0.bin": "30f13d8ea4757def6ef9",
+  "PE0.bin": "b087a10f73d642349952",
+  "Pool0.bin": "a67550311d333aad9e25",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B2 S2048 K5 pmask dapp gin16 kv": {
+  "Activation0.bin": "f6bf06e99d21561d7626",
+  "DVE0.bin": "0345d408fa825d8417d8",
+  "PE0.bin": "c0621d345780de443e1f",
+  "Pool0.bin": "365748f22ff9c4b99bfd",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B2 S2048 K5 pmask dapp gin16 rowgroup": {
+  "Activation0.bin": "6685e1cb0bf26a1ccc4a",
+  "DVE0.bin": "3a3fda4de6df943d06ef",
+  "PE0.bin": "536f5b528e6bd91449d1",
+  "Pool0.bin": "cc9f6864b4c4200eb4f0",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
  "batch kv8 B2 S512 K2 pmask": {
@@ -55,6 +83,13 @@
   "Pool0.bin": "60a0b3ab508e27784a66",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
+ "batch kv8 B3 S512 K2 pmask dapp": {
+  "Activation0.bin": "92e5b2c92d3927c49195",
+  "DVE0.bin": "8ae2dde258d75868b218",
+  "PE0.bin": "ed9c7d3d3e70b729de34",
+  "Pool0.bin": "681eb7f7472736c2b435",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
  "batch kv8 B4 S512 K2": {
   "Activation0.bin": "bd3b1ea0f7ad3ed3b460",
   "DVE0.bin": "2bf7db81c9782c4b9040",
@@ -62,7 +97,56 @@
   "Pool0.bin": "6d98eccfa4f8eda52cbf",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
+ "batch kv8 B5 S2048 K5 pmask dapp gin16 kv": {
+  "Activation0.bin": "03cf94baf250c6122f13",
+  "DVE0.bin": "e928e62198af3530dbf9",
+  "PE0.bin": "78e5bb1c2af5cb636405",
+  "Pool0.bin": "dc17919577ae67ac77cb",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B5 S2048 K5 pmask dapp gin16 rowgroup": {
+  "Activation0.bin": "806aa41b791b18465fc6",
+  "DVE0.bin": "cf7b315972997185c6e1",
+  "PE0.bin": "c0bd68ab288819d42113",
+  "Pool0.bin": "1d92dd11d23620898ef5",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B7 S1024 K2 pmask dapp gin16 rowgroup": {
+  "Activation0.bin": "5e17318bb581066e8066",
+  "DVE0.bin": "8e9746b95b2f51385103",
+  "PE0.bin": "addc9ed9c3ea7ed031d4",
+  "Pool0.bin": "afad8bae7701ab8a0439",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B8 S2048 K5 pmask dapp gin16": {
+  "Activation0.bin": "be461a5049c42eb5d386",
+  "DVE0.bin": "8828ab8787dea1ea970f",
+  "PE0.bin": "d9449fa6ebd496bf7a92",
+  "Pool0.bin": "6fe09ea3bc8d840bc64d",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B8 S2048 K5 pmask dapp gin16 kv": {
+  "Activation0.bin": "ed3a9e3971add4efd13a",
+  "DVE0.bin": "b44e3f23e99f8076c3c9",
+  "PE0.bin": "660afe82dfbfd3be0a9f",
+  "Pool0.bin": "32239e316e5d5b6da8fc",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B8 S2048 K5 pmask dapp gin16 rowgroup": {
+  "Activation0.bin": "cb87e60c4b8e521bc7e9",
+  "DVE0.bin": "a7cbb89a904210fccb8e",
+  "PE0.bin": "568e1255a481b6c0ba84",
+  "Pool0.bin": "d9aef417d3b0f0d03111",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
  "batch kv8 B8 S512 K2 pmask dapp": {
+  "Activation0.bin": "d764f03f619fc0f2d469",
+  "DVE0.bin": "f0692f747f6d6cb3e882",
+  "PE0.bin": "b82a3414fc0aabe2aaff",
+  "Pool0.bin": "d8488e0b94f27a265a71",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "batch kv8 B8 S512 K2 pmask dapp noguard": {
   "Activation0.bin": "d764f03f619fc0f2d469",
   "DVE0.bin": "f0692f747f6d6cb3e882",
   "PE0.bin": "b82a3414fc0aabe2aaff",
@@ -90,6 +174,13 @@
   "Pool0.bin": "385ee14753b6a83b0b45",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
+ "head B3": {
+  "Activation0.bin": "dbb9b75f0855d92e79d2",
+  "DVE0.bin": "c975cfc9c9766644dd73",
+  "PE0.bin": "f89dacb34b97cee3e45b",
+  "Pool0.bin": "d5eee5dd819a3b674ef4",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
  "head B8 dbglog": {
   "Activation0.bin": "9798e41ce8a7e4e52208",
   "DVE0.bin": "3a1c9906682dfb6281ac",
@@ -97,7 +188,21 @@
   "Pool0.bin": "347c43f53d1ad2d92571",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
+ "head B8 lm16": {
+  "Activation0.bin": "e9234396eef4b7f6562d",
+  "DVE0.bin": "f7ddb042c63acd86ec0d",
+  "PE0.bin": "a7616b5e3a74abc1c6a6",
+  "Pool0.bin": "6802c26125c1fe94a586",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
  "prefill kv8 T0=0 K5 S2048": {
+  "Activation0.bin": "daa9bdbd526760696057",
+  "DVE0.bin": "47f9f3a2b0e51c588901",
+  "PE0.bin": "a774641988de28719eaa",
+  "Pool0.bin": "d3e06a62d3c186118c23",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "prefill kv8 T0=0 K5 S2048 fp8in": {
   "Activation0.bin": "0887e1e7f0405e073704",
   "DVE0.bin": "bdecd2eaea052a752d49",
   "PE0.bin": "3ea663587a6e03d3f5b8",
@@ -105,17 +210,31 @@
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
  "prefill kv8 T0=1920 K5 S2048": {
+  "Activation0.bin": "7234b0fde618876530d1",
+  "DVE0.bin": "388c2744a62f13d0414e",
+  "PE0.bin": "5815eee5c4a78a318045",
+  "Pool0.bin": "37928241a1925039ca8d",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "prefill kv8 T0=1920 K5 S2048 fp8in": {
   "Activation0.bin": "7ebc96c48b3fbc939d52",
   "DVE0.bin": "0da9c37214646cda5d91",
   "PE0.bin": "0b1cb9108b8ab392bad6",
-  "Pool0.bin": "9f369a2aac29ec4ded1e",
+  "Pool0.bin": "b6633142a4d9a1e2a97a",
   "SP0.bin": "0e74656a109ed5ec5df2"
  },
  "prefill kv8 T0=2048 K4 S2560": {
+  "Activation0.bin": "e6ae31b5de001f454ced",
+  "DVE0.bin": "b82ca8547a2a6905ce53",
+  "PE0.bin": "88ff0b56e9d8a19cac6e",
+  "Pool0.bin": "ae4970008d8e77d51456",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "prefill kv8 T0=2048 K4 S2560 fp8in": {
   "Activation0.bin": "024b2d853e8e8ba0db0f",
   "DVE0.bin": "1c3d1d9d2f2c00abfcab",
   "PE0.bin": "3dd91d9de92dd3faf772",
-  "Pool0.bin": "09d730efe47db2f51f3a",
+  "Pool0.bin": "747066add52fa02bcd6e",
   "SP0.bin": "0e74656a109ed5ec5df2"
  }
 }

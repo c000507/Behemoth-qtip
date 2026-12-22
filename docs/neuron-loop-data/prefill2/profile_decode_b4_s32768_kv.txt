@@ -1,0 +1,50 @@
+file prof.json
+ total_time 2471.7 us  instr span 2471.6 us  hbm_read 431.78 MB  hbm_write 0.25 MB  -> 174.7 GB/s over the span; dma_active 2102.0 us
+ engine active (us, union): {'tensor': 1727.0, 'vector': 1074.6, 'scalar': 212.7, 'gpsimd': 10.5, 'sync': 1.6, 'cc_instruction': 0.3}  instr counts: {'tensor_engine': 22595, 'vector_engine': 2619, 'scalar_engine': 842, 'gpsimd_engine': 1524, 'sync_engine': 26}
+ any engine or DMA busy 2419.3 us; compute engines only 2282.0; DMA only 2102.2
+ DMA queues (packets, MB, active us, GB/s while active):
+   software_dynamic   Q0                      121952   432.131   2042.2   211.6
+   instruction        Q14                        113     1.803    155.3    11.6
+   instruction        Q11                        108     0.164      3.1    53.0
+   data               qSyncSpillReload0           33     0.131      0.5   240.6
+ cc ops 3: total 101.8 us; BARRIER@6.7+84.9, AllReduce@1455.5+7.4, AllReduce@2447.8+9.5
+   all-reduce durations: n 2 min 7.4 med 9.5 max 9.5 sum 16.9 us; trigger delay med 0.56
+ top opcodes by active time (engine opcode count active_us instr_us):
+   sync     EVENT_SEMAPHORE                    4   2463.8   2463.8
+   tensor   MATMUL                         11988   1720.5   3280.1
+   vector   TENSOR_TENSOR                   2054    717.8    781.4
+   tensor   LDWEIGHTS                       8556    540.4    790.7
+   vector   TENSOR_REDUCE                    514    349.9    349.9
+   scalar   ACTIVATE                         818    211.1    248.2
+   tensor   EVENT_SEMAPHORE                 2039     29.4     29.4
+   vector   EVENT_SEMAPHORE                    8     12.3     12.3
+   scalar   EVENT_SEMAPHORE                    8     10.3     10.3
+   gpsimd   TENSOR_LOAD                       19      6.5      6.5
+   vector   TENSOR_SCALAR                     23      5.4      5.4
+   gpsimd   EVENT_SEMAPHORE                    8      1.9      1.9
+ HLO op stems by summed duration (n, dur_us, PE, DVE, ACT, POOL us):
+   sg00                             1   2471.6  1727.0  1074.6   212.7    10.5
+ per interval (ends at each all-reduce end): kind wall_us AR_us DMA_MB DMA_us PE DVE ACT POOL idle_us
+   attn  1462.9    7.4  191.17  1149.3  844.5 1064.8  175.1    9.0   37.1
+   mlp    994.4    9.5  242.88   947.7  877.8    8.7   33.0    0.3   11.7
+   ?       14.3    0.0    0.18     5.2    4.7    1.1    4.6    1.1    3.5
+ per kind (mean): n wall AR DMA_MB DMA_us PE DVE ACT POOL idle
+   attn   1 1462.93    7.40  191.17 1149.33  844.51 1064.82  175.06    9.03   37.10
+   mlp    1  994.35    9.49  242.88  947.68  877.77    8.73   33.01    0.33   11.68
+   ?      1   14.29    0.00    0.18    5.19    4.71    1.08    4.59    1.09    3.51
+ DMA packets by size (queue, bytes, n, MB, mean ns, parallelism, GB/s while active):
+   software_dynamic  Q0        6144 B   37376   229.638 MB      368 ns  x14.83    247.6
+   software_dynamic  Q0        4096 B   46672   191.169 MB      243 ns  x10.48    176.4
+   software_dynamic  Q0        2048 B    4096     8.389 MB       99 ns  x 2.67     55.2
+   software_dynamic  Q0         512 B    4096     2.097 MB       49 ns  x 2.03     21.2
+   instruction       Q14      16384 B     110     1.802 MB     1509 ns  x 1.07     11.6
+   software_dynamic  Q0        4480 B      80     0.358 MB      258 ns  x 4.47     77.5
+   software_dynamic  Q0       20480 B       8     0.164 MB     2527 ns  x 3.41     27.7
+   instruction       Q11       4096 B      32     0.131 MB      480 ns  x 5.78     49.3
+   software_dynamic  Q0           4 B   23175     0.093 MB        7 ns  x 1.23      0.7
+   software_dynamic  Q0        1280 B      64     0.082 MB      183 ns  x 6.24     43.8
+   data              qSyncSpillReload0    4096 B      16     0.066 MB      172 ns  x 6.64    157.9
+   data              qSyncSpillReload0   65536 B       1     0.066 MB      545 ns  x 1.00    120.2
+   software_dynamic  Q0         640 B      80     0.051 MB       36 ns  x 1.67     29.8
+   software_dynamic  Q0           8 B    6144     0.049 MB        9 ns  x 1.62      1.4
+ dma record keys: ['aggregated', 'crc', 'dest', 'dma_engine', 'dma_queue', 'duplicate', 'duration', 'id', 'is_cc_dma', 'op', 'packet_aggregation_id', 'packet_idx', 'queue_type', 'read_size', 'semaphore_id', 'source', 'subgroup', 'timestamp', 'transfer_rate', 'transfer_size', 'variable', 'write_size']

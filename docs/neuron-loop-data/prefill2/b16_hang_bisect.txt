@@ -1,0 +1,7 @@
+BENCH h16_batch8/plan.txt d0->d1: mean 3.66 ms  min 3.65  max 3.69 p50 3.66  p10 3.65  p90 3.67 (n=20)
+BENCH h16_static/plan.txt d0->d1: mean 3.55 ms  min 3.52  max 3.57 p50 3.55  p10 3.53  p90 3.55 (n=20)
+BENCH h12_batch0/plan.txt d0->d1: mean 3.38 ms  min 3.36  max 3.41 p50 3.38  p10 3.36  p90 3.39 (n=20)
+BENCH h16_batch4/plan.txt d0->d1: mean 3.72 ms  min 3.69  max 3.73 p50 3.72  p10 3.71  p90 3.73 (n=20)
+BENCH h12_batch0/plan.txt d0->d1: mean 3.38 ms  min 3.36  max 3.41 p50 3.38  p10 3.36  p90 3.39 (n=20)
+BENCH h16_batch4/plan.txt d0->d1: mean 3.72 ms  min 3.69  max 3.73 p50 3.72  p10 3.71  p90 3.73 (n=20)
+RuntimeError: daemon: ERR watchdog run exceeded 4000 ms (4001 ms so far)

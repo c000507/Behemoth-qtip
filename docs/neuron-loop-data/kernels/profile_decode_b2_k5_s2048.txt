@@ -1,0 +1,46 @@
+file prof0.json
+ total_time 6294.9 us  instr span 6294.8 us  hbm_read 1416.16 MB  hbm_write 0.46 MB  -> 225.0 GB/s over the span; dma_active 5669.9 us
+ engine active (us, union): {'tensor': 5028.2, 'vector': 352.4, 'scalar': 245.7, 'gpsimd': 18.2, 'sync': 1.9, 'cc_instruction': 0.9}  instr counts: {'tensor_engine': 38349, 'vector_engine': 976, 'scalar_engine': 396, 'gpsimd_engine': 1028, 
+ any engine or DMA busy 6117.6 us; compute engines only 5586.6; DMA only 5669.9
+ DMA queues (packets, MB, active us, GB/s while active):
+   software_dynamic   Q0                      270512  1416.682   5625.3   251.8
+   instruction        Q14                        165     2.655    223.9    11.9
+   instruction        Q11                        348     0.410      9.9    41.5
+   data               qSyncSpillReload0           33     0.131      0.6   235.4
+ cc ops 11: total 139.0 us; BARRIER@7.0+76.3, AllReduce@257.8+6.9, AllReduce@1263.2+22.0, AllReduce@1522.6+5.8, AllReduce@2530.1+4.1, AllReduce@2776.7+2.7 ...
+   all-reduce durations: n 10 min 2.7 med 4.1 max 22.0 sum 62.7 us; trigger delay med 0.52
+ top opcodes by active time (engine opcode count active_us instr_us):
+   sync     EVENT_SEMAPHORE                    4   6286.9   6286.9
+   tensor   MATMUL                         27040   5023.2   8753.8
+   tensor   LDWEIGHTS                       9880    833.7   1183.8
+   scalar   ACTIVATE                         372    244.1    246.9
+   vector   TENSOR_TENSOR                    575    235.9    238.2
+   vector   TENSOR_REDUCE                    110     57.7     58.2
+   vector   TENSOR_SCALAR                    233     54.0     54.0
+   tensor   EVENT_SEMAPHORE                 1417     22.8     22.8
+   gpsimd   TENSOR_LOAD                       43     13.5     13.5
+   vector   EVENT_SEMAPHORE                    8     10.3     10.3
+   scalar   EVENT_SEMAPHORE                    8      8.6      8.6
+   vector   RECIPROCAL                        35      7.9      7.9
+   gpsimd   EVENT_SEMAPHORE                    8      2.4      2.4
+   gpsimd   TENSOR_SCALAR                     10      2.2      2.2
+ HLO op stems by summed duration (n, dur_us, PE, DVE, ACT, POOL us):
+   sg00                             1   6294.8  5028.2   352.4   245.7    18.2
+ per interval (ends at each all-reduce end): kind wall_us AR_us DMA_MB DMA_us PE DVE ACT POOL idle_us
+   a      264.7    6.9   41.38   201.2  134.9   55.7   15.5    4.5   20.0
+   m     1020.5   22.0  252.20   972.9  876.1   15.4   34.1    0.3   24.4
+   a      243.2    5.8   31.73   149.2  126.4   54.8   13.9    2.9   27.0
+   m     1005.9    4.1  252.18   976.2  876.2   15.4   34.1    0.3    6.6
+   a      245.2    2.7   31.73   155.6  126.9   54.6   13.9    2.9   24.0
+   m     1013.2    3.0  252.18   982.6  875.4   15.4   34.1    0.3    5.4
+   a      242.0    3.4   31.73   153.3  126.6   54.8   13.9    2.7   24.1
+   m     1012.5    8.1  252.20   978.1  876.7   15.4   34.1    0.3   10.2
+   a      241.8    2.8   31.71   151.6  126.6   54.6   13.9    2.5   24.7
+   m      993.3    3.8  242.76   947.3  877.6   15.4   34.1    0.3    7.1
+   ?       12.5    0.0    0.08     1.9    4.6    0.9    4.5    1.1    3.8
+ per kind (mean): n wall AR DMA_MB DMA_us PE DVE ACT POOL idle
+   a      5  247.38    4.33   33.66  162.19  128.29   54.90   14.18    3.09   23.95
+   m      5 1009.08    8.21  250.30  971.41  876.42   15.40   34.06    0.34   10.73
+   ?      1   12.51    0.00    0.08    1.93    4.64    0.94    4.54    1.05    3.77
+/dev/root        96G   78G   19G  81% /
+

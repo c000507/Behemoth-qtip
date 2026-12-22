@@ -519,6 +519,9 @@ regression or rule it out; mean logits rel-L2 current 13.1e-2 (8.1e-2 without D)
 - Attention per row per layer, taking ~51 ms as the non-attention step at B=4 (B=2 at ctx 128 is 50.69 ms; B=4 short context not
   measured here): ~370 us at 32k, vs 175 us at 16k (B=2) and 333 us at 16k (B=16): roughly 2x per doubling of context, i.e.
   ~47 GB/s of cache per core, the B=16 rate and half the B=2 rate (fewer chunk slots at B=4 with the alias layout; not verified).
+  CORRECTION (neff-prefill2, docs/neuron-loop.md section 19.5): 371 us per row-layer at 32k is 34.6 MB of cache = 93 GB/s, the
+  same rate as B = 2 (99) and B = 16 (92); the 47 came from dividing the 16k byte count. B = 4 has 3 chunk slots like every
+  other B. The bound was the DVE chain per chunk, not the batch size.
 - KV pool: 4 x 32,768 = 131,072 tokens x 42,240 B/token/core = 5.54 GB per core against 5.56 GiB (5.97 GB) free: fits with ~0.4 GB spare.
   The run itself shares one cache per rank across layers (timing only), so the full 40-layer pool was NOT allocated in this run.
 - Accuracy not checked (the f64 reference is for 128 tokens and the cache is tiled; rel-L2 vs it printed ~1.2-1.6 = meaningless).

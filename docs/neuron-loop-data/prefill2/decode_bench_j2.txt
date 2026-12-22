@@ -1,0 +1,68 @@
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b2s2k/plan.txt d0->d1: mean 50.36 ms  min 50.25  max 50.52 p50 50.35  p10 50.29  p90 50.46 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b2s2k_o/plan.txt d0->d1: mean 50.15 ms  min 49.96  max 50.62 p50 50.07  p10 49.99  p90 50.48 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b2s2k_om/plan.txt d0->d1: mean 49.99 ms  min 49.87  max 50.13 p50 49.98  p10 49.93  p90 50.05 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b2s2k_omr/plan.txt d0->d1: mean 58.84 ms  min 49.74  max 99.23 p50 54.06  p10 49.90  p90 77.57 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b8s2k/plan.txt d0->d1: mean 59.76 ms  min 59.64  max 60.01 p50 59.73  p10 59.66  p90 59.87 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b8s2k_o/plan.txt d0->d1: mean 68.81 ms  min 58.19  max 105.79 p50 66.51  p10 58.28  p90 86.81 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b8s2k_omr/plan.txt d0->d1: mean 75.01 ms  min 57.72  max 135.05 p50 63.78  p10 58.08  p90 108.58 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k/plan.txt d0->d1: mean 125.81 ms  min 119.52  max 177.28 p50 120.16  p10 119.64  p90 140.97 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k_o/plan.txt d0->d1: mean 115.00 ms  min 107.67  max 156.39 p50 108.05  p10 107.77  p90 134.91 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k_om/plan.txt d0->d1: mean 111.49 ms  min 103.66  max 154.29 p50 104.75  p10 103.83  p90 131.61 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k_omr/plan.txt d0->d1: mean 105.88 ms  min 99.50  max 161.51 p50 99.99  p10 99.69  p90 118.22 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k_m/plan.txt d0->d1: mean 130.69 ms  min 123.59  max 194.84 p50 123.78  p10 123.63  p90 151.84 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k_r/plan.txt d0->d1: mean 125.72 ms  min 115.08  max 179.67 p50 115.74  p10 115.15  p90 154.08 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b16s2k/plan.txt d0->d1: mean 78.05 ms  min 73.15  max 116.45 p50 73.88  p10 73.23  p90 89.29 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b16s2k_omr/plan.txt d0->d1: mean 69.08 ms  min 68.56  max 69.48 p50 69.26  p10 68.61  p90 69.36 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b16s16k/plan.txt d0->d1: mean 200.98 ms  min 197.01  max 242.17 p50 197.81  p10 197.08  p90 209.20 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b16s16k_omr/plan.txt d0->d1: mean 167.30 ms  min 158.54  max 229.78 p50 159.92  p10 158.59  p90 185.71 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b2s2k/plan.txt d0->d1: mean 50.43 ms  min 50.34  max 50.56 p50 50.44  p10 50.36  p90 50.51 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b2s2k_o/plan.txt d0->d1: mean 59.31 ms  min 50.07  max 106.79 p50 50.32  p10 50.12  p90 76.72 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b2s2k_om/plan.txt d0->d1: mean 56.14 ms  min 50.05  max 102.01 p50 50.33  p10 50.14  p90 71.63 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b2s2k_omr/plan.txt d0->d1: mean 59.64 ms  min 49.88  max 108.27 p50 49.97  p10 49.89  p90 83.81 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b8s2k/plan.txt d0->d1: mean 68.31 ms  min 59.70  max 126.20 p50 59.99  p10 59.74  p90 102.32 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b8s2k_o/plan.txt d0->d1: mean 59.29 ms  min 58.13  max 100.82 p50 58.23  p10 58.17  p90 58.28 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b8s2k_omr/plan.txt d0->d1: mean 70.27 ms  min 57.57  max 130.83 p50 57.86  p10 57.59  p90 97.62 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k/plan.txt d0->d1: mean 125.31 ms  min 119.61  max 182.39 p50 119.96  p10 119.72  p90 135.10 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k_o/plan.txt d0->d1: mean 115.20 ms  min 107.76  max 156.38 p50 108.41  p10 107.93  p90 132.42 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k_om/plan.txt d0->d1: mean 114.02 ms  min 103.68  max 167.77 p50 104.67  p10 103.79  p90 142.31 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k_omr/plan.txt d0->d1: mean 108.69 ms  min 99.57  max 165.66 p50 100.24  p10 99.68  p90 130.48 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k_m/plan.txt d0->d1: mean 135.96 ms  min 123.75  max 202.97 p50 124.12  p10 123.82  p90 171.91 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b4s32k_r/plan.txt d0->d1: mean 123.48 ms  min 115.14  max 178.50 p50 115.95  p10 115.29  p90 144.99 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b16s2k/plan.txt d0->d1: mean 86.90 ms  min 73.22  max 142.74 p50 77.03  p10 73.29  p90 114.02 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b16s2k_omr/plan.txt d0->d1: mean 75.93 ms  min 68.59  max 123.86 p50 69.46  p10 68.73  p90 92.58 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b16s16k/plan.txt d0->d1: mean 205.61 ms  min 197.64  max 272.96 p50 198.34  p10 197.87  p90 226.16 (n=40)
++ grep 'BENCH\|watchdog\|ERR'
+BENCH b16s16k_omr/plan.txt d0->d1: mean 167.65 ms  min 159.22  max 244.95 p50 160.01  p10 159.64  p90 183.04 (n=40)

@@ -1,0 +1,14 @@
+b0_1 rc=0 RESULT L=40 T0=0 K=5: 128-row block 65.28 ms -> 1961 tok/s; per layer 1632 us Y finite True absmax 12.438179
+f0_1 rc=0 RESULT L=40 T0=0 K=5: 128-row block 54.47 ms -> 2350 tok/s; per layer 1362 us Y finite True absmax 12.564438
+b2k_1 rc=0 RESULT L=40 T0=2048 K=5: 128-row block 70.32 ms -> 1820 tok/s; per layer 1758 us Y finite True absmax 12.337431
+f2k_1 rc=0 RESULT L=40 T0=2048 K=5: 128-row block 59.57 ms -> 2149 tok/s; per layer 1489 us Y finite True absmax 12.467407
+b8k_1 rc=0 RESULT L=40 T0=8192 K=4: 128-row block 84.83 ms -> 1509 tok/s; per layer 2121 us Y finite True absmax 12.265715
+f8k_1 rc=0 RESULT L=40 T0=8192 K=4: 128-row block 73.83 ms -> 1734 tok/s; per layer 1846 us Y finite True absmax 12.39563
+b16k_1 rc=0 RESULT L=40 T0=16384 K=2: 128-row block 105.06 ms -> 1218 tok/s; per layer 2626 us Y finite True absmax 12.196707
+f16k_1 rc=0 RESULT L=40 T0=16384 K=2: 128-row block 94.53 ms -> 1354 tok/s; per layer 2363 us Y finite True absmax 12.353149
+d0 rc=0 RESULT L=40 T0=0 K=5: 128-row block 56.71 ms -> 2257 tok/s; per layer 1418 us Y finite True absmax 12.569514
+d2k rc=0 RESULT L=40 T0=2048 K=5: 128-row block 61.74 ms -> 2073 tok/s; per layer 1543 us Y finite True absmax 12.471133
+d8k rc=0 RESULT L=40 T0=8192 K=4: 128-row block 76.03 ms -> 1684 tok/s; per layer 1901 us Y finite True absmax 12.396946
+d16k rc=0 RESULT L=40 T0=16384 K=2: 128-row block 96.32 ms -> 1329 tok/s; per layer 2408 us Y finite True absmax 12.344244
+b0_3 rc=0 RESULT L=40 T0=0 K=5: 128-row block 65.50 ms -> 1954 tok/s; per layer 1638 us Y finite True absmax 12.438179
+d0_2 rc=0 RESULT L=40 T0=0 K=5: 128-row block 56.73 ms -> 2256 tok/s; per layer 1418 us Y finite True absmax 12.569514

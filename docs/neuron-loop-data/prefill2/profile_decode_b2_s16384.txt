@@ -1,0 +1,86 @@
+file prof.json
+ total_time 1647.2 us  instr span 1647.1 us  hbm_read 316.81 MB  hbm_write 0.12 MB  -> 192.3 GB/s over the span; dma_active 1382.0 us
+ engine active (us, union): {'tensor': 1118.3, 'vector': 339.2, 'scalar': 81.0, 'gpsimd': 7.2, 'sync': 1.5, 'cc_instruction': 0.3}  instr counts: {'tensor_engine': 10877, 'vector_engine': 765, 'scalar_engine': 204, 'gpsimd_engine': 532, 'sync_engine': 26}
+ any engine or DMA busy 1609.1 us; compute engines only 1481.2; DMA only 1382.1
+ DMA queues (packets, MB, active us, GB/s while active):
+   software_dynamic   Q0                       69360   316.920   1357.5   233.5
+   instruction        Q14                         56     0.869     73.6    11.8
+   data               qSyncSpillReload0           33     0.131      0.6   221.5
+   instruction        Q11                         92     0.082      1.8    44.5
+ cc ops 3: total 98.8 us; BARRIER@6.6+85.1, AllReduce@636.8+9.9, AllReduce@1630.9+3.7
+   all-reduce durations: n 2 min 3.7 med 9.9 max 9.9 sum 13.6 us; trigger delay med 0.55
+ top opcodes by active time (engine opcode count active_us instr_us):
+   sync     EVENT_SEMAPHORE                    4   1639.5   1639.5
+   tensor   MATMUL                          6864   1116.5   2050.8
+   vector   TENSOR_TENSOR                    588    259.7    264.6
+   tensor   LDWEIGHTS                       3432    250.6    362.1
+   scalar   ACTIVATE                         180     79.4     84.6
+   vector   TENSOR_REDUCE                    130     78.1     78.2
+   tensor   EVENT_SEMAPHORE                  569     15.7     15.7
+   vector   EVENT_SEMAPHORE                    8     10.8     10.8
+   scalar   EVENT_SEMAPHORE                    8      8.5      8.5
+   vector   TENSOR_SCALAR                     21      5.1      5.1
+   gpsimd   TENSOR_LOAD                       11      4.5      4.5
+   gpsimd   EVENT_SEMAPHORE                    8      1.8      1.8
+   sync     TENSOR_LOAD                        1      0.8      0.8
+   vector   TENSOR_LOAD                        1      0.8      0.8
+   scalar   TENSOR_LOAD                        1      0.8      0.8
+   tensor   DRAIN                              8      0.8      0.8
+ HLO op stems by summed duration (n, dur_us, PE, DVE, ACT, POOL us):
+   sg00                             1   1647.1  1118.3   339.3    81.0     7.1
+ per interval (ends at each all-reduce end): kind wall_us AR_us DMA_MB DMA_us PE DVE ACT POOL idle_us
+   attn   646.7    9.9   75.16   432.0  236.6  332.4   44.0    5.7   28.1
+   mlp    987.9    3.7  242.76   948.1  877.1    6.0   32.4    0.3    6.2
+   ?       12.5    0.0    0.08     2.0    4.7    0.9    4.5    1.1    3.7
+ per kind (mean): n wall AR DMA_MB DMA_us PE DVE ACT POOL idle
+   attn   1  646.72    9.94   75.16  432.01  236.55  332.35   44.05    5.74   28.10
+   mlp    1  987.86    3.70  242.76  948.12  877.12    5.96   32.41    0.35    6.17
+   ?      1   12.51    0.00    0.08    1.96    4.66    0.93    4.55    1.08    3.72
+ timeline bins of 100.0 us: t PE DVE ACT POOL DMA(MB) cc
+       0.0    70%     3%     4%     3%  21.543    85%
+     100.0    21%    48%     5%     2%  10.101     0%
+     200.0    26%    75%     8%     0%   8.867     0%
+     300.0    28%    73%     8%     0%   8.989     0%
+     400.0    28%    75%     8%     0%   8.757     0%
+     500.0    41%    57%     9%     0%   8.705     0%
+     600.0    70%     2%     2%     0%  16.026    10%
+     700.0    94%     0%     5%     0%  26.696     0%
+     800.0    89%     0%     5%     0%  26.539     0%
+     900.0    93%     0%     4%     0%  25.076     0%
+    1000.0    88%     0%     5%     0%  26.336     0%
+    1100.0    93%     0%     3%     0%  25.828     0%
+    1200.0    90%     0%     6%     0%  25.795     0%
+    1300.0    86%     4%     1%     0%  25.703     0%
+    1400.0    84%     0%     3%     0%  25.578     0%
+    1500.0    84%     0%     0%     0%  26.297     0%
+    1600.0    31%     1%     6%     1%   1.164     4%
+ AR @636.8 us dur 9.9 us  (fp32, 10240)
+    dma software_dynamic  Q0       cc=no    7741 pkts  32.842 MB  from  -150.1 to    90.5 us (rel. AR start)
+    dma instruction       Q14      cc=no       8 pkts   0.131 MB  from  -145.1 to    79.5 us (rel. AR start)
+    dma instruction       Q11      cc=no      32 pkts   0.041 MB  from     8.5 to     9.5 us (rel. AR start)
+    tensor  last active end   -13.7  next active start    12.7  busy in [-150,0):  66.1  [AR):   0.0  [end,+80):  73.2
+    vector  last active end   -12.8  next active start    11.7  busy in [-150,0):  67.6  [AR):   0.0  [end,+80):   1.9
+    scalar  last active end   -13.4  next active start    20.9  busy in [-150,0):  11.8  [AR):   0.0  [end,+80):   2.7
+ AR @1630.9 us dur 3.7 us  (fp32, 10240)
+    dma software_dynamic  Q0       cc=no    8184 pkts  32.415 MB  from  -150.5 to    13.7 us (rel. AR start)
+    dma instruction       Q14      cc=no       4 pkts   0.066 MB  from  -132.7 to    -2.2 us (rel. AR start)
+    dma instruction       Q11      cc=no      60 pkts   0.041 MB  from     1.3 to     3.2 us (rel. AR start)
+    tensor  last active end    -2.8  next active start     6.3  busy in [-150,0): 126.5  [AR):   0.0  [end,+80):   4.7
+    vector  last active end    -1.9  next active start     5.7  busy in [-150,0):   0.6  [AR):   0.0  [end,+80):   0.9
+    scalar  last active end    -2.5  next active start     6.9  busy in [-150,0):   4.3  [AR):   0.0  [end,+80):   4.5
+ DMA packets by size (queue, bytes, n, MB, mean ns, parallelism, GB/s while active):
+   software_dynamic  Q0        6144 B   37376   229.638 MB      367 ns  x14.72    246.4
+   software_dynamic  Q0        4096 B   20560    84.214 MB      252 ns  x11.38    184.6
+   software_dynamic  Q0        2048 B    1024     2.097 MB      210 ns  x 6.28     61.3
+   instruction       Q14      16384 B      53     0.868 MB     1502 ns  x 1.09     11.9
+   software_dynamic  Q0         512 B    1024     0.524 MB       38 ns  x 2.06     27.4
+   software_dynamic  Q0        2560 B      64     0.164 MB      144 ns  x 4.51     80.2
+   software_dynamic  Q0        1280 B      64     0.082 MB      209 ns  x 7.71     47.3
+   software_dynamic  Q0       20480 B       4     0.082 MB     1300 ns  x 1.83     28.9
+   data              qSyncSpillReload0    4096 B      16     0.066 MB      166 ns  x 5.63    138.6
+   data              qSyncSpillReload0   65536 B       1     0.066 MB      592 ns  x 1.00    110.7
+   instruction       Q11       4096 B      16     0.066 MB      504 ns  x 5.30     43.0
+   software_dynamic  Q0        3072 B      16     0.049 MB      146 ns  x 4.31     90.5
+   software_dynamic  Q0           4 B    7603     0.030 MB        7 ns  x 1.22      0.7
+   instruction       Q11       1024 B      16     0.016 MB       95 ns  x 2.46     26.5
+ dma record keys: ['aggregated', 'crc', 'dest', 'dma_engine', 'dma_queue', 'duplicate', 'duration', 'id', 'is_cc_dma', 'op', 'packet_aggregation_id', 'packet_idx', 'queue_type', 'read_size', 'semaphore_id', 'source', 'subgroup', 'timestamp', 'transfer_rate', 'transfer_size', 'variable', 'write_size']

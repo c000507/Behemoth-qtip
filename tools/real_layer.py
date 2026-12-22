@@ -31,7 +31,7 @@ import neffchain_run  # noqa: E402
 from direct_plan import ChainPlan  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
-MODULES = ("block_stream.py", "block_synth.py", "nisa.py", "glm_synth.py", "qkv_rope_synth.py",
+MODULES = ("stream_check.py", "block_stream.py", "block_synth.py", "nisa.py", "glm_synth.py", "qkv_rope_synth.py",
            "rope_synth.py", "hip_frontend.py", "real_prep.py", "cc_synth.py")
 
 CC_GEN_FP8G = bod.CC_GEN_FP8.replace(
