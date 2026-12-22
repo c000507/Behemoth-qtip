@@ -19,7 +19,7 @@ import loop_tp as lt  # noqa: E402
 import neffchain_run as nr  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PHASES = ("b2", "b8")
+PHASES = ("b2", "b8")      # + "ref": f32 reference check of the b8 greedy streams (CPU, tools/engine_ref.py), run after the others
 
 JOB = r'''set -x
 W=/home/ubuntu/work/eng
@@ -38,7 +38,13 @@ fi
 tail -2 $LOOP_OUT/build.log
 export ENG_W=$W ENG_BD=$BD ENG_SRC=$SRC ENG_PY=$PY ENG_SHIP=$PWD ENG_NEFFCHAIN=%(NEFFCHAIN)s
 for ph in %(PHASES)s; do
-  $LK bash $PWD/engine_phase.sh $ph 2>&1 | tail -80
+  if [ $ph = ref ]; then
+    $PY $PWD/engine_ref.py $W/e2_b8/diag $LOOP_OUT/ref_b8 --n 6 2>&1 | grep -v "^ref layer" | tail -30
+    $PY $PWD/engine_ref.py $W/e2_b2/diag $LOOP_OUT/ref_b2 --n 4 2>&1 | grep -v "^ref layer" | tail -20
+    rm -rf $LOOP_OUT/ref_b8/ref $LOOP_OUT/ref_b2/ref
+  else
+    $LK bash $PWD/engine_phase.sh $ph 2>&1 | tail -80
+  fi
 done
 ls -la $LOOP_OUT
 du -sh $LOOP_OUT
@@ -59,6 +65,7 @@ def main():
         shutil.rmtree(ship / "serve2")
     shutil.copytree(work / "w2" / "ship" / "serve", ship / "serve2")
     shutil.copy(ROOT / "tools" / "engine_phase.sh", ship / "engine_phase.sh")
+    shutil.copy(ROOT / "tools" / "engine_ref.py", ship / "engine_ref.py")
     src = work / "src.tgz"
     subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar.gz", "-o", str(src), "HEAD", "neuron", "runtime", "glm53", "third_party"], check=True)
     js = JOB % dict(PHASES=" ".join(phases), NEFFCHAIN=nr.BOXDIR + "/neffchain")

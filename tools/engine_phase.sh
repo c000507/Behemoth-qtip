@@ -24,7 +24,7 @@ for i in $(seq 1 600); do
   sleep 3
 done
 echo "server up after $(( $(date +%s) - t0 )) s"
-BN="python3 $ENG_SRC/neuron/tests/engine_http_bench.py --text-dir $W/corpus --url http://127.0.0.1:18080"
+BN="python3 $ENG_SRC/neuron/tests/engine_http_bench.py --text-dir $W/corpus --url http://127.0.0.1:18080 --calibrate"
 R=$OUT/res; mkdir -p $R
 $BN --conc 1 --lens 224 --max-tokens 16 --out $R/warm.json
 # single stream (B=1 served as one row of the plan): TTFT per prompt length + per-token latency

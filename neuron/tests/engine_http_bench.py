@@ -26,6 +26,29 @@ def make_prompt(corpus, i, n_tokens, cpt=3.3, rd=0):
     return f"Continue and summarise the following text.\n\n{t[start:start + chars]}"
 
 
+def probe_tokens(url, prompt, model="model"):
+    """prompt_tokens the server counts for this message (non-streaming, max_tokens 1)."""
+    u = urlparse(url)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=600)
+    c.request("POST", "/v1/chat/completions", json.dumps({"model": model, "temperature": 0, "max_tokens": 1,
+                                                          "messages": [{"role": "user", "content": prompt}]}), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    j = json.loads(r.read())
+    c.close()
+    return (j.get("usage") or {}).get("prompt_tokens")
+
+
+def calibrated_prompt(url, corpus, i, n_tokens, rd, cpt, tol=0.015):
+    """make_prompt scaled until the server counts n_tokens * (1 - tol) .. n_tokens prompt tokens (texts differ a lot in chars per token)."""
+    for _ in range(5):
+        p = make_prompt(corpus, i, n_tokens, cpt, rd)
+        n = probe_tokens(url, p)
+        if n is not None and n_tokens * (1 - tol) <= n <= n_tokens:
+            return p
+        cpt = cpt * (1 + 0.97 * (n_tokens * (1 - tol / 2) - n) / n_tokens) if n else cpt
+    return p
+
+
 def one(url, body, idx, res, cancel_after=None):
     u = urlparse(url)
     t0 = time.time()
@@ -98,6 +121,7 @@ def main():
     ap.add_argument("--only", default="", help="send only these request indices (same prompts as in the full set, e.g. to test row independence)")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--calibrate", action="store_true", help="probe the server's token count and rescale each prompt to the target (prompt_tokens in [0.985, 1] x len)")
     ap.add_argument("--cpt", type=float, default=3.3, help="characters per token of the corpus")
     a = ap.parse_args()
     corpus = texts(a.text_dir)
@@ -115,7 +139,8 @@ def main():
                 continue
             body = {"model": a.model, "stream": True, "temperature": a.temperature, "top_p": a.top_p, "max_tokens": a.max_tokens,
                     "stream_options": {"include_usage": True},
-                    "messages": [{"role": "user", "content": make_prompt(corpus, i, lens[i % len(lens)], a.cpt, rd + a.salt)}]}
+                    "messages": [{"role": "user", "content": (calibrated_prompt(a.url, corpus, i, lens[i % len(lens)], rd + a.salt, a.cpt) if a.calibrate
+                                                                    else make_prompt(corpus, i, lens[i % len(lens)], a.cpt, rd + a.salt))}]}
             th.append(threading.Thread(target=one, args=(a.url, body, i, res, cancels.get(i))))
         t0 = time.time()
         for t in th:
