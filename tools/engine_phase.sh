@@ -40,7 +40,7 @@ if [ $PH = b8 ]; then
   $BN --conc 4 --lens 224,704 --temperature 0.8 --top-p 0.9 --rounds 2 --salt 500 --out $R/sampled_c4.json
   $BN --conc 4 --lens 704 --max-tokens 128 --cancel 1:5,3:20 --salt 510 --out $R/cancel_c4.json
   $BN --conc 2 --lens 224 --salt 520 --out $R/after_cancel.json
-  curl -s -m 120 http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"m","max_tokens":80,"temperature":0,
+  curl -s -m 120 http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"model","max_tokens":80,"temperature":0,
     "messages":[{"role":"user","content":"Give a JSON object describing a cat with fields name (string) and age (integer)."}],
     "response_format":{"type":"json_schema","json_schema":{"name":"cat","strict":true,"schema":{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"],"additionalProperties":false}}}}' > $R/json_schema.out
   head -c 600 $R/json_schema.out; echo
