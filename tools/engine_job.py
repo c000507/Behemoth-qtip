@@ -19,7 +19,7 @@ import loop_tp as lt  # noqa: E402
 import neffchain_run as nr  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PHASES = ("b2", "b8", "samp", "ref")
+PHASES = ("b2", "b8")
 
 JOB = r'''set -x
 W=/home/ubuntu/work/eng
