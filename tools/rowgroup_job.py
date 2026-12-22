@@ -4,7 +4,7 @@
   rowgroup_job.py bench WORK NAME:B:S:K[:ENV=VAL,...] ... [--reps 2] [--n 40] [--prof NAME]
         timing-only decode plans (zero buffers, every layer on layer 0's buffers: loop_tp.dec_plan(share=True)), 40-run
         loop_bench.py each, `reps` passes over the list; --prof: neuron-profile capture of that plan's graph
-  rowgroup_job.py acc WORK NAME[:ENV=VAL,...] ... [--B 8] [--flip]
+  rowgroup_job.py acc WORK NAME[:ENV=VAL,...] ... [--B 8] [--flip] [--perm K]   (--perm: rows rotated by K - 1, then reversed)
         serve plan per variant (real weights, prefill + decode + head), 64 teacher-forced steps x 8 rows with the hidden
         states logged (loop_acc.py: sha256 of them, logits vs the f32 reference), optionally the 90-step free run
   rowgroup_job.py soak WORK [ENV=VAL,...] [--tokens 4000] [--B 8]
@@ -105,6 +105,8 @@ C=[(p,p+"_E") for p in P]+[(p,p+"_D") for p in P]
 if %(B)d != 8: C=[C[(3*i+1)%%8] for i in range(64)]      # other batch sizes: the 8 (prompt, continuation) pairs in another order, repeated
 R=[c[0] for c in C][:%(B)d]
 F=[c[1] for c in C][:%(B)d]
+if %(perm)d:                                                    # --perm k: rotate the rows by k - 1, then reverse them (k = 1: reverse only)
+    k=%(perm)d - 1; R=R[k:]+R[:k]; F=F[k:]+F[:k]; R=R[::-1]; F=F[::-1]
 jobs=[{"name":"acc_$v","rows":R,"force":F,"ylog":True}]
 if %(flip)d: jobs.append({"name":"flip_$v","rows":(P+P)[:%(B)d],"verify":True,"ngen":90})
 json.dump({"S":2048,"L":40,"B":%(B)d,"K":5,"NB":16,"ngen":64,"plan":os.getcwd()+"/serve_$v/plan.txt","tokdir":"/home/ubuntu/work/loopin/tok","jobs":jobs,"bench":True},open("job_$v.json","w"))
@@ -113,7 +115,7 @@ PYX
 
 
 def acc(work, a):
-    B, flip = opt(a, "--B", 8), "--flip" in a
+    B, perm, flip = opt(a, "--B", 8), opt(a, "--perm", 0), "--flip" in a
     a = [x for x in a if x != "--flip"]
     ship = ship_dir(work)
     names = []
@@ -122,7 +124,7 @@ def acc(work, a):
         with Env(env):
             lt.dec_plan(ship / f"serve_{nm}", 40, 5, B, 2048, dapp=True, head=True, serve=True, NB=16)
         names.append(nm)
-    js = HEAD + "export LOOP_WD_MS=20000\nfor v in %s; do\n" % " ".join(names) + ACC_PY % dict(B=B, flip=int(flip)) + \
+    js = HEAD + "export LOOP_WD_MS=20000\nfor v in %s; do\n" % " ".join(names) + ACC_PY % dict(B=B, flip=int(flip), perm=perm) + \
         "$LK timeout 1500 $PY loop_serve.py serve job_$v.json 2>&1 | grep \"job \\|BENCH\\|rror\\|ERR\\|row 0\\|row 1\" || { echo \"serve $v FAILED\"; tail -5 $LOOP_OUT/daemon_serve.log; }\ndone\n" \
         "$PY loop_acc.py %s | grep \"ACC\\|MISSING\\|ROWSHA\"\n" % ",".join(names)
     js += r'''$PY - <<'PYX'

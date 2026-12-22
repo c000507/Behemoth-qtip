@@ -326,6 +326,11 @@ def check_configs():
         "batch kv8 B2 S128 K2 rowgroup": sh.dec(2, 128, 2, attn="rowgroup"),
         "batch kv8 B4 S1024 K2 pmask rowgroup": sh.dec(4, 1024, 2, pmask=True, attn="rowgroup"),
         "batch kv8 B8 S1024 K1 dapp rowgroup fp8in nosplit": sh.dec(8, 1024, 1, pmask=True, dapp=True, attn="rowgroup", rg_dma="p1"),
+        # odd batch sizes: odd M everywhere (PSUM transposes, rope tiles, rms / quantise columns), partial row groups
+        "batch kv8 B3 S2048 K2 dapp gin16 kv": sh.dec(3, 2048, 2, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
+        "batch kv8 B7 S2048 K5 dapp gin16 rowgroup": sh.dec(7, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+        "batch kv8 B15 S2048 K2 dapp gin16 rowgroup": sh.dec(15, 2048, 2, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+        "batch kv8 B31 S2048 K2 dapp alias gin16 rowgroup": sh.dec(31, 2048, 2, pmask=True, dapp=True, alias=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
         "head B2 lm16": sh.head(2, gin16={"lm"}),
         "prefill kv8 T0=640 K5 S2048": sh.pf(640, 5, 2048),
         "prefill kv8 T0=8064 K2 S8192": sh.pf(8064, 2, 8192),

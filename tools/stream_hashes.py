@@ -85,6 +85,12 @@ CONFIGS = {
     "batch kv8 B2 S2048 K5 pmask dapp gin16 rowgroup": dec(2, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
     "batch kv8 B8 S2048 K5 pmask dapp gin16 rowgroup": dec(8, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
     "batch kv8 B12 S1024 K2 pmask dapp gin16 rowgroup": dec(12, 1024, 2, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+    # odd batch sizes (docs/neuron-loop.md 20.6): the PE transposes of odd M write even-stride PSUM tiles
+    "batch kv8 B3 S512 K2 pmask dapp": dec(3, 512, 2, pmask=True, dapp=True),
+    "batch kv8 B5 S2048 K5 pmask dapp gin16 kv": dec(5, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, kvopt={"ord", "mp", "ra"}),
+    "batch kv8 B5 S2048 K5 pmask dapp gin16 rowgroup": dec(5, 2048, 5, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+    "batch kv8 B7 S1024 K2 pmask dapp gin16 rowgroup": dec(7, 1024, 2, pmask=True, dapp=True, gin16={"q", "o", "h", "d"}, attn="rowgroup"),
+    "head B3": head(3),
     "head B2": head(2),
     "head B8 lm16": head(8, gin16={"lm"}),
     "head B8 dbglog": head(8, dbglog=True),

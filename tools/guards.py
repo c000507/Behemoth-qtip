@@ -4,7 +4,7 @@
     python3 tools/guards.py            all guards (exit 0 = nothing changed, nothing unsafe)
     python3 tools/guards.py --quick    without the mutation test (~25 s)
 
- 1. stream hashes        tools/stream_hashes.py: the engine streams of 17 fixed configs are byte-identical to the
+ 1. stream hashes        tools/stream_hashes.py: the engine streams of the fixed configs are byte-identical to the
                          committed golden hashes (after an intended change: `stream_hashes.py --update`, same commit,
                          and re-validate on the device).
  2. happens-before       tools/ve_raw_check.py -> tools/stream_check.py on ~30 configs of batch_stream / prefill_stream /
@@ -172,6 +172,29 @@ def _cfg(bt, M, S, **kw):
     return c
 
 
+def t_odd_transposes():
+    """odd batch sizes (docs/neuron-loop.md 20.6): every PE transpose (fp32 mode 2 matmul) writes PSUM at an 8-byte aligned
+    address and an even element count. The device loses columns of odd-count transposes at 4 mod 8 bytes (B = 5: columns 1, 3 of
+    odd tiles and column 4 of every tile came out zero); this is the structural guard, tools/odd_b_job.py the device one."""
+    import struct
+    import batch_stream as bt
+    n_tr = 0
+    shapes = [(M, kw) for M in (3, 5, 7, 9, 15, 31) for kw in ({}, {"gin16": {"q", "o", "h", "d"}}, {"gin16": {"q", "o", "h", "d"}, "attn": "rowgroup"})
+              if not (M == 31 and not kw.get("attn"))]
+    for M, kw in shapes:
+        c = _cfg(bt, M, 512, pmask=True, dapp=True, alias=M >= 16, **kw)
+        for nm, st in bt.build(c, layers=1)[0].items():
+            if nm != "PE0.bin":
+                continue
+            for i in range(len(st) // 64):
+                b = st[64 * i:64 * i + 64]
+                if b[0] == 2 and b[33] == 2:
+                    dst, dn = struct.unpack_from("<I", b, 48)[0], struct.unpack_from("<H", b, 58)[0]
+                    assert dst % 8 == 0 and dn % 2 == 0, f"M={M} {kw}: PE transpose #{i} writes {dn} elements at PSUM byte {dst:#x}"
+                    n_tr += 1
+    return f"{n_tr} PE transposes of {len(shapes)} odd-M graphs write 8-byte aligned, even-count PSUM tiles"
+
+
 def t_head_indicator():
     import batch_stream as bt
     rng = np.random.default_rng(5)
@@ -216,6 +239,7 @@ def main():
     ok &= py("append offsets", t_append_offsets)
     ok &= py("weight ring", t_ring)
     ok &= py("head argmax indicator", t_head_indicator)
+    ok &= py("odd-B PSUM transposes", t_odd_transposes)
     for t in ("mm_synth_check.py", "hip_frontend_test.py", "no_cc_check.py"):
         ok &= sub(t[:-3], t)
     print("GUARDS", "PASS" if ok else "FAIL")
