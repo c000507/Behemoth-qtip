@@ -12,7 +12,7 @@ rm -rf "$OUT"; mkdir -p "$OUT/diag" "$OUT/loopout"
 export PATH=$PATH:/usr/local/bin:/opt/aws/neuron/bin
 unset NEURON_LOGICAL_NC_CONFIG
 export NEURON_RT_VISIBLE_CORES=0-1 NEURON_RT_ROOT_COMM_ID=127.0.0.1:62141
-export BEHEMOTH_DIAGNOSTIC_DIR=$OUT/diag BEHEMOTH_NEURON_STEP_LOG=1
+export BEHEMOTH_DIAGNOSTIC_DIR=$OUT/diag BEHEMOTH_NEURON_STEP_LOG=1 BEHEMOTH_NEURON_NEFF_DIR=/home/ubuntu/work/sw/graphs_fp8   # unused by the direct backend, the server insists on it
 export BEHEMOTH_NEURON_DIRECT_CMD="env NEFFCHAIN=$ENG_NEFFCHAIN LOOP_OUT=$OUT/loopout PYTHONPATH=$ENG_SHIP $ENG_PY $ENG_SHIP/direct_worker.py --plan $ENG_SHIP/$PLAN/plan.txt --B $B --S 2048 --L 40 --K 5 --NB 16 --model-dir $W/model --gaplog $OUT/gaplog.jsonl"
 $ENG_BD/neuron_server --model $W/model --host 127.0.0.1 --port 18080 > $OUT/server.log 2>&1 &
 SRV=$!
