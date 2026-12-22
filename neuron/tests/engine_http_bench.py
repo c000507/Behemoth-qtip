@@ -19,10 +19,12 @@ def texts(d):
     return [p.read_text() for p in sorted(Path(d).glob("*.txt"))]
 
 
-def make_prompt(corpus, i, n_tokens, cpt=3.3, rd=0):
+def make_prompt(corpus, i, n_tokens, cpt=3.3, rd=0, start_chars=None):
     t = corpus[i % len(corpus)]
     chars = int(n_tokens * cpt) - 60              # cpt chars per token (calibrate with usage.prompt_tokens); the chat template adds ~20 tokens
-    start = ((i // len(corpus)) + 5 * rd) * 997 % max(1, len(t) - chars) if len(t) > chars else 0   # another slice per round: no prefix-cache hits
+    # another slice per round: no prefix-cache hits; start_chars (calibration): the slice start is computed for that length, so the text is a prefix of the same slice
+    sc = start_chars if start_chars is not None else chars
+    start = ((i // len(corpus)) + 5 * rd) * 997 % max(1, len(t) - sc) if len(t) > sc else 0
     return f"Continue and summarise the following text.\n\n{t[start:start + chars]}"
 
 
@@ -40,12 +42,15 @@ def probe_tokens(url, prompt, model="model"):
 
 def calibrated_prompt(url, corpus, i, n_tokens, rd, cpt, tol=0.015):
     """make_prompt scaled until the server counts n_tokens * (1 - tol) .. n_tokens prompt tokens (texts differ a lot in chars per token)."""
-    for _ in range(5):
-        p = make_prompt(corpus, i, n_tokens, cpt, rd)
+    sc = int(n_tokens * 3.9) - 60                 # the slice start is fixed for this target; only the length changes (tokens are monotone in it)
+    for _ in range(6):
+        p = make_prompt(corpus, i, n_tokens, cpt, rd, start_chars=sc)
         n = probe_tokens(url, p)
         if n is not None and n_tokens * (1 - tol) <= n <= n_tokens:
             return p
-        cpt = cpt * (1 + 0.97 * (n_tokens * (1 - tol / 2) - n) / n_tokens) if n else cpt
+        if not n:
+            break
+        cpt = cpt * (n_tokens * (1 - tol / 2) / n)
     return p
 
 
