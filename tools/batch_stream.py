@@ -405,7 +405,8 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
     def to_tiles(src_row, nt, dst, bank, first_wait=None, odt=gs.FP32):
         """row-layout [M, 128 * nt] (SB, 512 B per 128 columns) -> [128, nt*M]
         tiles at dst, transposing in waves through PSUM bank `bank`. odt = bf16: the tiles are bf16 (2 * M B each)."""
-        per = n.BANK // (4 * M)
+        Mp = M + (M & 1)       # odd M: the PE writes the transposed tiles at an even stride / count (device finding 2026-12-22,
+        per = n.BANK // (4 * Mp)   # docs/neuron-loop.md 20.6): odd-count fp32 transposes at 4 mod 8 PSUM bytes lose columns
         es = 2 if odt == BF else 4
         a = None
         for w0 in range(0, nt, per):
@@ -413,14 +414,17 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             bk.claim(bank)
             for tt in range(w0, w1):
                 cpe = P.pe_group([(src_row + 512 * tt + 0x1FC, ID)], first_wait if tt == 0 else None,
-                                 M, 128, M, B[bank] + 4 * M * (tt - w0), M, 2, True, signal=tt == w1 - 1)
+                                 M, 128, Mp, B[bank] + 4 * Mp * (tt - w0), Mp, 2, True, signal=tt == w1 - 1)
+            ins = bytearray(n.act(B[bank], dst + es * M * w0, (w1 - w0) * M, n.F_COPY, wait=(n.SEM_PE, cpe),
+                                  upd=n.SEM_ACT))
+            if Mp != M:        # compact [w1 - w0, Mp] -> [w1 - w0, M]
+                pat(ins, 16, B[bank], (1, Mp, 1), (M, w1 - w0, 1))
+                pat(ins, 48, dst + es * M * w0, (1, M, 1), (M, w1 - w0, 1))
             if odt == BF:
-                P.act += pdt(n.act(B[bank], dst + es * M * w0, (w1 - w0) * M, n.F_COPY, wait=(n.SEM_PE, cpe),
-                                   upd=n.SEM_ACT), i33=BF)
-                P.c["act"] += 1
-                a = P.c["act"]
-            else:
-                a = P.act_op(B[bank], tile(dst, w0), (w1 - w0) * M, n.F_COPY, wait=(n.SEM_PE, cpe))
+                ins[33] = BF
+            P.act += ins
+            P.c["act"] += 1
+            a = P.c["act"]
             bk.read(bank, n.SEM_ACT, a)
         return a
 
