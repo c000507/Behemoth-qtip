@@ -1,0 +1,23 @@
+08:41:10 weights streamed 208.2 s (one copy: prefill and decode share it)
+08:41:12 head: cand (delta 0.5)
+08:41:39 job serve_C0: prefill+copy 6.01 s, decode 18.50 s, mean step in 3.72 ms dev 64.15 ms rd 0.90 ms step 68.98 ms; flips vs host f32 head 0/512
+08:41:39 head stats (cumulative): {"decisions": 512, "rescored": 73, "deep": 3, "changed": 6, "cand_rows": 7330, "t_rescore": 0.030910253524780273, "t_deep": 0.011413097381591797}
+08:42:03 job serve_D0: prefill+copy 5.81 s, decode 18.59 s, mean step in 3.79 ms dev 64.03 ms rd 0.93 ms step 68.86 ms; flips vs host f32 head 0/512
+08:42:03 head stats (cumulative): {"decisions": 1024, "rescored": 141, "deep": 6, "changed": 9, "cand_rows": 16697, "t_rescore": 0.06346368789672852, "t_deep": 0.02596759796142578}
+08:42:27 job serve_C1: prefill+copy 5.35 s, decode 18.34 s, mean step in 3.67 ms dev 64.61 ms rd 1.09 ms step 69.48 ms; flips vs host f32 head 0/512
+08:42:27 head stats (cumulative): {"decisions": 1536, "rescored": 253, "deep": 9, "changed": 19, "cand_rows": 26167, "t_rescore": 0.10538458824157715, "t_deep": 0.04068303108215332}
+08:42:51 job serve_D1: prefill+copy 5.36 s, decode 18.44 s, mean step in 3.96 ms dev 64.42 ms rd 0.88 ms step 69.48 ms; flips vs host f32 head 0/512
+08:42:51 head stats (cumulative): {"decisions": 2048, "rescored": 352, "deep": 10, "changed": 23, "cand_rows": 29472, "t_rescore": 0.1353011131286621, "t_deep": 0.04536771774291992}
+08:43:13 job serve_C2: prefill+copy 4.33 s, decode 18.47 s, mean step in 3.66 ms dev 63.94 ms rd 1.00 ms step 68.75 ms; flips vs host f32 head 0/512
+08:43:13 head stats (cumulative): {"decisions": 2560, "rescored": 411, "deep": 14, "changed": 27, "cand_rows": 41891, "t_rescore": 0.1715705394744873, "t_deep": 0.06487798690795898}
+08:43:36 job serve_D2: prefill+copy 4.32 s, decode 18.26 s, mean step in 3.98 ms dev 64.33 ms rd 1.09 ms step 69.62 ms; flips vs host f32 head 0/512
+08:43:36 head stats (cumulative): {"decisions": 3072, "rescored": 461, "deep": 20, "changed": 31, "cand_rows": 60432, "t_rescore": 0.21348929405212402, "t_deep": 0.09350109100341797}
+08:49:45 weights streamed 177.4 s (one copy: prefill and decode share it)
+08:49:45 head: fp8
+08:50:12 job serve_fp8_C0: prefill+copy 6.08 s, decode 17.91 s, mean step in 3.94 ms dev 64.81 ms rd 0.31 ms step 69.17 ms; flips vs host f32 head 6/512
+08:50:36 job serve_fp8_D0: prefill+copy 5.90 s, decode 17.96 s, mean step in 3.73 ms dev 64.52 ms rd 0.31 ms step 68.66 ms; flips vs host f32 head 4/512
+08:50:59 job serve_fp8_C1: prefill+copy 5.40 s, decode 17.88 s, mean step in 3.78 ms dev 64.23 ms rd 0.31 ms step 68.39 ms; flips vs host f32 head 10/512
+08:51:22 job serve_fp8_D1: prefill+copy 5.42 s, decode 18.00 s, mean step in 3.72 ms dev 63.93 ms rd 0.31 ms step 68.12 ms; flips vs host f32 head 7/512
+08:51:45 job serve_fp8_C2: prefill+copy 4.36 s, decode 18.00 s, mean step in 3.82 ms dev 63.53 ms rd 0.31 ms step 67.79 ms; flips vs host f32 head 3/512
+08:52:07 job serve_fp8_D2: prefill+copy 4.36 s, decode 18.14 s, mean step in 3.89 ms dev 64.52 ms rd 0.33 ms step 69.00 ms; flips vs host f32 head 3/512
+SUMMARY serve: flips vs host f32 head 0 / 3072; gaps []; tokens equal to the j1 (old head) run 2737 / 3072; free-run common prefix with j1 per row (of 64): mean 49.6 full 16 / 24

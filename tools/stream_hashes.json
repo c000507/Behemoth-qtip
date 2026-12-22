@@ -236,5 +236,33 @@
   "PE0.bin": "3dd91d9de92dd3faf772",
   "Pool0.bin": "747066add52fa02bcd6e",
   "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "head B2 cand lm16 dbglog": {
+  "Activation0.bin": "9009c4c6e1a084a78a8d",
+  "DVE0.bin": "c1a39c532222cbc7dec2",
+  "PE0.bin": "7a1a1fefe358cbaf32f7",
+  "Pool0.bin": "553a23d64baeff74fc0a",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "head B8 cand": {
+  "Activation0.bin": "77f5c2faefb7589cb1f7",
+  "DVE0.bin": "ce17098cd11b9dbaf0e3",
+  "PE0.bin": "e7ec37167bc6f9698496",
+  "Pool0.bin": "76eb8176a1de57bc23ec",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "head B8 cand lm16": {
+  "Activation0.bin": "e86591dd7600671b4d81",
+  "DVE0.bin": "36032b3d08a93a6fe012",
+  "PE0.bin": "1038a3123a46ac4621a3",
+  "Pool0.bin": "4ca54d29224e30e7d424",
+  "SP0.bin": "0e74656a109ed5ec5df2"
+ },
+ "head B8 w16": {
+  "Activation0.bin": "22eb66ba2dcc7d5e3112",
+  "DVE0.bin": "f7ddb042c63acd86ec0d",
+  "PE0.bin": "21471e56e5df8c76adcd",
+  "Pool0.bin": "1d49c7d27bcd174c4962",
+  "SP0.bin": "0e74656a109ed5ec5df2"
  }
 }

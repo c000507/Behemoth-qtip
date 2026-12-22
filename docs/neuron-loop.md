@@ -5,7 +5,8 @@ Branch `neff-loop` (off `neff-prefill256b` a110a88), sections 1-7; branch `neff-
 Branch `neff-soak` (off `neff-devloop`), sections 14-15 (accuracy against a bf16 checkpoint reference, soak).
 Branch `neff-kernels`, sections 16-18 (static safety net, decode profile, bf16 GEMM inputs); branch `neff-prefill2`, section 19
 (prefill speed round 2, bf16 GEMM inputs as the default on both sides, streamed-attention schedule; session 2026-12-21);
-branch `neff-rowgroup` (off `neff-prefill2`), section 20 (row-group decode attention).
+branch `neff-rowgroup` (off `neff-prefill2`), section 20 (row-group decode attention),
+branch `neff-head`, section 21 (the device head's token flips: decomposition, candidate head with host rescoring as the default).
 Session 2026-12-18, box i-0adbefb8af607c610. Every number below is tagged MEASURED (device or box CPU, this session) or
 ESTIMATED. Raw logs live only on the box (`/home/ubuntu/work/loopdata`, `/home/ubuntu/work/loop/<run>/`); the metrics files
 are copied into this doc. Sections 4 and 6 describe the loop AS BUILT on `neff-loop` (host head + host append); section 13
@@ -244,7 +245,8 @@ Accuracy against the host f32 head over the bf16 weights (`loop_head.py test`, `
 
 So a flip needs a near-tie below 0.03 logits (fp8 weights and activations: the logits error of the head is ~2-5 % of the norm, sections above).
 (CORRECTION, section 19.3: on other token streams the same head flips at host gaps up to 0.18 logits, 2-5 flips per 360 decisions;
-"below 0.03" was the sample, not a bound.) After a flip the
+"below 0.03" was the sample, not a bound. Section 20: decomposition of the flips and the candidate head that removes them;
+what this section describes is now `LOOP_HEAD=fp8`.) After a flip the
 stream continues from the device's token (a different, equally plausible continuation); the greedy stream of the device head is therefore NOT guaranteed
 token-identical to a host f32 head on long generations, but identical in 99.4 % of decisions and always where the model is not within ~0.03 logits of a tie.
 
@@ -406,7 +408,7 @@ the emulation predicts (+0.9 % C, +3.8 % E).
 **Device head** (fp8 lm_head, fp8 normed activation, 24 prompts x 64 free-run steps, host f32 head over the same hidden state; 1,536 decisions):
 **28 flips = 1.8 %**. Flips by host top1 - top2 gap: < 0.01 3 of 8, 0.01-0.03 4 of 14, 0.03-0.05 4 of 11, 0.05-0.1 9 of 27, 0.1-0.3 8 of 117, >= 0.3 0 of 1,359
 (largest flipped gap 0.23). Section 9's "a flip needs a gap < 0.03" was an artefact of 4 prompts: a flip needs a gap below ~0.25 logits and is common below 0.1.
-That is about a third of the device's top-1 disagreement with the bf16 reference (5.3 % on D). Not fixed (needs an emitter change; see 14.4).
+That is about a third of the device's top-1 disagreement with the bf16 reference (5.3 % on D). Not fixed (needs an emitter change; see 14.4). (Fixed on neff-head, section 20: 0 flips on the same prompts.)
 
 ### 14.2 Where the error comes from: depth, emulation, bisect
 
@@ -1294,3 +1296,199 @@ mode-2 transpose has an odd element count or a PSUM address that is not 8-byte a
 back silently); `guards.py` runs the same check over 16 odd-M builds (B = 3, 5, 7, 9, 15, 31; per-row fp8 inputs, per-row bf16, row-group;
 14,362 transposes; it fails on the pre-fix emitter, checked), 5 odd-M golden stream configs were added (29 -> 34, the 29 old ones
 unchanged) and 4 odd-M shapes (B = 3, 7, 15, 31) to the happens-before check. The loop_tp odd-B warning is gone.
+
+## 21. Device head: where the token flips come from, and a candidate head that removes them (branch neff-head, off neff-prefill2) - MEASURED, one session 2026-12-21
+
+Starting point (sections 14.1, 19.3): the device head (final rms norm -> fp8 quantise -> fp8 lm_head shard -> argmax) picks
+another token than the host f32 head on the SAME hidden state in 1-2 % of the greedy decisions, at host top-2 gaps up to
+~0.25 logits; "it is the fp8 lm_head rows, the input does not matter" (section 18). Result of this section:
+
+| | before | now (default) | where |
+|---|---|---|---|
+| greedy decisions that differ from the host f32 head, same hidden state, 24 prompts, 3,072 decisions (teacher-forced C + free run D) | 33 (1.07 %), flipped gaps up to 0.26 | **0** | 21.4 |
+| the same on long free runs (24 prompts, 10,368 decisions) and on 24 truncated prompts (1,536) | (the host changed the device's own argmax 45 and 17 times) | **0 and 0** | 21.4 |
+| head graph, device time (B = 8) | 1.43 ms | 1.47 ms | 21.4 |
+| decode step end to end, B = 8, S = 2048, 394 timed steps (p50 / mean / p99) | 62.10 / 62.32 / 64.15 ms | 62.41 / 62.59 / 67.26 ms (**+0.3 ms = +0.4 %**) | 21.4 |
+
+The fix is not a more precise device head but a two-stage one: the fp8 head only has to put the right token among a handful
+of candidates (in 3,072 replayed decisions the true token was never further than 0.18 logits from the device's maximum), and the host
+decides among those few with exact f32 logits of the bf16 rows. Switch: `LOOP_HEAD=fp8` = the old head (streams byte-identical).
+
+### 21.1 Decomposition of the flips (`tools/loop_headana.py`, box CPU; `tools/loop_head.py replay`, device)
+
+Data: the 24 prompts of section 14 (200 .. 1,950 tokens, 9 languages + 12 code / text types), B = 8 serve plan of the branch
+tip (three batches), per prompt 64 teacher-forced steps on the natural continuation (C) and 64 free-run steps (D): 3,072
+decisions, the device's last-layer hidden state logged behind every one. Reference decision = the host f32 head on that hidden
+state (f64 rms norm -> f32 -> bf16 lm_head as f32 -> argmax). Every row changes ONE thing against that reference on the same
+3,072 hidden states. "top-2 diff error" = error of (logit of the reference's top-1 - logit of its top-2), the quantity a flip
+needs to exceed the gap; "margin" = the head's own maximum minus its logit of the reference token (0 unless it flips).
+
+| what is changed | flips of 3,072 | largest flipped gap | logits rel-L2 mean / p95 | top-2 diff error rms / max | margin max |
+|---|---|---|---|---|---|
+| (b) fp8 lm_head rows (E4M3, scale per vocab row = max / 224), exact f32 input | 33 (1.07 %) | 0.241 | 0.0267 / 0.041 | 0.081 / 0.39 | 0.158 |
+| (c) fp8 head input (per row, scale = max / 232), bf16 lm_head | 26 (0.85 %) | 0.185 | 0.0270 / 0.055 | 0.067 / 0.48 | 0.233 |
+| the same fp8 input with the scale max / 224 (largest element exact), bf16 lm_head | 24 (0.78 %) | 0.167 | 0.0231 / 0.046 | 0.061 / 0.57 | 0.175 |
+| bf16 head input, bf16 lm_head | 1 (0.03 %) | 0.001 | 0.0016 / 0.003 | 0.004 / 0.021 | 0.004 |
+| (b) + (c): emulation of the old head's design | 33 (1.07 %) | 0.260 | 0.0384 / 0.067 | 0.106 / 0.55 | 0.300 |
+| (b) + bf16 input: emulation of the `lm` head | 33 (1.07 %) | 0.241 | 0.0267 / 0.041 | 0.081 / 0.39 | 0.164 |
+| fp8 rows with the row scale picked from 8 candidates (max / 224 x 2^(j/8)) for the least row error | 37 (1.20 %) | 0.211 | 0.0256 / 0.039 | 0.080 / 0.38 | 0.182 |
+| **the old device head, measured** (serve run and head-only replay of the logged states: the same 33) | **33 (1.07 %)** | 0.260 | 0.0385 / 0.066 | | 0.266 |
+| the `lm` device head (fp8 rows, bf16 input), measured | 30 (0.98 %) | 0.241 | 0.0268 / 0.041 | | 0.180 |
+| a bf16 lm_head shard on the device (`LOOP_HEAD=w16`), measured | 2 (0.07 %) | 0.015 | 0.0022 / 0.004 | | 0.008 |
+
+Old device head by host top-2 gap (flips of decisions): < 0.01 4 of 12, 0.01-0.03 9 of 21, 0.03-0.05 5 of 17, 0.05-0.1 11 of 56,
+0.1-0.2 2 of 121, 0.2-0.3 2 of 98, >= 0.3 0 of 2,747 (per run: C 6 / 10 / 3, D 4 / 7 / 3 of 512).
+
+- **(d) Accumulation order, the device's rms and the argmax rule contribute nothing.** The device's token differs from the
+  f32 emulation of its design (fp8 rows x fp8 input) in 4 of 3,072 decisions (31 of the 33 flips are the same decisions); its
+  logits equal the emulation's to 4e-7 (median rel-L2). The per-group max / index / second-max outputs of the device equal the same
+  quantities computed from the device's own full logits in all 3,072 x 44 groups (`replay`, 0 mismatches).
+- **(b) The fp8 lm_head rows alone give the whole flip rate** (33). Each row is off by 2.64 % of its norm (E4M3 has a 3-bit
+  mantissa; mean over the 131,072 rows, the worst row 2.86 %), which is 0.08 logits rms on the difference of the two best
+  logits. A finer or better row scale does not exist for this format: the best of 8 scales per row improves the row error by
+  0.0 % (fp8 is a floating-point code, the scale only moves the range) and the flips stay (37). More scales per row (per
+  128 input columns) cannot be applied on the device: the PE accumulates over the contraction dimension.
+- **(c) The fp8 head input alone is nearly as bad** (26 flips, 0.067 logits rms) - section 18's "the head's error is its
+  rows, not the activation" came from flip counts of 2-5, which cannot separate the two: with both errors (0.106 rms) there are
+  33 flips, with the rows alone 33, on the device 33 -> 30. The two errors add in quadrature and the flip count follows the
+  larger one within its noise (+-6), so removing the input error alone buys nothing visible; it does cut the margin the true
+  token can fall behind by a third (0.27 -> 0.18 on the device), which is what the second stage pays for.
+- **A quantiser detail found on the way**: the scale max / 232 puts the row's LARGEST element exactly on the rounding tie
+  between the codes 224 and 240, so that element is always off by -3.4 % or +3.4 % (device check: in 35 of 320 rows the
+  device rounds it to 240 where round-to-nearest-even gives 224, depending on the last bit of x * (1 / s); those rows are the
+  ~1/8 of rows whose device logits differ from the emulation by 3-9 %). In the final normed state that one element carries
+  40 % of the logits norm on average (median 33 %). It is a smaller part of the flips than that suggests, because a common
+  component shifts both rival logits: with max / 224 (the element exact) the input-only error goes 0.0270 -> 0.0231 rel-L2,
+  0.067 -> 0.061 logits rms and 26 -> 24 flips (31 instead of 33 together with the fp8 rows). Not changed: every fp8-input
+  GEMM site shares `ACT_DIV`, none of them is in a default path any more (sections 18, 19), and the new head takes the bf16
+  input.
+- **(a) Upstream (not the head's fault): the hidden state the head is handed.** Host f32 head on the device's hidden state
+  against the same host head on the f32 reference hidden state of the same step (`loop_ref.py save_h`: f32 forward over the
+  SAME fp8 weights, teacher-forced; what the kernels add). The reference costs 0.25-0.5 s of box wall time per prompt token (the 24
+  full prompts = 24,400 tokens = hours on the shared box), so the 24 prompts were cut to their first 256 tokens (3 short
+  ones whole) with the next 63 tokens of the text as the continuation: 1,536 teacher-forced decisions, 3,684 s of reference.
+  **13 of 1,536 argmax differences (0.85 %)**, logits rel-L2 mean 0.0321 / p50 0.0239 / p95 0.075 / max 0.73 (normed hidden
+  state 0.033), reference top-2 gaps of the 13: 0.002 .. 0.37 (4 above 0.1). On the same 1,536 hidden states the head
+  variants give: fp8 rows alone 17 flips (1.11 %, rel-L2 0.0269), fp8 input alone 10 (0.65 %), the old design 15 (0.98 %,
+  0.0389), the new device head 0. On the 4 long prompts of section 19.3 (224-1,952 tokens, 512 steps, the same build) the
+  upstream figure was 6 of 512 (1.2 %), rel-L2 0.0341. So the old head, a single matmul, changed as many greedy decisions as
+  the whole 40-layer kernel error (prefill + decode + fp8 KV) and its logits error (0.038) was larger than the upstream's
+  median; it roughly doubled the token-level disagreement with the f32 computation over the same weights.
+
+### 21.2 Options (flip numbers: the 3,072 decisions above; times: head-only plan, B = 8, 590 runs each, twice, p10 / p50; step = 62 ms)
+
+| option | flips of 3,072 | cost | verdict |
+|---|---|---|---|
+| old head (fp8 rows, fp8 input, device argmax) | 33 measured | device 1.43-1.45 / 1.44-1.53 ms, result read 0.17-0.19 ms | `LOOP_HEAD=fp8` |
+| bf16 head input (`lm`) | 30 measured (33 emulated) | device 1.42-1.44 ms (section 18) | free, removes a third of the logit error, no fewer flips by itself; part of the new default (a third less margin for the second stage) |
+| fp8 rows with finer / better scales | 37 emulated | 0 | no gain (21.1) |
+| bf16 lm_head shard on the device (671 MB per core through the ring, bf16 x bf16 on the PE) | **2 measured** (1 emulated; gaps 0.001 - 0.015) | device **2.68 / 2.69 ms = +1.25 ms** (+2.0 % of a step), 2 x 671 MB of HBM | built as `LOOP_HEAD=w16` (`loop_head.py prep w16`), works at first run; what remains is the bf16 rounding of the input (0.2 % of the logits norm). The choice if the host must stay out of the decision |
+| two-stage on the device: top-k of the fp8 logits, second pass over k gathered bf16 rows | k = 2: 1 (bf16 input) / 4 (fp8 input) emulated; k = 3: 0 (the reference token's rank in the fp8 logits was never above 2) | not built: needs the f32 index turned into a Pool register byte offset for a gather DMA (section 8's mechanism), a top-k (two more masked max passes per group) and a second small matmul; estimated +0.1-0.3 ms | the host version below reaches the same decisions for less work |
+| **two-stage, host decision: per-group (max, index, second max) from the device, margin-triggered exact rescoring on the host** | **0 measured** at any margin >= 0.25 logits (bf16 input; 1 flip at 0.125), 0 at >= 0.5 with the fp8 input (1 at 0.25) | device 1.45 / 1.46 ms (+0.03), host read + decision 0.23 / 0.33 ms in the loop (old: 0.21 / 0.23), a whole-group rescoring of 3,072 rows (0.3-0.7 % of decisions) 4.7 ms | **the default** (`LOOP_HEAD=cand`, margin `LOOP_HEAD_DELTA=0.5`) |
+
+Margin sweep of the default head on the device outputs (replay of the 3,072 logged states; "rescored" = the host had to compute
+anything, "whole group" = a group's second value was inside the margin too):
+
+| margin (logits) | 0.125 | 0.25 | 0.375 | **0.5** | 0.75 | 1.0 | 1.5 |
+|---|---|---|---|---|---|---|---|
+| flips of 3,072 | 1 (gap 0.015) | 0 | 0 | **0** | 0 | 0 | 0 |
+| decisions rescored | 4.7 % | 8.9 % | 12.7 % | **15.8 %** | 21.5 % | 27.0 % | 35.0 % |
+| of them with a whole group | 0.07 % | 0.20 % | 0.49 % | **0.68 %** | 1.11 % | 2.02 % | 4.62 % |
+| rows rescored per decision (mean) | 2.1 | 6.2 | 14.6 | **21.7** | 34.9 | 70.1 | 169.5 |
+
+The largest margin the true token needed was 0.180 logits (bf16 input; 0.266 with the fp8 input), so 0.5 has a factor 2.8.
+
+### 21.3 The candidate head (`Cfg.hcand`, `tools/loop_head.py HeadCand`)
+
+Device (the head graph of section 9 with three additions; old streams byte-identical, golden hashes):
+- per 3,072-column group, next to the max and the index of the max: the group's SECOND largest logit. The exact indicator
+  `ind = max(1 + 2^30 (y - max), 0)` already exists for the index; `max(y + ind * -1e9)` is the second value (y + -0.0 = y
+  exactly everywhere else, every tie of the maximum is masked). 3 DVE ops per group (one tensor-scalar, one tensor-tensor,
+  one reduce) into a second 12 KB row buffer.
+- a second output `[B, 3 x 22]` per core: the 22 group maxima, their 1-based shard indices, the 22 second values (3 DMAs
+  of 88 B per row behind the last DVE op; output 0, the combined (max, index), is unchanged and unused by the new host code).
+- the bf16 normed state goes straight into the matmul (`gin16 = lm`, section 18): no quantise chain, no fp8 input error.
+
+Data: the lm_head shards are written in a **seeded permutation of the vocabulary** (`loop_head.py prep perm` ->
+`/home/ubuntu/work/loopdata/head_p`, `perm.bin` = position -> token id; the NEFF does not know). In token order the
+candidates of a decision sit in the same group far too often - frequent tokens have low ids: with contiguous shards
+7.1 % of the decisions have a second value inside a 0.5 margin and the group winners alone miss 15 of the 33 flips; permuted
+0.5-0.7 % and 0.
+
+Host, per row (`HeadCand.decide`): m = the largest of the 44 group maxima; candidates = the winners of all groups with
+max >= m - margin. If that is one group and no group's second value is >= m - margin: its token, no arithmetic (84 % of the
+decisions of 21.1, 93-95 % on long free runs and in the soak). Otherwise the row's hidden state is read back (20 KB), f64 rms norm -> f32, and the f32 logits of the candidate
+rows of the bf16 lm_head decide (ties: lowest token id, like `np.argmax` over the full logits). A group whose second value
+is inside the margin may hide a third candidate, so ALL its 3,072 rows are rescored: the host keeps the bf16 lm_head as f32 in
+the device's position order (2.7 GB of RAM, built in a few seconds at start: 2.1 s from f32 rows), which makes a group one contiguous `[3072, 5120]`
+block = one sgemv, 4.7 ms on one thread. So the decision equals the host f32 head's whenever the fp8 head ranks the true
+token within the margin of its own maximum; nothing else is assumed (no bound on how many near-ties a group holds).
+
+Two things that cost time before they were right:
+- **OpenBLAS worker threads woken by the rescoring keep spinning into the next `run`** and slowed the device step by 2-3 ms
+  (head p50 1.46 -> p90 3.7-4.7 ms in the first timing; the same effect as the old host head, section 12). The few-row
+  products are now `np.einsum` (no BLAS), the whole-group product runs under `threadpoolctl` with one thread: device time in
+  the loop is 59.21 ms (p50) with the new head against 59.19 with the old.
+- the first version rescored a whole group by gathering its 3,072 rows from the token-ordered bf16 file: 70-80 ms.
+
+### 21.4 End to end (serve plan B = 8, S = 2048, K = 5, branch-tip defaults; one session, both heads back to back)
+
+| check | old head (`LOOP_HEAD=fp8`) | new head (default) |
+|---|---|---|
+| flips vs the host f32 head on the same hidden state, 24 prompts x (64 teacher-forced C + 64 free-run D) = 3,072 decisions | 33 (C 6 / 10 / 3, D 4 / 7 / 3; identical to the first run of the session) | **0** (rescored 461 = 15.0 %, whole group 20 = 0.65 %, the host changed the device's own argmax 31 times) |
+| long free runs with the host check at every step: 16 prompts (200-1,300 tokens) x 600 tokens + 8 prompts (1,400-1,950) x 96 = 10,368 decisions | not run (the device's own argmax, which the old head returns apart from its input precision, was overruled 45 times = 0.43 %) | **0** (rescored 742 = 7.2 %, whole group 27 = 0.26 %; 162 decisions with a host gap < 0.1, 38 < 0.03, 14 < 0.01) |
+| 24 prompts cut to their first 256 tokens (21.1 a), 64 teacher-forced steps = 1,536 decisions | not run (overruled 17 times) | **0** (rescored 240 = 15.6 %, whole group 8) |
+| token streams | reproduces the first run of the session token for token (6 runs x 8 rows x 64) | teacher-forced C: differs from the old head's tokens at its 19 flips and nowhere else (the host argmax of every step is the same in both runs); free run D: 16 of 24 rows the same 64 tokens, in the other 8 the first difference is the old head's first flip (mean common prefix 49.6; after it the old head's stream is another continuation) |
+| timed free run, 8 prompts (200-1,000 tokens), 400 tokens each, no host check: step p10 / p50 / p90 / p99 / mean | 61.91 / 62.10 / 63.05 / 64.15 / 62.32 ms | 62.13 / 62.41 / 62.90 / 67.26 / 62.59 ms |
+| of it device (`run d0 h1`) p50 / host input / result read + decision p50, p99 | 59.19 / 2.63 / 0.23, 0.44 ms | 59.21 / 2.71 / 0.33, 5.25 ms (10 whole-group rescorings in 3,200 decisions; rescored 7.8 %) |
+| device-only bench (35 runs): layers / head / layers + head | 57.55 / 1.43 / 59.34 ms | 57.65 / 1.47 / 59.16 ms |
+| other batch sizes, head-only plans, 1,024 of the logged states replayed (rows grouped 2 / 16 at a time) | | B = 2 and B = 16: device group outputs == the device's own logits (0 mismatches), 0 flips at margins 0.25 / 0.5 / 1.0, the same rescoring counts and the same largest margin (0.1799) as at B = 8 (rows are independent); head 1.46 ms (B = 2), 1.43 ms (B = 16); host read + decision p50 0.30 ms (B = 2), 1.11 ms (B = 16) |
+
+Soak of the new default (`loop_soak.py`, B = 8, S = 2048, one process, clamp, watchdog 30 s, `SOAK_DEV_HASH=1`, the request
+stream of section 19.4): 82 requests / 33,033 tokens / 4,994 decode steps in 347 s, no error, no watchdog event; step p50
+62.26 ms, p90 62.72, p99 66.97, max 68.32 (section 19.4, old head: 62.21 / - / 63.73 / 65.68; the p99 is now the whole-group
+rescoring), device part p50 59.18 ms (p99 59.49); per-1000-step windows p50 62.36 / 62.32 / 62.25 / 62.11; result read +
+decision p50 0.25 ms, p90 0.52, p99 5.02, max 5.64; head: 33,033 decisions, 1,494 rescored (4.5 %), 68 with a whole group
+(0.21 %, 4.7 ms each), the host changed the device's argmax 90 times (0.27 %); canary (10 instances in rows 0, 1, 2, 5, 6):
+tokens and per-step hidden-state hashes equal = bitwise; 3 requests replayed alone in other rows (730 / 841 / 144 tokens)
+and together in shuffled rows: 3 / 3 and 3 / 3 equal (the host decision is a function of the row's device outputs only);
+long single stream 1,849 tokens to position 2047, p50 62.14 ms, max 67.01; daemon RSS 1,394 -> 1,401 MB (one step at
+sample 3, flat for the remaining 16), the Python driver 2.8-2.9 GB (the f32 lm_head).
+
+### 21.5 Defaults, switches, guards
+
+- `tools/loop_tp.py`: `LOOP_HEAD_DEFAULT = "cand"` (head NEFF `head8clm16`, one more plan buffer `HCAND_r{r}`);
+  `LOOP_HEAD=fp8` = the old head (NEFF `head8`, contiguous shards in `loopdata/head`), `LOOP_HEAD=w16` = the bf16 shard
+  (evaluation), `LOOP_HEAD_LM=0` = candidate head with the fp8 input (evaluation). The box side picks the class from the
+  plan (`loop_head.make_head`: a plan with `HCAND` buffers gets `HeadCand`), margin `LOOP_HEAD_DELTA` (0.5).
+  One-time data step on a new box: `loop_head.py prep perm` (14 s, 671 MB).
+- Guards: 30 golden configs (the 26 old ones unchanged; new: `head B8 cand lm16` = the serving head, `head B8 cand`,
+  `head B2 cand lm16 dbglog`, `head B8 w16`), the happens-before check covers the new head builds (B = 2 / 8 / 16) and a
+  drop-one-wait mutation sample of the serving head; the emitter-numerics test proves the second-max expression exact in
+  f32 (400 random rows, 100 with ties and one-ulp neighbours). `python3 tools/guards.py`: PASS.
+- New tools: `tools/loop_headana.py` (the decomposition of 21.1 from logged hidden states; `--ref` = upstream part),
+  `loop_head.py replay` (logged states through a head-only device plan: device outputs vs the device's own logits, margin
+  sweep, emulation check) and `loop_head.py time`, `loop_tp.py build --headonly`, `loop_ref.py` `save_h`.
+
+### 21.6 What this does not do
+
+- The host is back in the decision for 8-16 % of the tokens (0.1 ms each, a hidden-state read) and needs the bf16 lm_head
+  in RAM (2.7 GB as f32). It already embeds every token, so no new round trip is added; a device-resident loop would take the
+  bf16 shard (`w16`: 2 flips in 3,072, +1.25 ms) or the on-device second stage.
+- "0 flips" is a statement about 14,976 checked decisions on 24 prompts (3,072 + 10,368 + 1,536). The guarantee is conditional: the true token must be
+  within 0.5 logits of the fp8 head's maximum (largest margin seen: 0.18). A larger margin costs host time only
+  (1.0: 27 % rescored, 2 % whole groups).
+- Greedy only, as before: the candidate lists are not a top-k of the distribution (one winner per group), sampling still needs
+  logits (section 13, item 1).
+- The device's top-1 against the bf16 CHECKPOINT (section 14.1: 4-5 % disagreement, measured with the host head on the
+  device's hidden states) is untouched by this: that is the fp8 weights of the 40 layers and what is left of the kernel
+  error. The head's flips came on top of it and are what is gone.
+- Not measured: the full loop at B other than 8 with the new head (head-only at B = 2 / 16: see 21.4), contexts beyond
+  2,048, more than 24 prompts, 10^5 checked decisions.
+
+### 21.7 Raw data
+
+`docs/neuron-loop-data/head/`: `headana_j1.json` (21.1: every variant, the two-stage simulation for both vocabulary orders),
+`replay_fp8.json` / `replay_cand_fp8in.json` / `replay_cand.json` / `replay_w16.json` (device replays of the 3,072 states),
+`serve_j1_old_head.txt`, `serve_j2_cand_vs_fp8.txt` (flips of both heads, one session), `timing_j3.txt` (timed runs, benches,
+tie check, soak), `soak_cand.json`, `serve_j5_long_and_truncated.txt` (10,368 + 1,536 checked decisions), `head_only_timing.txt`, `replay_cand_margins.txt`, `replay_b2_b16.txt`, `headana_trunc.json` (upstream part).

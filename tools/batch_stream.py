@@ -141,6 +141,16 @@ class Cfg(bs.Cfg):
         # head (separate graph, M rows): final rms norm (gain in input 3) + fp8 lm_head shard [H, NV] weights-moving
         # + per-column scale + on-device argmax of the shard (value, 1-based index) per row; dbglog: also the logits
         self.head, self.NV, self.dbglog = False, 65536, False
+        # hcand (head graph): one more output [M, 3 * NG] = per 3072-column group of the shard its max logit, the 1-based
+        # shard index of that maximum and the group's SECOND largest logit. The host rescoring (tools/loop_head.py
+        # HeadCand) takes the group winners within a margin of the best as candidates and decides with exact f32 logits
+        # of those few lm_head rows; the second value tells it when a group may hide another candidate
+        # (docs/neuron-loop.md section 20). 3 more DVE ops per group; output 0 is unchanged.
+        self.hcand = False
+        # hw16 (head graph, evaluation only): the lm_head shard as bf16 [H, NV] (2 B per weight: 671 MB per core through
+        # the ring) with the bf16 normed state as the stationary operand (implies gin16 'lm'); the column-scale input is
+        # all ones. Twice the weight stream of the fp8 head.
+        self.hw16 = False
         self.NSLOT = KV8_SLOTS
         self.alias = False        # all-reduce results in place (arA = Po, arB = dn), h1 / y in the residual tile xT
         self.b16 = set()          # bf16 transients: 'gu' (MLP g/u/th tiles), 'rms' (xn/hn), 'o' (attention output tiles)
@@ -270,6 +280,8 @@ def layout(c: Cfg, slot_bytes, nslots):
     NG_ = -(-c.NV // HG_)
     HEAD_X = [("hws0", HG_), ("hws1", HG_), ("hio", HG_), ("hy", HG_), ("hd", HG_), ("hm", NG_), ("hi", NG_), ("hb", NG_),
               ("hc", NG_), ("hr", 4), ("hz", 1)] if c.head else []
+    if c.head and c.hcand:
+        HEAD_X += [("hd2", HG_), ("hm2", NG_)]
     slist = (("sc", 1), ("xT", KT * M), ("sq", 0 if c.alias else KT * M), ("xs", M), ("ms", M), ("r1", M),
                        ("xn", KT * M // (2 if "rms" in c.b16 else 1)), ("hn", KT * M // (2 if "rms" in c.b16 else 1)), ("cs", 2 * c.TP), ("PT", NTq * M), ("PTr", 0 if c.alias else RT * M), ("t1", 0 if c.alias else RT * M),
                        ("t2", 0 if c.alias else RT * M), ("rq", RT * M), ("KT", 1 if c.kv8 else NKV * c.S), ("qb", NQ),
@@ -374,7 +386,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
     hx = lambda l_, i: i if i == 0 else 1 + l_ * (NIN_ - 1) + (i - 1)
     wn = lambda w_, l_: f"{w_}#{l_}"
     GCOLS = 512 * 6
-    ring = bst.Ring(L["ring"], slot_bytes, nslots, ring_sems, 32, es=1)
+    ring = bst.Ring(L["ring"], slot_bytes, nslots, ring_sems, 32, es=2 if (c.head and c.hw16) else 1)
     for l in range(0 if c.head else layers):
         for w, idx, K_, N_ in (("wcat", 1, H, NC), ("wo", 5, NQ * D, H), ("wg", 6, H, I), ("wu", 7, H, I),
                                ("wd", 8, I, H)):
@@ -428,7 +440,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
             bk.read(bank, n.SEM_ACT, a)
         return a
 
-    def proj(w, KTp, N, stat, banks6, dst, stage, first_wait, qs, odt=gs.FP32, row_cb=None, sdt=FP8):
+    def proj(w, KTp, N, stat, banks6, dst, stage, first_wait, qs, odt=gs.FP32, row_cb=None, sdt=FP8, wdt=FP8):
         """weights-moving fp8 projection: dst [128, (N/128)*M] tiles = (A W) with
         the per-row act scale applied (ws column scales applied by the caller).
         sdt = bf16: the stationary activation tiles are bf16 (stat(k) = address of bf16 tile k), qs = None (no
@@ -457,7 +469,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
                     sig = j == len(runs) - 1 and (last_k_of_chunk or k == KTp - 1)
                     ins = bytearray(n.matmul(R.addr_rows(ch, k, g0 + c0), nc, 128, M, 0, acc, B[banks6[j]], nc,
                                              upd=n.SEM_PE if sig else None))
-                    ins[32], ins[33] = FP8, 0
+                    ins[32], ins[33] = wdt, 0
                     P.pe += ins
                     if sig:
                         P.c["pe"] += 1
@@ -1429,6 +1441,7 @@ def build(c: Cfg, layers=1, slot_bytes=None, nslots=None, dbg=()):
     return streams, sp_dma, dict(L=L, ring=(slot_bytes, nslots))
 
 
+HEAD_BIG = 1.0e9              # hcand: y - HEAD_BIG at the group's maximum (y + (-0.0) = y everywhere else: exact)
 HEAD_K = float(2 ** 30)       # indicator slope: max(1 + HEAD_K * (y - max), 0) is 1 at the maximum, 0 one f32 ulp below
 
 
@@ -1437,7 +1450,8 @@ def _head_streams(c, L, P, ve, bk, B, SD, CW, ring, ring_sems, quantize, rms, to
     shard (weights-moving, ring) -> logits y = acc * act_scale * ws[col] per 3072-column group (rows on partitions,
     DVE) -> per group max and first-of-ties index via an exact indicator (all REAL ALU ops), combined at the end.
     Inputs: 0 x, 1 wlm [H, NV] fp8, 2 ones, 3 gw [128, KT], 4 ws [1, NV], 5 iota [1, HG] (1..HG), 6 gbase [1, NG].
-    Outputs: 0 res [M, 2] = (max logit of the shard, 1-based shard index of it); 1 (dbglog) logits [M, NV]."""
+    Outputs: 0 res [M, 2] = (max logit of the shard, 1-based shard index of it); 1 (dbglog) logits [M, NV]; last
+    (hcand) cand [M, 3 * NG] = per group max | 1-based shard index of it | second max."""
     NV, HG = c.NV, 512 * 6
     NG = -(-NV // HG)
     PSd = n.PART_STRIDE
@@ -1474,7 +1488,7 @@ def _head_streams(c, L, P, ve, bk, B, SD, CW, ring, ring_sems, quantize, rms, to
     a_xT = to_tiles(L["x"], KT, L["xT"], 0, first_wait=(SD["x"], 16))
     P.pe_wait(SD["ones"], CW)
     ve.op(n.ts, L["hz"], L["hz"], 1, n.ALU_MUL, 1.0, n.ALU_BYPASS, 0.0, ext=(SD["const"], CW))   # gw1 / iota / gbase landed
-    LM16 = "lm" in c.gin16
+    LM16 = "lm" in c.gin16 or c.hw16
     d_xn = rms(L["xT"], L["xn"], L["gw1"], KT, 1, (n.SEM_ACT, a_xT), 6 if LM16 else gs.FP32)
     if not LM16:
         a_q, s_q = quantize(L["xn"], KT, L["xq8"], (n.SEM_DVE, d_xn), 1, gs.FP32)
@@ -1496,6 +1510,10 @@ def _head_streams(c, L, P, ve, bk, B, SD, CW, ring, ring_sems, quantize, rms, to
         ve.op(ttx(L["hy"], flat(ncols), L["hm"] + 4 * g, bc1(ncols), L["hd"], flat(ncols), n.ALU_SUB, nch=M))
         ve.op(n.ts, L["hd"], L["hd"], ncols, n.ALU_MUL, HEAD_K, n.ALU_ADD, 1.0, nch=M)
         ve.op(n.ts, L["hd"], L["hd"], ncols, n.ALU_MAX, 0.0, n.ALU_BYPASS, 0.0, nch=M)
+        if c.hcand:      # second largest of the group: the maximum of y with the indicator positions pushed to -HEAD_BIG
+            ve.op(n.ts, L["hd"], L["hd2"], ncols, n.ALU_MUL, -HEAD_BIG, n.ALU_BYPASS, 0.0, nch=M)
+            ve.op(ttx(L["hd2"], flat(ncols), L["hy"], flat(ncols), L["hd2"], flat(ncols), n.ALU_ADD, nch=M))
+            ve.op(n.reduce, L["hd2"], L["hm2"] + 4 * g, ncols, n.ALU_MAX, nch=M)
         ve.op(ttx(L["hd"], flat(ncols), L["hio"], flat(ncols), L["hd"], flat(ncols), n.ALU_MUL, nch=M))
         ve.op(n.reduce, L["hd"], L["hi"] + 4 * g, ncols, n.ALU_MAX, nch=M)
         if g + 2 < NG:
@@ -1503,7 +1521,7 @@ def _head_streams(c, L, P, ve, bk, B, SD, CW, ring, ring_sems, quantize, rms, to
         return ve.n
     if LM16:
         proj("lm", KT, NV, lambda k: L["xn"] + 2 * M * k, [2, 3, 4, 5, 6, 7], None, 1, (n.SEM_DVE, d_xn), None, row_cb=cb,
-             sdt=6)
+             sdt=6, wdt=6 if c.hw16 else FP8)
     else:
         proj("lm", KT, NV, lambda k: L["xq8"] + M * k, [2, 3, 4, 5, 6, 7], None, 1, (n.SEM_ACT, a_q), s_q, row_cb=cb)
     # ---------------- combine the groups
@@ -1517,7 +1535,14 @@ def _head_streams(c, L, P, ve, bk, B, SD, CW, ring, ring_sems, quantize, rms, to
     # the fixed order [max, idx] sits in hr[0:2] on partitions 0..M-1: a reduce writes one word per partition
     pool += P.pool_items
     pool += n.dma(SD["y"], n.sbuf(L["hr"]), (PSd, 1, M, 1), n.hbm(NINH), (8, 1, M, 1), 8, wait=(n.SEM_DVE, ve.n))
-    pool += n.slot(164, wait=(SD["y"], 16))[:32] + bytes(32)
+    ny = 1
+    if c.hcand:      # per group (max, 1-based shard index, second max): hm | hi (group base already added) | hm2
+        oc = NINH + 1 + (1 if c.dbglog else 0)
+        for k_, nm_ in enumerate(("hm", "hi", "hm2")):
+            pool += n.dma(SD["y"], n.sbuf(L[nm_]), (PSd, 1, M, 1), n.hbm(oc, 4 * NG * k_), (12 * NG, 1, M, 1), 4 * NG,
+                          wait=(n.SEM_DVE, ve.n))
+            ny += 1
+    pool += n.slot(164, wait=(SD["y"], 16 * ny))[:32] + bytes(32)
     if c.dbglog:
         pool += n.slot(164, wait=(SD["kv"], 16 * dbg_cnt[0]))[:32] + bytes(32)
     sp_dma = {"#comment": "identity", "desc": [{
@@ -1532,12 +1557,12 @@ def _head_streams(c, L, P, ve, bk, B, SD, CW, ring, ring_sems, quantize, rms, to
 
 def head_in_shapes(c: Cfg):
     NG = -(-c.NV // (512 * 6))
-    return [(c.M, c.H), (c.H, c.NV // 4), (128, 128), (128, c.KT), (1, c.NV), (1, 512 * 6), (1, NG)]
+    return [(c.M, c.H), (c.H, c.NV // (2 if c.hw16 else 4)), (128, 128), (128, c.KT), (1, c.NV), (1, 512 * 6), (1, NG)]
 
 
 def emit_head(outdir, c: Cfg, name="head"):
     streams, sp_dma, info = build(c, layers=1)
-    outs = [(c.M, 2)] + ([(c.M, c.NV)] if c.dbglog else [])
+    outs = [(c.M, 2)] + ([(c.M, c.NV)] if c.dbglog else []) + ([(c.M, 3 * -(-c.NV // (512 * 6)))] if c.hcand else [])
     return qr.container(outdir, streams, sp_dma, head_in_shapes(c), outs, name, act_set="exp")
 
 

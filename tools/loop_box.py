@@ -530,7 +530,7 @@ def run_decode(job):
         log(f"job {jb['name']}: {wall:.1f} s wall, mean step " + " ".join(f"{k} {v * 1e3:.1f} ms" for k, v in agg.items()))
     if dhead:
         import loop_head as lh
-        hd = lh.HeadDev(d, B)
+        hd = lh.make_head(d, B, job["plan"], L)
         log("head weights to device %.1f s" % hd.load())
         for jb in job["jobs"]:
             if jb.get("mode") == "host":

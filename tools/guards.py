@@ -212,7 +212,11 @@ def t_head_indicator():
         want = int(np.nonzero(y == m)[0].max()) + 1
         assert set(np.unique(ind[y == m])) == {one}, "indicator is not exactly 1 at the maximum"
         assert int(idx) == want, (trial, int(idx), want)
-    return f"indicator argmax exact on 400 random rows ({n_ties} with ties / one-ulp neighbours)"
+        # hcand: the group's second value = max(y + ind * -HEAD_BIG); exact (y + -0.0 = y), every tie of the maximum masked
+        y2 = (y + ind * np.float32(-bt.HEAD_BIG)).astype(np.float32)
+        rest = y[y != m]
+        assert y2.max() == rest.max(), (trial, float(y2.max()), float(rest.max()))
+    return f"indicator argmax and second-max exact on 400 random rows ({n_ties} with ties / one-ulp neighbours)"
 
 
 def py(name, fn):

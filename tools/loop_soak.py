@@ -91,7 +91,7 @@ class Ctx:
         for b in range(NB):
             cs = ps.rope_cs(pp.cfg(128 * b))
             d.wmany([(f"CS{b}_r{r}", cs, 0) for r in range(TPn)])
-        self.hd = lh.HeadDev(d, B)
+        self.hd = lh.make_head(d, B, job["plan"], L)
         log("head weights to device %.1f s" % self.hd.load())
         self.rows = lb.Rows(d, c, L, B, S, self.head)
         si_f = Path(job["plan"]).parent / "si.json"
@@ -124,7 +124,7 @@ class Ctx:
         for r in range(TPn):
             self.d.w(f"Y{self.L - 1}_{r}", y0)
         self.d.run("d1", "h1")
-        tok, _ = self.hd.read_tokens()
+        tok, _ = self.hd.read_tokens(rows=[b])
         return int(tok[b])
 
     def read_y(self):
@@ -210,7 +210,7 @@ def run_batch(ctx, queue, stop_tokens=None, canary_ids=(), tag="soak", sample_ev
             assert rows.npast[b] < S, (b, rows.npast[b])
         dev = d.run("d0", "h1") / 1e6
         t0 = time.time()
-        new, _ = ctx.hd.read_tokens()
+        new, _ = ctx.hd.read_tokens(rows=act)
         rd = time.time() - t0
         want_y = any(slot[b] is not None and slot[b]["yh"] is not None for b in range(B))
         dev_hash = DEV_HASH and want_y
@@ -286,6 +286,9 @@ def main(job):
                            active_mean=float(np.mean([s["active"] for s in steps])),
                            by_kind={k: sum(1 for r in res.values() if r["rq"]["kind"] == k) for k in ("short", "long", "limit", "canary")},
                            max_fed_pos=max((r["rq"]["n"] + len(r["tokens"]) - 2) for r in res.values()))
+        out["soak"]["read_ms"] = dist([s["rd"] for s in steps if not s["adm"] and not s["y"]])      # result read (+ host rescoring of the candidate head)
+        out["soak"]["head"] = dict(mode=ctx.hd.mode, **{k: v for k, v in getattr(ctx.hd, "stats", {}).items()})
+        log(f"head {out['soak']['head']}; read ms {out['soak']['read_ms']}")
         cs = [r for i, r in res.items() if i in cids]
         out["soak"]["canary"] = dict(instances=len(cs), rows=sorted({r["row"] for r in cs}),
                                      tokens_equal=all(c["tokens"] == cs[0]["tokens"] for c in cs),

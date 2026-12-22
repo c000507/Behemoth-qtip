@@ -1,0 +1,22 @@
+09:24:24 weights streamed 176.0 s (one copy: prefill and decode share it)
+09:24:26 head: cand (delta 0.5, host lm_head rows in position order 2.1 s)
+09:24:50 job C0: prefill+copy 1.59 s, decode 18.74 s, mean step in 4.23 ms dev 69.00 ms rd 0.86 ms step 74.62 ms; flips vs host f32 head 0/512
+09:24:50 head stats (cumulative): {"decisions": 512, "rescored": 72, "deep": 1, "changed": 4, "cand_rows": 3236, "t_rescore": 0.029711484909057617, "t_deep": 0.005165576934814453}
+09:25:10 job C1: prefill+copy 1.36 s, decode 18.79 s, mean step in 4.69 ms dev 70.66 ms rd 1.43 ms step 77.36 ms; flips vs host f32 head 0/512
+09:25:10 head stats (cumulative): {"decisions": 1024, "rescored": 185, "deep": 6, "changed": 15, "cand_rows": 18882, "t_rescore": 0.09002995491027832, "t_deep": 0.03188371658325195}
+09:25:30 job C2: prefill+copy 1.42 s, decode 18.84 s, mean step in 4.37 ms dev 72.31 ms rd 1.05 ms step 78.03 ms; flips vs host f32 head 0/512
+09:25:30 head stats (cumulative): {"decisions": 1536, "rescored": 240, "deep": 8, "changed": 17, "cand_rows": 25146, "t_rescore": 0.12278914451599121, "t_deep": 0.04449129104614258}
+09:28:30 job L0: prefill+copy 2.40 s, decode 177.86 s, mean step in 4.54 ms dev 73.69 ms rd 0.68 ms step 79.30 ms; flips vs host f32 head 0/4800
+09:28:30 head stats (cumulative): {"decisions": 6336, "rescored": 493, "deep": 14, "changed": 37, "cand_rows": 44130, "t_rescore": 0.24352812767028809, "t_deep": 0.07654738426208496}
+09:31:33 job L1: prefill+copy 5.42 s, decode 177.53 s, mean step in 4.42 ms dev 73.36 ms rd 0.85 ms step 78.95 ms; flips vs host f32 head 0/4800
+09:31:33 head stats (cumulative): {"decisions": 11136, "rescored": 870, "deep": 30, "changed": 57, "cand_rows": 94135, "t_rescore": 0.45806384086608887, "t_deep": 0.16164517402648926}
+09:32:12 job L2: prefill+copy 9.85 s, decode 28.37 s, mean step in 4.41 ms dev 75.33 ms rd 1.14 ms step 81.13 ms; flips vs host f32 head 0/768
+09:32:12 head stats (cumulative): {"decisions": 11904, "rescored": 982, "deep": 35, "changed": 62, "cand_rows": 109745, "t_rescore": 0.5183589458465576, "t_deep": 0.18659162521362305}
+RUN C0 decisions 512 flips [] head stats (cumulative) {'decisions': 512, 'rescored': 72, 'deep': 1, 'changed': 4, 'cand_rows': 3236, 't_rescore': 0.029711484909057617, 't_deep': 0.005165576934814453}
+RUN C1 decisions 512 flips [] head stats (cumulative) {'decisions': 1024, 'rescored': 185, 'deep': 6, 'changed': 15, 'cand_rows': 18882, 't_rescore': 0.09002995491027832, 't_deep': 0.03188371658325195}
+RUN C2 decisions 512 flips [] head stats (cumulative) {'decisions': 1536, 'rescored': 240, 'deep': 8, 'changed': 17, 'cand_rows': 25146, 't_rescore': 0.12278914451599121, 't_deep': 0.04449129104614258}
+TOTAL ('C0', 'C1', 'C2'): flips vs host f32 head 0 / 1536; flipped gaps []; decisions with host top-2 gap < 0.01 / 0.03 / 0.1 / 0.3: 4 / 15 / 50 / 161
+RUN L0 decisions 4800 flips [] head stats (cumulative) {'decisions': 6336, 'rescored': 493, 'deep': 14, 'changed': 37, 'cand_rows': 44130, 't_rescore': 0.24352812767028809, 't_deep': 0.07654738426208496}
+RUN L1 decisions 4800 flips [] head stats (cumulative) {'decisions': 11136, 'rescored': 870, 'deep': 30, 'changed': 57, 'cand_rows': 94135, 't_rescore': 0.45806384086608887, 't_deep': 0.16164517402648926}
+RUN L2 decisions 768 flips [] head stats (cumulative) {'decisions': 11904, 'rescored': 982, 'deep': 35, 'changed': 62, 'cand_rows': 109745, 't_rescore': 0.5183589458465576, 't_deep': 0.18659162521362305}
+TOTAL ('L0', 'L1', 'L2'): flips vs host f32 head 0 / 10368; flipped gaps []; decisions with host top-2 gap < 0.01 / 0.03 / 0.1 / 0.3: 14 / 38 / 162 / 460

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Autoregressive loop on the direct path (Devstral 24B fp8, trn1.2xlarge, TP2): plan builders and box launcher.
 
-  python3 tools/loop_tp.py build WORK [--L 40 --K 5 --B 2 --S 2048 --NB 16] [--st] [--dapp] [--head [--dbglog]] [--serve]
+  python3 tools/loop_tp.py build WORK [--L 40 --K 5 --B 2 --S 2048 --NB 16] [--st] [--dapp] [--head [--dbglog]] [--serve] [--headonly]
         -> WORK/ship/{dec,pf}/ (NEFFs + serve plans), the box modules and tools/loop_box.py
            --dapp   decd/: device KV append;   --head   dech/: + device head;   --serve   serve/: prefill + decode + head in ONE
            plan (shared weight buffers, device cache copy; driven by tools/loop_serve.py and, as the engine's backend, by
@@ -36,7 +36,8 @@ from direct_plan import ChainPlan  # noqa: E402
 TOOLS = Path(__file__).resolve().parent
 # default bf16 GEMM input sites of the decode graph (batch_stream Cfg.gin16): all four since 2026-12-21 (faster and more
 # accurate, soaked: docs/neuron-loop.md sections 18, 19); LOOP_G16=none = the fp8-input graph (byte-identical streams).
-# The head's 'lm' site stays opt-in (LOOP_G16=q,o,h,d,lm): no speed or accuracy gain measured, larger flipped gaps.
+# The head's 'lm' site: on in the candidate head (the default head, LOOP_HEAD below), opt-in for the old head
+# (LOOP_G16=q,o,h,d,lm).
 LOOP_G16_DEFAULT = "q,o,h,d"
 # streamed-attention schedule switches (batch_stream Cfg.kvopt): same operations on the same operands (hidden states bitwise
 # equal on device), B = 8 S = 2048 59.66 -> 57.81 ms, B = 4 S = 32768 119.6 -> 99.7 ms; LOOP_KV=none = the old schedule
@@ -50,8 +51,21 @@ LOOP_ATTN_MIN_B = 4
 
 def attn_default(B):
     return "rowgroup" if B >= LOOP_ATTN_MIN_B else "row"
+# device head (docs/neuron-loop.md section 20): "cand" = the fp8 head also returns per column group (max, index, second
+# max) and the host decides among the near-maximal candidates with exact f32 logits of those bf16 lm_head rows
+# (tools/loop_head.py HeadCand; shards in the permuted vocabulary order, `loop_head.py prep perm`); LOOP_HEAD=fp8 = the
+# old head (device argmax of the fp8 logits is the token; byte-identical NEFF, contiguous shards).
+LOOP_HEAD_DEFAULT = "cand"
+
+
+def head_mode():
+    import os
+    m = os.environ.get("LOOP_HEAD", LOOP_HEAD_DEFAULT)
+    assert m in ("cand", "fp8", "w16"), m      # w16: bf16 lm_head shard on the device (evaluation; `loop_head.py prep w16`)
+    return m
 MODS = tuple(sorted(set(rl.MODULES + ("batch_stream.py", "batch_prep.py", "prefill_stream.py", "prefill_prep.py",
-                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_soak.py", "direct_session.py", "direct_worker.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py"))))
+                                      "prefill_kv8.py", "loop_box.py", "loop_bench.py", "loop_head.py", "loop_serve.py", "loop_soak.py", "direct_session.py", "direct_worker.py", "loop_ref.py", "loop_tok.py", "loop_ana.py", "loop_dq.py",
+                                      "loop_acc.py", "loop_headana.py"))))
 
 
 def dec_plan(root: Path, L, K, B, S, name="ld", dapp=False, head=False, dbglog=False, serve=False, NB=16, Kdec=None,
@@ -229,7 +243,11 @@ def head_cfg(B, dbglog=False):
     hc = bt.Cfg(B, H=5120, NQ=16, NKV=4, S=128, I=16384, POS=127, eps=1e-5, theta=1e9)
     hc.head, hc.dbglog = True, dbglog
     import os
-    if "lm" in os.environ.get("LOOP_G16", "").split(","):      # bf16 normed hidden state into the fp8 lm_head matmul
+    hc.hcand = head_mode() == "cand"
+    hc.hw16 = head_mode() == "w16"
+    # bf16 normed hidden state into the fp8 lm_head matmul (no fp8 activation error, no quantise chain): always for the
+    # candidate head (LOOP_HEAD_LM=0: fp8 input, evaluation only), opt-in for the old head (LOOP_G16=...,lm)
+    if "lm" in os.environ.get("LOOP_G16", "").split(",") or (hc.hcand and os.environ.get("LOOP_HEAD_LM", "1") != "0"):
         hc.gin16 = {"lm"}
     return hc
 
@@ -237,9 +255,11 @@ def head_cfg(B, dbglog=False):
 def head_steps(p, L, B, dbglog, second=False):
     """device head after the layer graphs: non-collective NEFF, one per core; input0 = the last layer's output (HX_r when
     L == 0: a head-only plan). Buffers HW (fp8 lm_head shard [H, NV]), HG / HWS / HIO / HGB / HONES (constants), HRES
-    (out0 [B, 2] = max logit, 1-based shard index), HDBG (dbglog: logits [B, NV])."""
+    (out0 [B, 2] = max logit, 1-based shard index), HDBG (dbglog: logits [B, NV]), HCAND (candidate head: [B, 3 * NG] =
+    per column group max | 1-based shard index | second max)."""
     hc = head_cfg(B, dbglog)
-    neff = p.neffs._get(f"head{B}{'g' if dbglog else ''}{'lm16' if hc.gin16 else ''}", lambda d: bt.emit_head(d, hc, name=f"head{B}"))
+    neff = p.neffs._get(f"head{B}{'c' if hc.hcand else ''}{'w' if hc.hw16 else ''}{'g' if dbglog else ''}{'lm16' if hc.gin16 else ''}",
+                        lambda d: bt.emit_head(d, hc, name=f"head{B}"))
     hs = bt.head_in_shapes(hc)
     if not second:          # the second head NEFF reuses the first one's buffers (weights, constants, HRES) and adds HDBG
         p.lines.append("ccload off")
@@ -253,13 +273,16 @@ def head_steps(p, L, B, dbglog, second=False):
             p.buf(f"HRES_r{r}", 8 * B)
         if dbglog:
             p.buf(f"HDBG_r{r}", 4 * B * hc.NV)
+        if hc.hcand:
+            p.buf(f"HCAND_r{r}", 12 * B * hs[6][1])              # hs[6] = (1, NG)
     p.lines.append("par on")
     for r in range(2):
         p.lines.append(f"core {r}")
         x = f"HX_r{r}" if L == 0 else f"Y{L - 1}_{r}"
         ins = [x] + [f"{nm}_r{r}" for nm in ("HW", "HONES", "HG", "HWS", "HIO", "HGB")]
         p.step(neff, [f"input{i}={v}" for i, v in enumerate(ins)],
-               [f"output0=HRES_r{r}"] + ([f"output1=HDBG_r{r}"] if dbglog else []))
+               [f"output{k_}={v}" for k_, v in enumerate([f"HRES_r{r}"] + ([f"HDBG_r{r}"] if dbglog else []) +
+                                                         ([f"HCAND_r{r}"] if hc.hcand else []))])
     p.lines.append("par off")
 
 
@@ -307,7 +330,8 @@ def pf_plan(root: Path, L, K, S, NB):
     return p
 
 
-def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False, dapp=False, head=False, dbglog=False, serve=False, logits=False):
+def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False, dapp=False, head=False, dbglog=False, serve=False, logits=False,
+          headonly=False):
     ship = work / "ship"
     if ship.exists():
         shutil.rmtree(ship)
@@ -319,6 +343,8 @@ def build(work: Path, L=40, K=5, B=2, S=2048, NB=16, st=False, pf0=False, dapp=F
         dec_plan(ship / "serve", L, K, B, S, dapp=True, head=True, dbglog=dbglog, serve=True, NB=NB, logits_head=logits)
     if head:           # device append + device head (final norm, fp8 lm_head, argmax per core shard)
         dec_plan(ship / "dech", L, K, B, S, dapp=True, head=True, dbglog=dbglog)
+    if headonly:       # head-only plan (no layers): input HX_r, `run d1 h1` (tools/loop_head.py test / replay)
+        dec_plan(ship / "headonly", 0, K, B, S, dapp=True, head=True, dbglog=dbglog)
     if not st:
         pf_plan(ship / "pf", L, K, S, NB)
         if pf0:         # PF_DQ=0: plain kv8 attention in the prefill (the bisect of the handoff prompt-D error)
@@ -416,11 +442,12 @@ if __name__ == "__main__":
     dapp = "--dapp" in a
     head = "--head" in a
     serve = "--serve" in a
+    headonly = "--headonly" in a
     dbglog = "--dbglog" in a
     logits = "--logits" in a
-    a = [x for x in a if x not in ("--st", "--pf0", "--dapp", "--head", "--dbglog", "--serve", "--logits")]
+    a = [x for x in a if x not in ("--st", "--pf0", "--dapp", "--head", "--dbglog", "--serve", "--logits", "--headonly")]
     if a[0] == "build":
-        ship = build(Path(a[1]), st=st, pf0=pf0, dapp=dapp, head=head, dbglog=dbglog, serve=serve, logits=logits, **kw)
+        ship = build(Path(a[1]), st=st, pf0=pf0, dapp=dapp, head=head, dbglog=dbglog, serve=serve, logits=logits, headonly=headonly, **kw)
         print("built", ship, sorted(p.name for p in (ship / "dec").glob("*.neff")))
     elif a[0] == "run":
         run(Path(a[1]), Path(a[2]).read_text())

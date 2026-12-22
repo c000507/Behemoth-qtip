@@ -94,6 +94,10 @@ CONFIGS = {
     "head B2": head(2),
     "head B8 lm16": head(8, gin16={"lm"}),
     "head B8 dbglog": head(8, dbglog=True),
+    "head B8 cand lm16": head(8, hcand=True, gin16={"lm"}),        # the serving default (loop_tp LOOP_HEAD=cand)
+    "head B8 cand": head(8, hcand=True),
+    "head B2 cand lm16 dbglog": head(2, hcand=True, gin16={"lm"}, dbglog=True),
+    "head B8 w16": head(8, hw16=True),
     "batch kv8 B4 S512 K2": dec(4, 512, 2),
     "batch kv8 B16 S2048 K1 alias b16": dec(16, 2048, 1, alias=True, b16={"gu", "rms", "o"}),
     "batch f32 B2 S128 K2": dec(2, 128, 2, kv8=False),
