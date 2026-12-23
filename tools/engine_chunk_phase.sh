@@ -1,6 +1,6 @@
 #!/bin/bash
 # One server variant of the chunked-prefill benchmark (called by tools/engine_chunk_job.py under the device lock).
-#   engine_chunk_phase.sh VARIANT      VARIANT = old | cNNN  (old = the neff-engine2 server + worker: a prompt is one worker call;
+#   engine_chunk_phase.sh VARIANT      VARIANT = old | cNNN | cNNNs  (s: --prefill-order shortest; old = the neff-engine2 server + worker: a prompt is one worker call;
 #                                      cNNN = the chunked-prefill server with --prefill-chunk NNN)
 # Environment: CH_W (work dir on the box) CH_SHIP (shipped dir) CH_BD_OLD / CH_BD_NEW (server builds) CH_SRC (new source tree) CH_PY CH_NEFFCHAIN LOOP_OUT, CH_PLAN (default serve)
 V=$1
@@ -12,7 +12,10 @@ export PATH=$PATH:/usr/local/bin:/opt/aws/neuron/bin
 unset NEURON_LOGICAL_NC_CONFIG
 export NEURON_RT_VISIBLE_CORES=0-1 NEURON_RT_ROOT_COMM_ID=127.0.0.1:62141
 export BEHEMOTH_DIAGNOSTIC_DIR=$OUT/diag BEHEMOTH_NEURON_STEP_LOG=1 BEHEMOTH_NEURON_NEFF_DIR=/home/ubuntu/work/sw/graphs_fp8
-if [ $V = old ]; then BD=$CH_BD_OLD; WD=$CH_SHIP/old; FLAGS=""; else BD=$CH_BD_NEW; WD=$CH_SHIP; FLAGS="--prefill-chunk ${V#c}"; fi
+if [ $V = old ]; then BD=$CH_BD_OLD; WD=$CH_SHIP/old; FLAGS=""; else
+  BD=$CH_BD_NEW; WD=$CH_SHIP; C=${V#c}; FLAGS="--prefill-chunk ${C%s}"      # cNNN = FIFO prompt order, cNNNs = shortest prompt first
+  [ "${C%s}" != "$C" ] && FLAGS="$FLAGS --prefill-order shortest"
+fi
 export BEHEMOTH_NEURON_DIRECT_CMD="env NEFFCHAIN=$CH_NEFFCHAIN LOOP_OUT=$OUT/loopout PYTHONPATH=$CH_SHIP:$WD $CH_PY $WD/direct_worker.py --plan $CH_SHIP/$PLAN/plan.txt --B $B --S 2048 --L 40 --K 5 --NB 16 --model-dir $W/model"
 $BD/neuron_server --model $W/model --host 127.0.0.1 --port 18080 $FLAGS > $OUT/server.log 2>&1 &
 SRV=$!
