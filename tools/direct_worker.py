@@ -95,6 +95,8 @@ class Worker:
             t1 = time.time()
             toks, lg = s.head(newly, want_logits)
             ms["head1"] = (time.time() - t1) * 1e3
+            for k, v in getattr(s, "read_info", {}).items():
+                ms["h1_" + k] = v
             for i, r in enumerate(newly):
                 got[r] = (toks[i], None if lg is None else lg[i])
         dec = req.get("decode", [])
@@ -110,6 +112,8 @@ class Worker:
             t1 = time.time()
             toks, lg = s.decode(feeds, want_logits)
             ms["decode"] = (time.time() - t1) * 1e3
+            for k, v in getattr(s, "read_info", {}).items():
+                ms[k] = v
             for i, r in enumerate(feeds):
                 got[r] = (toks[i], None if lg is None else lg[i])
         out = []

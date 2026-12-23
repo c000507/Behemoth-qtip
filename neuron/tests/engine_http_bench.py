@@ -89,6 +89,7 @@ def one(url, body, idx, res, cancel_after=None):
                                 r["ttft"] = now - t0
                             r["t_last"] = now
                             r["chunks"] += 1
+                            r.setdefault("ts", []).append(round(now - t0, 4))      # arrival time of every content chunk (inter-token gaps)
                             r["text"] += c_
                         if ch.get("finish_reason"):
                             r["finish"] = ch["finish_reason"]

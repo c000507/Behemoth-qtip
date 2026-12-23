@@ -144,6 +144,7 @@ class DirectSession:
         self.has_logits_head = "mark h2" in Path(plan).read_text()
         self.y0 = np.zeros((B, rp.H), np.float32)
         self.npast = self.rows.npast
+        self.read_info = {}                # last head read: candidate-head rescoring cost (ms) and counts
         self.pf = None                     # (row, tokens done) of the prompt in flight
         self.ng = L // K
         self.H = rp.H
@@ -184,7 +185,14 @@ class DirectSession:
         return out
 
     def _read(self, rows, logits):
+        st = getattr(self.hd, "stats", None)
+        s0 = dict(st) if st else None
+        t0 = time.time()
         toks, _ = self.hd.read_tokens(rows=list(rows))
+        if s0 is not None:           # candidate head: host rescoring cost of this read (seconds / decisions rescored / needing the deep path)
+            self.read_info = {"read_tokens": (time.time() - t0) * 1e3, "rescore": (st["t_rescore"] - s0["t_rescore"]) * 1e3,
+                              "deep": (st["t_deep"] - s0["t_deep"]) * 1e3, "rescored_n": st["rescored"] - s0["rescored"],
+                              "decisions_n": st["decisions"] - s0["decisions"]}
         lg = None
         if logits:
             full = self.hd.read_logits()[list(rows)]
