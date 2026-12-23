@@ -43,6 +43,7 @@ for ph in %(PHASES)s; do
   case $ph in
     bench) $LK env NEFFCHAIN=$CH_NEFFCHAIN LOOP_OUT=$LOOP_OUT/cb NEURON_RT_VISIBLE_CORES=0-1 NEURON_RT_ROOT_COMM_ID=127.0.0.1:62141 PYTHONPATH=$PWD \
              $PY $PWD/chunk_bench.py --plan $PWD/serve/plan.txt --B 8 --out $LOOP_OUT/chunk_bench.json 2>&1 | grep -E "RUN|INTERLEAVE|EQUAL|MISMATCH|Error|Traceback" | tail -60;;
+    cancel) $LK env CH_ONLY=cancel CH_CANCEL=1 bash $PWD/engine_chunk_phase.sh c256 2>&1 | tail -40; grep -c "client_disconnect" $LOOP_OUT/res_c256/server.log;;
     b2:*) $LK env CH_PLAN=serve2 bash $PWD/engine_chunk_phase.sh ${ph#b2:} 2>&1 | tail -40;;
     *) $LK bash $PWD/engine_chunk_phase.sh $ph 2>&1 | tail -40;;
   esac

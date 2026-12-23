@@ -31,6 +31,7 @@ BN="python3 $T/engine_http_bench.py --text-dir $W/corpus --url http://127.0.0.1:
 R=$OUT/res; mkdir -p $R
 $BN --conc 1 --lens 224 --max-tokens 16 --out $R/warm.json | tail -1
 # lone stream: decode rate (224-token prompt, 256 new) and TTFT of the longest prompt alone
+if [ -z "$CH_ONLY" ]; then
 $BN --conc 1 --lens 224 --max-tokens 256 --rounds 2 --salt 190 --out $R/c1_long.json
 $BN --conc 1 --lens 1952 --rounds 3 --salt 107 --out $R/c1_1952.json
 $BN --conc 1 --lens 704 --rounds 3 --salt 114 --out $R/c1_704.json
@@ -38,8 +39,11 @@ $BN --conc 1 --lens 704 --rounds 3 --salt 114 --out $R/c1_704.json
 $BN --conc 8 --lens 224,704,1312,1952 --rounds 3 --salt 201 --out $R/mix_c8.json
 # decoding streams under prompt arrivals
 python3 $T/engine_stall_load.py --text-dir $W/corpus --out $R/stag.json --rounds 2 --salt 700
+fi
+# cancel mid-prefill (decode streams running, a 1952-token request closed inside its prefill, a queued one must run exact on the freed row)
+[ -n "$CH_CANCEL" ] && python3 $T/engine_cancel_prefill.py --text-dir $W/corpus --out $R/cancel_prefill.json
 # decode-bound (no prefill pressure): aggregate must not regress
-$BN --conc 8 --lens 224 --max-tokens 256 --rounds 2 --salt 308 --out $R/long_c8.json
+[ -z "$CH_ONLY" ] && $BN --conc 8 --lens 224 --max-tokens 256 --rounds 2 --salt 308 --out $R/long_c8.json
 curl -s http://127.0.0.1:18080/metrics > $R/metrics_end.json
 kill $SRV; wait $SRV 2>/dev/null
 cp -r $R $LOOP_OUT/res_$V$([ $PLAN = serve2 ] && echo _b2)
