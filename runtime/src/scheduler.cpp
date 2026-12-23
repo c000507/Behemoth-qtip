@@ -150,6 +150,14 @@ ScheduledBatch Scheduler::schedule() {
         std::rotate(decode.begin(), decode.begin() + std::ptrdiff_t(cursor_ % decode.size()),
                     decode.end());
     ++cursor_;
+    if (policy_.prefill_shortest_first)
+        std::stable_sort(prefill.begin(), prefill.end(), [&](uint64_t a, uint64_t b) {
+            const auto &ra = requests_.at(a), &rb = requests_.at(b);
+            const bool sa = !ra.pages.empty(), sb = !rb.pages.empty(); // started prompts first, then fewest remaining tokens
+            if (sa != sb)
+                return sa;
+            return !sa && ra.history.size() - ra.cached < rb.history.size() - rb.cached;
+        });
     // Prefill allowance of this step (decode-first policy).
     size_t prefill_cap = token_budget_, prefill_tokens = 0;
     if (!decode.empty() && !prefill.empty()) {

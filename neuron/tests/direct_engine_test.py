@@ -137,6 +137,17 @@ verify("top_k=1 sampling at temperature 1 (logits path)", sreq, out)
 out, _ = run(sreq)   # sampling requests: the engine must not take device tokens, and the result is the same here
 verify("temperature > 0 requests with device argmax default (engine falls back to logits)", sreq, out)
 
+# prefill order: fifo = arrival order (one prompt in prefill at a time), shortest = fewest remaining prompt tokens first
+oreq = [{"tokens": prompt_of(i, n), "max_new": 4, "temperature": 0} for i, n in enumerate((1800, 900, 100, 400))]
+out, _ = run(oreq, B=4)
+ft = [r["first_token_ms"] for r in out["requests"]]
+verify("prefill order test requests exact (fifo)", oreq, out)
+check(ft == sorted(ft), f"fifo: first tokens in arrival order ({[round(x) for x in ft]})")
+out, _ = run(oreq, B=4, env={"BEHEMOTH_PREFILL_ORDER": "shortest"})
+ft = [r["first_token_ms"] for r in out["requests"]]
+verify("prefill order test requests exact (shortest first)", oreq, out)
+check(ft[2] < ft[3] < ft[1] < ft[0], f"shortest first: 100, 400, 900, 1800-token prompts in that order ({[round(x) for x in ft]})")
+
 # cancellation: request 1 is cancelled after 3 tokens; 9 requests on 2 rows still all finish (rows are freed and reused)
 creq = [dict(r) for r in mixed(9, 40)]
 creq[1]["cancel_after"] = 3

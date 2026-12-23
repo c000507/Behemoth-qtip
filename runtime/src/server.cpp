@@ -651,7 +651,11 @@ int main(int argc, char **argv) {
                 options.prefill_chunk = std::stoul(value);
             else if (key == "--mixed-prefill-tokens")
                 options.scheduler.mixed_prefill_tokens = std::stoul(value);
-            else if (key == "--prefill-interval")
+            else if (key == "--prefill-order") { // fifo (default) | shortest: which queued prompt starts its prefill first
+                if (value != "fifo" && value != "shortest")
+                    throw std::invalid_argument("--prefill-order is fifo or shortest");
+                options.scheduler.prefill_shortest_first = value == "shortest";
+            } else if (key == "--prefill-interval")
                 options.scheduler.prefill_interval = std::stoul(value);
             else if (key == "--spec-mtp") // Neuron Qwen3.5: MTP drafts per step (0: off); the engine reads the environment
                 setenv("BEHEMOTH_NEURON_SPEC_MTP", value.c_str(), 1);

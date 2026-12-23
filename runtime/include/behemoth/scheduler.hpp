@@ -75,6 +75,9 @@ struct SchedulerPolicy {
     // queued one waits. For backends with ONE prefill working state (the direct-NEFF path's one-row prefill cache): the prompts are
     // then chunked in arrival order with the decode rows in between.
     size_t max_prefilling = 0;
+    // Order in which queued (not started) prompts begin their prefill: false = arrival order, true = fewest remaining prompt tokens first
+    // (a started prompt always keeps its turn). Shorter first lowers the median TTFT; a long prompt can wait behind a stream of short ones.
+    bool prefill_shortest_first = false;
 };
 struct CapacityError : std::runtime_error {
     using std::runtime_error::runtime_error;

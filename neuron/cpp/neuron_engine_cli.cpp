@@ -20,6 +20,7 @@ int main(int argc, char **argv) {
     RuntimeOptions options;
     options.model = argv[1];
     options.token_budget = std::getenv("BEHEMOTH_TOKEN_BUDGET") ? size_t(std::atoi(std::getenv("BEHEMOTH_TOKEN_BUDGET"))) : 1024; // >= the prefill chunk
+    options.scheduler.prefill_shortest_first = std::getenv("BEHEMOTH_PREFILL_ORDER") && std::string(std::getenv("BEHEMOTH_PREFILL_ORDER")) == "shortest";
     options.prefill_chunk = std::getenv("BEHEMOTH_PREFILL_CHUNK") ? size_t(std::atoi(std::getenv("BEHEMOTH_PREFILL_CHUNK"))) : 256; // 1: every prompt token is a single-row step
     std::ifstream f(argv[2]);
     const auto requests = nlohmann::json::parse(f);
