@@ -105,6 +105,8 @@ void NeuronModel::kv_restore(std::span<const int> host, std::span<const int> dev
 
 bool NeuronModel::device_argmax_default() const { return false; }
 int NeuronModel::max_sequences() const { return 0; }
+int NeuronModel::max_prefilling() const { return 0; }
+int NeuronModel::prefill_align() const { return 0; }
 bool NeuronModel::recover(const std::string &) { return false; }
 bool NeuronModel::device_argmax_used() const { return false; }
 int NeuronModel::device_token(size_t) const { return -1; }

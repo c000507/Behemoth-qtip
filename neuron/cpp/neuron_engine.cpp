@@ -214,7 +214,19 @@ struct Engine::Impl {
     static SchedulerPolicy scheduler_policy(SchedulerPolicy p, const neuron::NeuronModel &m) {
         if (const int n = m.max_sequences(); n > 0) // a backend with a fixed number of sequence slots
             p.max_running = p.max_running ? std::min(p.max_running, size_t(n)) : size_t(n);
+        if (const int n = m.max_prefilling(); n > 0)
+            p.max_prefilling = p.max_prefilling ? std::min(p.max_prefilling, size_t(n)) : size_t(n);
         return p;
+    }
+    // A backend with a prefill granularity (direct path: 128-row blocks) gets chunks of whole multiples: --prefill-chunk rounded down
+    // (at least one unit), and the token budget raised so a chunk plus the decode rows of a step fit (a chunk cut by the decode rows
+    // would be off the grid and run as a short block).
+    static size_t aligned_chunk(size_t chunk, const neuron::NeuronModel &m) {
+        const size_t a = size_t(std::max(0, m.prefill_align()));
+        return a ? std::max(a, chunk / a * a) : chunk;
+    }
+    static size_t aligned_budget(size_t budget, size_t chunk, const neuron::NeuronModel &m) {
+        return m.prefill_align() > 0 ? std::max(budget, chunk + size_t(std::max(0, m.max_decode_rows()))) : budget;
     }
     static neuron::ModelOptions neuron_options(const RuntimeOptions &o) {
         neuron::ModelOptions m;
@@ -234,7 +246,7 @@ struct Engine::Impl {
         return m;
     }
     explicit Impl(const RuntimeOptions &o)
-        : model(neuron_options(o)), scheduler(model.cache_pages(), o.token_budget, o.prefill_chunk, scheduler_policy(o.scheduler, model), model.vocab()),
+        : model(neuron_options(o)), scheduler(model.cache_pages(), aligned_budget(o.token_budget, aligned_chunk(o.prefill_chunk, model), model), aligned_chunk(o.prefill_chunk, model), scheduler_policy(o.scheduler, model), model.vocab()),
           eos(model.eos().begin(), model.eos().end()), max_context(size_t(model.max_context())) {
         max_rows = model.max_decode_rows();
         spec_tokens = std::min(env_int("BEHEMOTH_NEURON_SPEC_TOKENS", 7), max_rows - 1);
@@ -1121,6 +1133,8 @@ uint64_t Engine::submit(std::span<const int> prompt, size_t max_new, SamplingOpt
     if (impl_->failed || impl_->stop)
         throw std::runtime_error("Engine unavailable");
     const uint64_t id = impl_->scheduler.submit(prompt, max_new, options);
+    if (const int align = impl_->model.prefill_align(); align > 0 && !impl_->cache)
+        impl_->scheduler.set_prefill_align(id, size_t(align));
     if (impl_->cache) {
         PrefixCache::Usable usable;
         if (impl_->state_cache) {

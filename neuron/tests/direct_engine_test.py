@@ -50,7 +50,7 @@ def run(reqs, B=4, env=None, extra="", timeout=300):
         (Path(d) / "config.json").write_text(json.dumps({"vocab_size": VOCAB, "eos_token_id": 2}))
         (Path(d) / "requests.json").write_text(json.dumps(reqs))
         e = dict(os.environ)
-        e["BEHEMOTH_NEURON_DIRECT_CMD"] = f"python3 {WORKER} --fake --B {B} --S 2048 --vocab {VOCAB} --model-dir {d} {extra}"
+        e["BEHEMOTH_NEURON_DIRECT_CMD"] = f"python3 {WORKER} --fake --B {B} --S 2048 --vocab {VOCAB} --model-dir {d} --stats-file {STATS} {extra}"
         e["BEHEMOTH_NEURON_NEFF_DIR"] = d
         e.update(env or {})
         p = subprocess.run([CLI, d, str(Path(d) / "requests.json")], capture_output=True, text=True, env=e, timeout=timeout)
@@ -78,13 +78,57 @@ def verify(name, reqs, out, skip=()):
     check(ok, name)
 
 
+STATS = tempfile.mktemp()
+
+
+def wstats(_err=None):
+    try:
+        return json.loads(Path(STATS).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+# the session contract of chunked prefill (fake): chunks == whole prompt, a row mid-prefill cannot decode, free abandons, one prompt in flight
+s = ds.FakeSession(B=3, vocab=VOCAB)
+pr = prompt_of(5, 700)
+s.prefill(1, pr[:256], 0, False)
+s.prefill(1, pr[256:512], 256, False)
+try:
+    s.decode({1: 7})
+    check(False, "decode of a row mid-prefill is refused")
+except ds.SessionError:
+    check(True, "decode of a row mid-prefill is refused")
+try:
+    s.prefill(1, pr[512:], 500, True)
+    check(False, "a chunk at the wrong position is refused")
+except ds.SessionError:
+    check(True, "a chunk at the wrong position is refused")
+s.prefill(1, pr[512:], 512, True)
+w = ds.FakeSession(B=1, vocab=VOCAB)
+w.prefill(0, pr)
+check(s.nxt(1) == w.nxt(0) and s.npast[1] == 700, "chunked prefill of 700 tokens == whole prompt")
+s.prefill(2, pr[:128], 0, False)
+s.free(2)
+try:
+    s.prefill(2, pr[128:256], 128, False)
+    check(False, "a chunk of a freed (cancelled) prompt is refused")
+except ds.SessionError:
+    check(True, "a chunk of a freed (cancelled) prompt is refused")
+
 reqs = mixed()
-out, _ = run(reqs)
+out, err = run(reqs, extra="--step-ms 4")
 verify("7 mixed-length requests on 4 rows, device argmax, chunk 256", reqs, out)
-out, _ = run(reqs, env={"BEHEMOTH_PREFILL_CHUNK": "128"})
+ws = wstats(err)
+check(ws.get("max_chunk_tokens", 9999) <= 256 and ws.get("prefill_chunks", 0) > 7 and ws.get("mixed_steps", 0) > 0,
+      f"prompts reach the worker in chunks of <= 256 tokens with decode rows in the same steps ({ws})")
+out, err = run(reqs, env={"BEHEMOTH_PREFILL_CHUNK": "128"})
 verify("same, prefill chunk 128 (prompts arrive in several chunks)", reqs, out)
-out, _ = run(reqs, env={"BEHEMOTH_PREFILL_CHUNK": "1000", "BEHEMOTH_TOKEN_BUDGET": "2048"})
-verify("same, chunk 1000", reqs, out)
+check(wstats(err).get("max_chunk_tokens", 9999) <= 128, "chunk 128: no chunk above 128 tokens")
+out, err = run(reqs, env={"BEHEMOTH_PREFILL_CHUNK": "1000", "BEHEMOTH_TOKEN_BUDGET": "2048"})
+verify("same, chunk 1000 (rounded down to 896)", reqs, out)
+check(wstats(err).get("max_chunk_tokens", 9999) <= 896, "chunk 1000 is rounded down to a multiple of 128")
+out, err = run(reqs, env={"BEHEMOTH_PREFILL_CHUNK": "200", "BEHEMOTH_TOKEN_BUDGET": "300"})
+verify("same, chunk 200 / budget 300 (rounded to 128, budget raised past chunk + rows)", reqs, out)
 out, _ = run(reqs, env={"BEHEMOTH_NEURON_DEVICE_ARGMAX": "0"})
 verify("same through the logits path (host sampling, argmax)", reqs, out)
 sreq = [dict(r, temperature=1.0, top_k=1, seed=3 + i) for i, r in enumerate(mixed(6))]
@@ -100,6 +144,16 @@ creq[4]["cancel_after"] = 1
 out, _ = run(creq, B=2, extra="--step-ms 15")      # slow steps: the CLI polls every 20 ms, a cancel must land while the request runs
 verify("cancellation on 2 rows with 9 requests (the others exact)", creq, out, skip=(1, 4))
 check(out["requests"][1]["finish"] == "cancelled" and out["requests"][4]["finish"] == "cancelled", "cancelled requests report cancelled")
+
+# cancellation MID-PREFILL (a 2000-token prompt, 8 chunks of 256 at ~30 ms each, cancelled at the first 20 ms poll): the row is freed, the next
+# prompts (3 more than rows) run exact on it
+mreq = [dict(r) for r in mixed(6, 12)]
+mreq[0] = {"tokens": prompt_of(99, 2000), "max_new": 12, "temperature": 0, "cancel_after": 0}
+mreq[1] = {"tokens": prompt_of(98, 1900), "max_new": 12, "temperature": 0, "cancel_after": 0}
+out, _ = run(mreq, B=2, extra="--step-ms 60")
+verify("cancel of prompts mid-prefill on 2 rows with 6 requests (the others exact)", mreq, out, skip=(0, 1))
+check(out["requests"][0]["finish"] == "cancelled" and len(out["requests"][0]["tokens"]) == 0, "mid-prefill cancel: reported cancelled, no tokens")
+check(out["metrics"].get("kv_pages_free") == out["metrics"].get("kv_pages_total", out["metrics"].get("kv_pages_free")), "pages all free after the run")
 
 # worker failure: wave 1 fails (engine stays up), wave 2 on the restarted worker is exact
 marker = tempfile.mktemp()

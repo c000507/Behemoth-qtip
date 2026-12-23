@@ -7,8 +7,12 @@ prefill + decode + head plan (tools/loop_tp.py `build --serve`, docs/neuron-engi
                  the worker protocol, the C++ backend and the engine without a device.
 
 Row model (all state is per row b in 0..B-1; the C++ backend owns the row <-> request mapping):
-  prefill(row, tokens)   whole prompt of a request into its row: chained 128-row blocks, device cache copy into the row,
-                         npast[row] = len(tokens), hidden state of the last prompt token kept for head()
+  prefill(row, tokens, begin=0, final=True)
+                         the prompt of a request into its row, in chunks: tokens = prompt[begin:begin+len(tokens)], chained 128-row
+                         blocks against the one-row prefill cache (ONE prompt in flight: begin = 0 starts it, abandoning an unfinished
+                         one; a non-final chunk is a whole number of blocks). The final chunk copies the cache device -> device into
+                         the row, sets npast[row] = prompt length, keeps the hidden state of the last prompt token for head().
+                         A row mid-prefill has npast 0 and is never in a decode feed.
   head(rows, logits)     first token of freshly prefilled rows: device head on their last-token hidden states
   decode(feeds, logits)  one step for ALL rows; feeds = {row: token fed at position npast[row]}; only those rows advance. Rows
                          not in feeds run a dummy token: the device appends at slot npast (its own row), which the next real
@@ -36,6 +40,7 @@ class FakeSession:
         self.B, self.S, self.V, self.eos = B, S, vocab, list(eos)
         self.hist = [None] * B
         self.npast = [0] * B
+        self.pf = None
         self.step_ms = 0.0
 
     @staticmethod
@@ -60,11 +65,23 @@ class FakeSession:
                 lg[i, toks[i]] = 4.0
         return toks, lg
 
-    def prefill(self, row, tokens):
-        if not 0 < len(tokens) < self.S:
+    def prefill(self, row, tokens, begin=0, final=True):
+        if begin == 0:
+            self.pf = row
+            self.hist[row] = []
+            self.npast[row] = 0
+        elif self.pf != row or self.hist[row] is None or len(self.hist[row]) != begin:
+            raise SessionError(f"prefill chunk of row {row} at {begin}: not the prompt in flight")
+        if not final and len(tokens) % 128:
+            raise SessionError("a non-final prefill chunk must be whole 128-token blocks")
+        if begin + len(tokens) >= self.S or not tokens:
             raise SessionError("prompt length")
-        self.hist[row] = list(tokens)
-        self.npast[row] = len(tokens)
+        self.hist[row] = self.hist[row] + list(tokens)
+        if final:
+            self.npast[row] = len(self.hist[row])
+            self.pf = None
+        if self.step_ms:
+            time.sleep(self.step_ms * len(tokens) / 128 / 1e3 / 4)
         return {"prefill_dev": 0.0, "host_in": 0.0, "copy": 0.0}
 
     def head(self, rows, logits=False):
@@ -84,6 +101,8 @@ class FakeSession:
     def free(self, row):
         self.hist[row] = None
         self.npast[row] = 0
+        if self.pf == row:
+            self.pf = None
 
     def close(self):
         pass
@@ -125,29 +144,44 @@ class DirectSession:
         self.has_logits_head = "mark h2" in Path(plan).read_text()
         self.y0 = np.zeros((B, rp.H), np.float32)
         self.npast = self.rows.npast
+        self.pf = None                     # (row, tokens done) of the prompt in flight
         self.ng = L // K
         self.H = rp.H
 
     # -- prompt -> row
-    def prefill(self, row, tokens):
-        lb, rp, d = self.lb, self.rp, self.d
+    def prefill(self, row, tokens, begin=0, final=True):
+        """One chunk of a prompt: the graphs of blocks begin/128 ... (each block is its own NEFF set at T0 = 128 * block, reading the
+        earlier blocks' K / V from the one-row prefill cache), so the result is bit-identical to the whole prompt in one call."""
+        d = self.d
         n = len(tokens)
-        nb = -(-n // 128)
-        if not (0 < n < self.S and nb <= self.NB):
-            raise SessionError(f"prompt of {n} tokens does not fit (S={self.S}, NB={self.NB})")
+        if begin == 0:
+            self.pf = (row, 0)                  # a new prompt (an unfinished one is abandoned: its request was cancelled)
+        elif self.pf is None or self.pf[0] != row or self.pf[1] != begin:
+            raise SessionError(f"prefill chunk of row {row} at {begin}: the prompt in flight is {self.pf}")
+        total = begin + n
+        b0, nb = begin // 128, -(-n // 128)
+        if not (0 < n and total < self.S and b0 + nb <= self.NB and (final or n % 128 == 0)):
+            self.pf = None
+            raise SessionError(f"prompt chunk of {n} tokens at {begin} does not fit (S={self.S}, NB={self.NB}, final={final})")
         padded = np.zeros(nb * 128, np.int64)
         padded[:n] = tokens
         t0 = time.time()
         emb = self.head_emb.embed(padded)
-        d.wmany([(f"X{bb}_r{r}", emb[128 * bb:128 * bb + 128], 0) for bb in range(nb) for r in range(TPn)])
+        d.wmany([(f"X{b0 + bb}_r{r}", emb[128 * bb:128 * bb + 128], 0) for bb in range(nb) for r in range(TPn)])
         t_in = time.time() - t0
-        us = d.run("pb0", f"pb{nb}")
+        us = d.run(f"pb{b0}", f"pb{b0 + nb}")
+        out = {"prefill_dev": us / 1e6, "host_in": t_in}
+        if not final:
+            self.pf = (row, total)
+            return out
         ylast = d.rmany([(f"YG{self.ng - 1}_r0", 0, 4 * 128 * self.H)])[0].view(np.float32).reshape(128, self.H)
-        self.y0[row] = ylast[(n - 1) % 128]
+        self.y0[row] = ylast[(total - 1) % 128]
         t0 = time.time()
         d.run(f"cp{row}a", f"cp{row}b")
-        self.npast[row] = n
-        return {"prefill_dev": us / 1e6, "host_in": t_in, "copy": time.time() - t0}
+        self.npast[row] = total
+        self.pf = None
+        out["copy"] = time.time() - t0
+        return out
 
     def _read(self, rows, logits):
         toks, _ = self.hd.read_tokens(rows=list(rows))
@@ -185,6 +219,8 @@ class DirectSession:
 
     def free(self, row):
         self.npast[row] = 0
+        if self.pf is not None and self.pf[0] == row:
+            self.pf = None
 
     def close(self):
         self.d.close()

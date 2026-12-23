@@ -1651,6 +1651,8 @@ bool NeuronModel::device_argmax_used() const { return !backend_ && impl_->device
 int NeuronModel::device_token(size_t logits_row) const { return backend_ ? backend_->device_token(logits_row) : impl_->device_token(logits_row); }
 bool NeuronModel::device_argmax_default() const { return backend_ && backend_->device_argmax_default(); }
 int NeuronModel::max_sequences() const { return backend_ ? backend_->max_sequences() : 0; }
+int NeuronModel::max_prefilling() const { return backend_ ? backend_->max_prefilling() : 0; }
+int NeuronModel::prefill_align() const { return backend_ ? backend_->prefill_align() : 0; }
 bool NeuronModel::recover(const std::string &why) { return backend_ && backend_->recover(why); }
 int NeuronModel::mtp_max_drafts() const { return backend_ ? backend_->mtp_max_drafts() : 0; }
 int NeuronModel::mtp_max_drafts(int requests, int pages) const { return backend_ ? backend_->mtp_max_drafts(requests, pages) : 0; }

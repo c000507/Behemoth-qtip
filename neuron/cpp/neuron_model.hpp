@@ -47,6 +47,10 @@ class Backend {
     // Concurrent sequences the backend can hold (0: unlimited, the page pool is the limit). The scheduler then starts no more
     // requests than that (SchedulerPolicy::max_running).
     virtual int max_sequences() const { return 0; }
+    // Prompts that may be mid-prefill at once (0: unlimited; SchedulerPolicy::max_prefilling) and the granularity of a prefill chunk in
+    // tokens (0: any; the engine rounds --prefill-chunk down to it and makes the token budget hold a chunk + the decode rows).
+    virtual int max_prefilling() const { return 0; }
+    virtual int prefill_align() const { return 0; }
     // After a forward() threw: restart the backend cleanly (all sequences are lost; the engine fails the in-flight requests and
     // goes on). false: not recoverable, the engine stops (/health 503) as before.
     virtual bool recover(const std::string &) { return false; }
@@ -106,6 +110,8 @@ class NeuronModel {
     bool device_argmax_used() const;
     int device_token(size_t logits_row) const;
     bool device_argmax_default() const; // Backend::device_argmax_default
+    int max_prefilling() const;
+    int prefill_align() const;
     int max_sequences() const;          // Backend::max_sequences (0: unlimited)
     bool recover(const std::string &why); // Backend::recover
     nlohmann::json last_profile() const;

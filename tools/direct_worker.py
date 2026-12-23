@@ -5,7 +5,9 @@ Protocol: one JSON object per line on stdin, one JSON reply per line on stdout (
 stderr). Logits for the non-greedy path travel through a shared file (/dev/shm), mmapped by the C++ side.
 
   {"op":"step","free":[rows of retired requests],"prefill":[{"row":3,"tokens":[...]}],"decode":[{"row":1,"token":5,"pos":17}],"sample":[3,1],"logits":false}
-      prefill: whole prompts into rows (any number); decode: one token per row at position pos (must equal the row's n_past);
+      prefill: prompt chunks into rows: tokens = prompt[begin : begin + len] (begin = 0 starts the row's prompt; a chunk before the final one
+      is a whole number of 128-token blocks; "final": true ends the prompt: the row is then copied into its decode row and can be
+      sampled; begin / final default to 0 / true = a whole prompt; ONE prompt at a time is in flight); decode: one token per row at position pos (must equal the row's n_past);
       sample: the rows whose next token the caller wants, in order; logits: also the f32 logits of those rows into the shared
       file ([len(sample), vocab], row i of the file = sample[i]).
       -> {"ok":true,"tokens":[...per sample row...],"ms":{...}}   (errors: {"ok":false,"error":"...","fatal":bool})
@@ -59,6 +61,8 @@ class Worker:
         self.lf = open(self.lpath, "r+b")
         self.lmap = mmap.mmap(self.lf.fileno(), nb)
         self.lview = np.frombuffer(self.lmap, np.float32).reshape(B, vocab)
+        self.stats = {"steps": 0, "prefill_chunks": 0, "max_chunk_tokens": 0, "mixed_steps": 0, "prefill_tokens": 0}
+        self.stats_file = None      # --stats-file FILE: step / chunk counters, rewritten every step (tests)
         self.gaplog = None          # --gaplog FILE: top-5 (id, logit) of every logits-path sample, for near-tie analysis
 
     def ready(self):
@@ -75,11 +79,18 @@ class Worker:
         for r in req.get("free", []):
             s.free(int(r))
         pre = req.get("prefill", [])
+        st = self.stats
+        st["steps"] += 1
+        st["prefill_chunks"] += len(pre)
+        st["mixed_steps"] += int(bool(pre) and bool(req.get("decode")))
         for p in pre:
-            info = s.prefill(int(p["row"]), p["tokens"])
+            st["prefill_tokens"] += len(p["tokens"])
+            st["max_chunk_tokens"] = max(st["max_chunk_tokens"], len(p["tokens"]))
+        for p in pre:
+            info = s.prefill(int(p["row"]), p["tokens"], int(p.get("begin", 0)), bool(p.get("final", True)))
             for k, v in info.items():
                 ms[k] = ms.get(k, 0.0) + v * 1e3
-        newly = [int(p["row"]) for p in pre if int(p["row"]) in sample]
+        newly = [int(p["row"]) for p in pre if p.get("final", True) and int(p["row"]) in sample]
         if newly:
             t1 = time.time()
             toks, lg = s.head(newly, want_logits)
@@ -114,6 +125,7 @@ class Worker:
                     top = top[np.argsort(-lrow[top])]
                     self.gaplog.write(json.dumps({"row": r, "pos": int(s.npast[r]), "tok": int(tok), "top": [[int(t), float(lrow[t])] for t in top]}) + "\n")
                     self.gaplog.flush()
+        self.dump_stats()
         ms["total"] = (time.time() - t0) * 1e3
         return {"ok": True, "tokens": out, "ms": ms}
 
@@ -128,7 +140,12 @@ class Worker:
             return {"ok": True, "npast": list(self.s.npast)}
         raise ValueError(f"unknown op {op!r}")
 
+    def dump_stats(self):
+        if self.stats_file:
+            Path(self.stats_file).write_text(json.dumps(self.stats))
+
     def close(self):
+        self.dump_stats()
         self.s.close()
         try:
             os.unlink(self.lpath)
@@ -148,6 +165,7 @@ def main():
     ap.add_argument("--vocab", type=int, default=131072)
     ap.add_argument("--model-dir", default="/home/ubuntu/work/b18/model")
     ap.add_argument("--gaplog", default="", help="append top-5 logits of every logits-path sample (JSON lines)")
+    ap.add_argument("--stats-file", default="")
     ap.add_argument("--step-ms", type=float, default=0.0, help="fake: simulated device time per decode step")
     ap.add_argument("--fake-fail-after", type=int, default=0, help="fake: die with a fatal error at this step (restart tests)")
     ap.add_argument("--fake-fail-marker", default="", help="fake: fail only if this file does not exist yet (created at the failure)")
@@ -161,6 +179,7 @@ def main():
         lb.log = elog                   # lb.log prints to stdout: stdout is the protocol channel
         sess = ds.DirectSession(a.plan, a.B, a.S, a.L, a.K, a.NB, Path(a.plan).parent, log=elog)
     w = Worker(sess, a.B, a.S, a.vocab, eos)
+    w.stats_file = a.stats_file or None
     if a.gaplog:
         w.gaplog = open(a.gaplog, "a")
     print(json.dumps(w.ready()), flush=True)

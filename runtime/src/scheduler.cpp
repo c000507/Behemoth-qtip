@@ -168,6 +168,12 @@ ScheduledBatch Scheduler::schedule() {
             (void)id;
             running += size_t(!r.done && !r.pages.empty());
         }
+    size_t prefilling = 0; // started requests that are not decoding yet
+    if (policy_.max_prefilling)
+        for (const auto &[id, r] : requests_) {
+            (void)id;
+            prefilling += size_t(!r.done && !r.pages.empty() && !(r.cached > 0 && r.cached + 1 == r.history.size()));
+        }
     auto append = [&](uint64_t id, bool is_decode) {
         auto &r = requests_.at(id);
         if (r.done || r.inflight || batch.tokens == token_budget_ ||
@@ -175,6 +181,9 @@ ScheduledBatch Scheduler::schedule() {
             return;
         const bool starts = policy_.max_running && r.pages.empty();
         if (starts && running >= policy_.max_running)
+            return;
+        const bool starts_prefill = policy_.max_prefilling && !is_decode && r.pages.empty();
+        if (starts_prefill && prefilling >= policy_.max_prefilling)
             return;
         size_t count = std::min({r.history.size() - r.cached, token_budget_ - batch.tokens,
                                  is_decode ? size_t(1) : std::min(chunk_, prefill_cap - prefill_tokens)});
@@ -219,6 +228,7 @@ ScheduledBatch Scheduler::schedule() {
                 return;
         }
         running += size_t(starts);
+        prefilling += size_t(starts_prefill);
         batch.requests.push_back({id, r.cached, count, r.cached + count == r.history.size()});
         batch.tokens += count;
         if (!is_decode)

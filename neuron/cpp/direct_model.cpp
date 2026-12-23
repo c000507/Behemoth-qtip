@@ -5,9 +5,13 @@
 // blocks -> device cache copy into the row -> decode of all rows with the device head).
 //
 // Row <-> request: a request is identified by its FIRST KV page (stable for its life; the engine calls state_drop(first page)
-// when it retires, drop_finished_state() is true). A chunk at position 0 takes a free row. Prompt chunks of a request are only
-// buffered here; the whole prompt goes to the worker with the chunk that carries the sampled row (the final chunk), so the
-// engine's chunking (prefill_chunk, token budget) does not matter. Decode steps send one (row, token, position) per request.
+// when it retires, drop_finished_state() is true). A chunk at position 0 takes a free row.
+// Chunked prefill: every prompt chunk of the engine (--prefill-chunk, a multiple of 128 = the device's block size) goes to the worker
+// in the step that schedules it, together with the decode rows of that step, so a decode stream waits one chunk, not a whole prompt.
+// Only whole 128-token blocks are sent before the final chunk (a remainder is buffered); the worker runs the blocks against its one
+// prefill cache, which belongs to ONE prompt at a time (max_prefilling() = 1: the scheduler keeps a started prompt's turn), and copies
+// it into the request's row with the final chunk. A row is "decoding" (and in the decode feeds) only after that. Decode steps send one
+// (row, token, position) per request.
 // The page pool is sized B * S / 16 pages and the scheduler runs at most B requests (max_sequences), so the pool never runs
 // dry and no request is preempted (a preemption would orphan a row).
 //
@@ -174,8 +178,10 @@ class DirectBackend final : public Backend {
         int first_page = -1;
         bool decoding = false; // prefilled: next input is a decode token at position npast
         int npast = 0;
-        std::vector<int> prompt; // chunks buffered until the final one
+        int received = 0, sent = 0; // prompt tokens the engine gave us / the worker has run
+        std::vector<int> prompt;    // received, not sent yet (a remainder below one block)
     };
+    static constexpr int kBlock = 128;
     std::vector<Row> rows_;
     std::map<int, int> by_page_;
     std::vector<int> to_free_; // rows whose request retired: told to the worker with the next step
@@ -234,6 +240,8 @@ class DirectBackend final : public Backend {
     const std::vector<int> &eos() const override { return eos_; }
     int max_context() const override { return S_ - 1; }
     bool drop_finished_state() const override { return true; }
+    int max_prefilling() const override { return 1; }
+    int prefill_align() const override { return kBlock; }
     bool device_argmax_default() const override { return true; }
     nlohmann::json last_profile() const override { return profile_; }
     int device_token(size_t i) const override { return tokens_valid_ && i < tokens_.size() ? tokens_[i] : -1; }
@@ -265,6 +273,7 @@ class DirectBackend final : public Backend {
         const auto &l = b.layout;
         const int nreq = l.requests();
         json pre = json::array(), dec = json::array(), sample = json::array();
+        int prefill_tokens = 0;
         std::vector<int> req_row(size_t(nreq), -1), req_of_query(b.tokens.size(), -1);
         std::vector<char> final_chunk(size_t(nreq), 0);
         std::vector<char> sampled_last(size_t(nreq), 0);
@@ -292,15 +301,22 @@ class DirectBackend final : public Backend {
                 req_row[size_t(i)] = it->second;
             auto &row = rows_[size_t(req_row[size_t(i)])];
             if (!row.decoding) {
-                if (size_t(begin) != row.prompt.size())
-                    throw std::logic_error("direct backend: prompt chunk at " + std::to_string(begin) + ", buffered " + std::to_string(row.prompt.size()));
+                if (begin != row.received)
+                    throw std::logic_error("direct backend: prompt chunk at " + std::to_string(begin) + ", received " + std::to_string(row.received));
                 row.prompt.insert(row.prompt.end(), b.tokens.begin() + q0, b.tokens.begin() + q1);
-                if (sampled_last[size_t(i)]) {
-                    if (int(row.prompt.size()) >= S_)
-                        throw std::runtime_error("direct backend: prompt of " + std::to_string(row.prompt.size()) + " tokens exceeds the row");
-                    pre.push_back({{"row", req_row[size_t(i)]}, {"tokens", row.prompt}});
-                    final_chunk[size_t(i)] = 1;
+                row.received += count;
+                const bool fin = sampled_last[size_t(i)];
+                if (row.received >= S_)
+                    throw std::runtime_error("direct backend: prompt of " + std::to_string(row.received) + " tokens exceeds the row");
+                const size_t n_send = fin ? row.prompt.size() : row.prompt.size() / kBlock * kBlock;
+                if (n_send) {
+                    json toks(std::vector<int>(row.prompt.begin(), row.prompt.begin() + std::ptrdiff_t(n_send)));
+                    pre.push_back({{"row", req_row[size_t(i)]}, {"tokens", std::move(toks)}, {"begin", row.sent}, {"final", fin}});
+                    row.prompt.erase(row.prompt.begin(), row.prompt.begin() + std::ptrdiff_t(n_send));
+                    row.sent += int(n_send);
+                    prefill_tokens += int(n_send);
                 }
+                final_chunk[size_t(i)] = fin;
             } else {
                 if (count != 1 || begin != row.npast)
                     throw std::logic_error("direct backend: decode of row " + std::to_string(req_row[size_t(i)]) + " at " + std::to_string(begin) +
@@ -335,13 +351,14 @@ class DirectBackend final : public Backend {
         }
         const double call_ms = ms_since(t_call);
         // 3. results
-        for (const auto &p : pre) {
-            auto &row = rows_[size_t(p["row"].get<int>())];
-            row.npast = int(row.prompt.size());
-            row.prompt.clear();
-            row.prompt.shrink_to_fit();
-            row.decoding = true;
-        }
+        for (const auto &p : pre)
+            if (p["final"].get<bool>()) {
+                auto &row = rows_[size_t(p["row"].get<int>())];
+                row.npast = row.sent;
+                row.prompt.clear();
+                row.prompt.shrink_to_fit();
+                row.decoding = true;
+            }
         for (const auto &d : dec)
             ++rows_[size_t(d["row"].get<int>())].npast;
         tokens_ = rep.at("tokens").get<std::vector<int>>();
@@ -349,7 +366,7 @@ class DirectBackend final : public Backend {
             throw std::runtime_error("direct backend: worker returned " + std::to_string(tokens_.size()) + " tokens for " + std::to_string(sample.size()) + " rows");
         ++steps_;
         const double worker_ms = rep.at("ms").value("total", 0.0);
-        profile_ = {{"direct", true}, {"prefill_rows", pre.size()}, {"decode_rows", dec.size()}, {"worker", rep.at("ms")},
+        profile_ = {{"direct", true}, {"prefill_rows", pre.size()}, {"prefill_tokens", prefill_tokens}, {"decode_rows", dec.size()}, {"worker", rep.at("ms")},
                     {"ipc_ms", call_ms - worker_ms}, {"forward_ms", ms_since(t_all)}, {"rows_live", by_page_.size()},
                     {"restarts", restarts_}};
         if (want_argmax || sample.empty()) {

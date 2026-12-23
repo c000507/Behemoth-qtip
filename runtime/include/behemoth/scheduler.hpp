@@ -71,6 +71,10 @@ struct SchedulerPolicy {
     // Requests that may hold KV pages at once (0: unlimited). A queued request that holds none is not started while that many
     // are running: backends with a fixed number of sequence slots (the direct-NEFF rows) cannot start a request without one.
     size_t max_running = 0;
+    // Requests that may be mid-prefill at once (0: unlimited): a started prompt keeps its turn until its last chunk is scheduled, a
+    // queued one waits. For backends with ONE prefill working state (the direct-NEFF path's one-row prefill cache): the prompts are
+    // then chunked in arrival order with the decode rows in between.
+    size_t max_prefilling = 0;
 };
 struct CapacityError : std::runtime_error {
     using std::runtime_error::runtime_error;

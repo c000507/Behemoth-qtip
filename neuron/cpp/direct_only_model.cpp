@@ -23,6 +23,8 @@ bool NeuronModel::device_argmax_used() const { return false; }
 int NeuronModel::device_token(size_t i) const { return backend_->device_token(i); }
 bool NeuronModel::device_argmax_default() const { return backend_->device_argmax_default(); }
 int NeuronModel::max_sequences() const { return backend_->max_sequences(); }
+int NeuronModel::max_prefilling() const { return backend_->max_prefilling(); }
+int NeuronModel::prefill_align() const { return backend_->prefill_align(); }
 bool NeuronModel::recover(const std::string &why) { return backend_->recover(why); }
 int NeuronModel::mtp_max_drafts() const { return 0; }
 int NeuronModel::mtp_max_drafts(int, int) const { return 0; }
