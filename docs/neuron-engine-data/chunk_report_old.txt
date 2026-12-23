@@ -1,0 +1,19 @@
+== old mixed 8 streams
+decode-bearing steps (the stall every decode stream sees): p50 59.9 / p90 60.5 / p99 547.9 / max 2558.8 ms (n=2089)
+  pure decode: p50 59.9 / p90 60.5 / p99 64.5 / max 69.4 ms (n=2061)
+  mixed (prefill chunk + decode): p50 916.4 / p90 1766.0 / p99 2558.8 / max 2558.8 ms (n=28)
+  prefill tokens in a mixed step: mean 0 max 0
+prefill-only steps: p50 169.6 / p90 1248.4 / p99 1265.7 / max 1338.5 ms (n=215)
+inter-token gaps over all streams (client side): p50 60.4 / p90 61.9 / p99 1768.8 / max 2559.2 ms (n=1512)
+TTFT prompts ~224: p50 183 / p99 408 ms (n=6)
+TTFT prompts ~704: p50 1461 / p99 1463 ms (n=6)
+TTFT prompts ~1312: p50 3343 / p99 3472 ms (n=6)
+TTFT prompts ~1952: p50 6146 / p99 6152 ms (n=6)
+aggregate: 1536 tokens in 29.9 s = 51.4 tok/s
+== old staggered arrivals
+inter-token gaps over all streams (client side): p50 60.0 / p90 60.6 / p99 913.3 / max 1312.9 ms (n=2370)
+TTFT prompts ~224: p50 720 / p99 723 ms (n=8)
+TTFT prompts ~704: p50 1246 / p99 1249 ms (n=2)
+TTFT prompts ~1312: p50 3021 / p99 3022 ms (n=2)
+TTFT prompts ~1952: p50 4050 / p99 4055 ms (n=4)
+aggregate: 2391 tokens in 45.0 s = 53.1 tok/s

@@ -236,3 +236,9 @@ Default prefill now 2,257 / 2,073 / 1,684 / 1,329 tok/s at T0 = 0 / 2048 / 8192 
 same session; 2,350 / 2,149 / 1,734 / 1,354 with the opt-in bf16 all-reduce), and the logits error of prefill + decode against
 the f32 reference over the same fp8 weights went from 0.130 to 0.034: docs/neuron-loop.md section 19 (profile, lever table,
 accuracy, switches `PF_G16 / PF_AR16 / PF_CSA / PF_ARSPLIT / PF_RMSA`).
+
+## 9. Update (branch neff-engine3): chunks of the engine's prompt are runs of the existing block graphs
+
+The engine now runs a prompt as chunks of 128-512 tokens with a decode step in between (docs/neuron-engine-integration.md 3.4): a chunk is `run pb{b0} pb{b1}` of the serve plan, i.e. the same per-block NEFFs (T0 = 128 * block) reading the
+earlier blocks' K / V from the one-row prefill cache (lever 5a above), so no graph changed. Measured on the device (whole prompt vs chunks of 1,024 / 512 / 256 / 128 tokens, prompts of 224-1,952 tokens): the last-token hidden state, the whole
+KV cache after the hand-off and the following 17 tokens are bit-identical in all 20 runs, and the throughput is unchanged (1,386-1,574 tok/s including host input and the cache copy; 0.61 ms per token + ~14 ms per chunk).

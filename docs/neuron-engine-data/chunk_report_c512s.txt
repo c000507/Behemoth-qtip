@@ -1,0 +1,20 @@
+== c512s mixed 8 streams
+decode-bearing steps (the stall every decode stream sees): p50 59.9 / p90 60.4 / p99 367.0 / max 397.1 ms (n=2118)
+  pure decode: p50 59.8 / p90 60.3 / p99 64.5 / max 65.5 ms (n=2016)
+  mixed (prefill chunk + decode): p50 358.8 / p90 370.5 / p99 392.6 / max 397.1 ms (n=102)
+  prefill tokens in a mixed step: mean 392 max 512
+prefill-only steps: p50 298.0 / p90 309.0 / p99 331.5 / max 338.7 ms (n=407)
+candidate-head host rescoring per decode step: mean 0.146 ms, p99 4.73, max 5.21; rescored rows/step mean 0.38
+inter-token gaps over all streams (client side): p50 60.3 / p90 360.8 / p99 391.5 / max 397.4 ms (n=1512)
+TTFT prompts ~224: p50 400 / p99 933 ms (n=6)
+TTFT prompts ~704: p50 1000 / p99 1587 ms (n=6)
+TTFT prompts ~1312: p50 2619 / p99 3659 ms (n=6)
+TTFT prompts ~1952: p50 5141 / p99 6627 ms (n=6)
+aggregate: 1536 tokens in 31.2 s = 49.2 tok/s
+== c512s staggered arrivals
+inter-token gaps over all streams (client side): p50 60.0 / p90 60.6 / p99 370.4 / max 390.6 ms (n=2370)
+TTFT prompts ~224: p50 621 / p99 849 ms (n=8)
+TTFT prompts ~704: p50 943 / p99 948 ms (n=2)
+TTFT prompts ~1312: p50 2773 / p99 2778 ms (n=2)
+TTFT prompts ~1952: p50 3853 / p99 3863 ms (n=4)
+aggregate: 2391 tokens in 44.9 s = 53.3 tok/s
