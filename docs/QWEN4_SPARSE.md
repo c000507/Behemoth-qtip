@@ -64,12 +64,12 @@ huge ties / cut in the lowest bin take a slower path (visible as the 40 us entri
 Prefill chunk of 2048 rows (ms per layer; x10 layers):
 | ctx | append | score T16 | score T32 | topk | attn | total | x10 layers |
 |---|---|---|---|---|---|---|---|
-| 2048 | 0.02 | 0.00 | 0.00 | 0.00 | 1.62 | 1.64 | 16.4 |
-| 8192 | 0.02 | 0.06 | 0.08 | 0.45 | 2.79 | 3.32 | 33.2 |
-| 32768 | 0.02 | 0.19 | 0.28 | 1.38 | 2.80 | 4.39 | 43.9 |
-| 100000 | 0.02 | 0.60 | 0.87 | 1.47 | 2.81 | 4.90 | 49.0 |
-| 200000 | 0.03 | 1.22 | 1.78 | 2.16 | 2.80 | 6.21 | 62.1 |
-(topk column measured before the final key-0 histogram fix, w5; re-bench pending)
+| 2048 | 0.02 | 0.00 | 0.00 | 0.00 | 1.61 | 1.63 | 16.3 |
+| 8192 | 0.02 | 0.06 | 0.08 | 0.42 | 2.78 | 3.27 | 32.7 |
+| 32768 | 0.02 | 0.19 | 0.27 | 0.49 | 2.82 | 3.52 | 35.2 |
+| 100000 | 0.02 | 0.59 | 0.88 | 0.73 | 2.82 | 4.16 | 41.6 |
+| 200000 | 0.03 | 1.22 | 1.77 | 1.34 | 2.82 | 5.40 | 54.0 |
+(final build, w8)
 Score tile of 16 rows is faster than 32. The prefill attention is 1 MB of gathered KV per row (~0.75 TB/s effective with L2 reuse).
 
 ## Integration notes for the engine
